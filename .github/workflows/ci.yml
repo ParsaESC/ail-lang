@@ -41,7 +41,9 @@ jobs:
   windows-x86_64:
     name: Windows x86_64 (windows-latest)
     runs-on: windows-latest
-    shell: pwsh
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
