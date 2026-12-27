@@ -1,0 +1,7 @@
+[package]
+name = "ailc-pkg"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ailc-hir = { path = "../ailc-hir" }

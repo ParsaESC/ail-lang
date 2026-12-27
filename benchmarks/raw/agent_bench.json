@@ -1,0 +1,212 @@
+{
+  "diagnostic_parseability": {
+    "AIL": {
+      "cases": 10,
+      "json_parseable_pct": 100.0,
+      "structured_repair_hint_pct": 100.0
+    },
+    "C (gcc -fdiagnostics-format=json)": {
+      "cases": 5,
+      "json_parseable_pct": 100.0,
+      "structured_repair_hint_pct": 0.0
+    },
+    "Python": {
+      "cases": 5,
+      "json_parseable_pct": 0.0,
+      "structured_repair_hint_pct": 0.0
+    },
+    "Node.js": {
+      "cases": 5,
+      "json_parseable_pct": 0.0,
+      "structured_repair_hint_pct": 0.0
+    }
+  },
+  "error_recovery": {
+    "AIL (ail fix)": {
+      "total_bugs": 6,
+      "auto_repaired_to_green": 6,
+      "recovery_rate_pct": 100.0,
+      "idempotent_pct": 100.0
+    },
+    "C (gcc)": {
+      "total_bugs": 6,
+      "auto_repaired_to_green": 0,
+      "recovery_rate_pct": 0.0,
+      "note": "No built-in mechanical auto-fix CLI"
+    },
+    "Python": {
+      "total_bugs": 6,
+      "auto_repaired_to_green": 0,
+      "recovery_rate_pct": 0.0,
+      "note": "No built-in mechanical auto-fix CLI"
+    },
+    "Node.js": {
+      "total_bugs": 6,
+      "auto_repaired_to_green": 0,
+      "recovery_rate_pct": 0.0,
+      "note": "No built-in mechanical auto-fix CLI"
+    }
+  },
+  "time_to_green_5k_loc": {
+    "loc": 5000,
+    "AIL_check_fix_check_median_ms": 780.68,
+    "C_compile_check_median_ms": 801.69
+  },
+  "token_cost_20_tasks": {
+    "task_count": 20,
+    "total_tokens": {
+      "AIL": 395,
+      "C": 745,
+      "Python": 432,
+      "Node.js": 529
+    },
+    "per_task": [
+      {
+        "task": "hello",
+        "AIL": 19,
+        "C": 24,
+        "Python": 6,
+        "Node.js": 9
+      },
+      {
+        "task": "add",
+        "AIL": 21,
+        "C": 16,
+        "Python": 19,
+        "Node.js": 14
+      },
+      {
+        "task": "fact",
+        "AIL": 32,
+        "C": 28,
+        "Python": 27,
+        "Node.js": 24
+      },
+      {
+        "task": "fib",
+        "AIL": 51,
+        "C": 52,
+        "Python": 37,
+        "Node.js": 50
+      },
+      {
+        "task": "clamp",
+        "AIL": 41,
+        "C": 35,
+        "Python": 31,
+        "Node.js": 28
+      },
+      {
+        "task": "gcd",
+        "AIL": 53,
+        "C": 38,
+        "Python": 29,
+        "Node.js": 32
+      },
+      {
+        "task": "matmul",
+        "AIL": 10,
+        "C": 73,
+        "Python": 5,
+        "Node.js": 73
+      },
+      {
+        "task": "sdpa",
+        "AIL": 12,
+        "C": 42,
+        "Python": 57,
+        "Node.js": 19
+      },
+      {
+        "task": "lora",
+        "AIL": 16,
+        "C": 36,
+        "Python": 17,
+        "Node.js": 30
+      },
+      {
+        "task": "grad",
+        "AIL": 10,
+        "C": 30,
+        "Python": 28,
+        "Node.js": 30
+      },
+      {
+        "task": "safetensors",
+        "AIL": 15,
+        "C": 42,
+        "Python": 23,
+        "Node.js": 20
+      },
+      {
+        "task": "http_srv",
+        "AIL": 9,
+        "C": 44,
+        "Python": 24,
+        "Node.js": 31
+      },
+      {
+        "task": "json_scan",
+        "AIL": 13,
+        "C": 36,
+        "Python": 11,
+        "Node.js": 12
+      },
+      {
+        "task": "read_file",
+        "AIL": 12,
+        "C": 73,
+        "Python": 14,
+        "Node.js": 18
+      },
+      {
+        "task": "spawn_join",
+        "AIL": 19,
+        "C": 22,
+        "Python": 32,
+        "Node.js": 33
+      },
+      {
+        "task": "channel",
+        "AIL": 8,
+        "C": 20,
+        "Python": 23,
+        "Node.js": 24
+      },
+      {
+        "task": "mapreduce",
+        "AIL": 8,
+        "C": 35,
+        "Python": 15,
+        "Node.js": 25
+      },
+      {
+        "task": "fft",
+        "AIL": 8,
+        "C": 40,
+        "Python": 15,
+        "Node.js": 11
+      },
+      {
+        "task": "assert_near",
+        "AIL": 12,
+        "C": 31,
+        "Python": 13,
+        "Node.js": 25
+      },
+      {
+        "task": "vec_sum",
+        "AIL": 26,
+        "C": 28,
+        "Python": 6,
+        "Node.js": 21
+      }
+    ]
+  },
+  "build_determinism": {
+    "runs": 5,
+    "unique_sha256_count": 1,
+    "byte_identical_pct": 100.0,
+    "sha256": "6031be320d61dfe93448382863a6ec012741096e27e1280382c6fb761e592433"
+  }
+}

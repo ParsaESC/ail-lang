@@ -1,0 +1,25 @@
+/// AIL Standard Library — std::interop (v3.1.0)
+/// C ABI descriptors, Python/NumPy bridge, ONNX tensor handles, and WASM memory views.
+
+pub struct FfiSymbol { abi_id: i64, arg_count: i64, returns_ptr: bool }
+pub struct CBufferView { ptr_addr: i64, len_bytes: i64, elem_size: i64 }
+pub struct OnnxTensorDesc { rank: i64, elem_type: i64, total_elems: i64 }
+
+pub fn numpy_eval(expr: str) -> f64 { return py_eval_f64(expr); }
+pub fn ffi_cdecl(args: i64, ret_ptr: bool) -> FfiSymbol { return FfiSymbol { abi_id: 1, arg_count: args, returns_ptr: ret_ptr }; }
+pub fn ffi_stdcall(args: i64, ret_ptr: bool) -> FfiSymbol { return FfiSymbol { abi_id: 2, arg_count: args, returns_ptr: ret_ptr }; }
+pub fn ffi_is_stdcall(sym: &FfiSymbol) -> bool { return sym.abi_id == 2; }
+pub fn cbuf_new(addr: i64, len: i64, elem: i64) -> CBufferView { return CBufferView { ptr_addr: addr, len_bytes: len, elem_size: elem }; }
+pub fn cbuf_count(b: &CBufferView) -> i64 { if b.elem_size <= 0 { return 0; } return b.len_bytes / b.elem_size; }
+pub fn cbuf_is_null(b: &CBufferView) -> bool { return b.ptr_addr == 0; }
+pub fn cbuf_end_addr(b: &CBufferView) -> i64 { return b.ptr_addr + b.len_bytes; }
+pub fn onnx_desc_new(rank: i64, etype: i64, elems: i64) -> OnnxTensorDesc {
+    return OnnxTensorDesc { rank: rank, elem_type: etype, total_elems: elems };
+}
+pub fn onnx_desc_bytes(d: &OnnxTensorDesc) -> i64 {
+    if d.elem_type == 1 { return d.total_elems * 4; }
+    if d.elem_type == 11 { return d.total_elems * 8; }
+    return d.total_elems * 2;
+}
+pub fn wasm_pages_for_bytes(bytes: i64) -> i64 { return (bytes + 65535) / 65536; }
+pub fn wasm_bytes_for_pages(pages: i64) -> i64 { return pages * 65536; }

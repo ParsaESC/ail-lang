@@ -1,0 +1,45 @@
+{
+  "methodology": {
+    "llm_api_model": "None (offline/sandbox VM; deterministic compiler-loop & code-token metrics measured directly without LLM API fabrication)",
+    "raw_logs_dir": "benchmarks/raw/agent_logs/"
+  },
+  "diagnostic_parseability": {
+    "AIL (ail check --json)": {
+      "cases": 5,
+      "json_parseable_pct": 100.0,
+      "structured_repair_hint_pct": 100.0
+    },
+    "Rust (rustc --error-format=json)": {
+      "cases": 5,
+      "json_parseable_pct": 100.0,
+      "structured_repair_hint_pct": 0.0
+    },
+    "GCC (gcc -fdiagnostics-format=json)": {
+      "cases": 5,
+      "json_parseable_pct": 100.0,
+      "structured_repair_hint_pct": 0.0
+    },
+    "Clang (clang -fdiagnostics-format=json)": {
+      "cases": 5,
+      "json_parseable_pct": 0.0,
+      "structured_repair_hint_pct": 0.0
+    },
+    "Python (python3)": {
+      "cases": 5,
+      "json_parseable_pct": 0.0,
+      "structured_repair_hint_pct": 0.0
+    },
+    "Node.js (node)": {
+      "cases": 5,
+      "json_parseable_pct": 0.0,
+      "structured_repair_hint_pct": 0.0
+    }
+  },
+  "apples_to_apples_ttg_5k_loc": {
+    "loc": 5000,
+    "loop_definition": "identical check(buggy) -> apply fix -> check(green) across all languages",
+    "AIL_median_ms": 826.76,
+    "C_gcc_median_ms": 40.99,
+    "Rust_rustc_median_ms": 340.34
+  }
+}

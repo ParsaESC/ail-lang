@@ -1,0 +1,48 @@
+/// AIL Standard Library — std::windows::winrt (v3.1.0)
+/// WinRT HSTRING, ActivationFactory, AsyncAction, Toast notifications, and MSIX metadata.
+
+pub struct HString { length: i64, hash: i64, is_empty: bool }
+pub struct ActivationFactory { class_hash: i64, ref_count: i64 }
+pub struct WinRtAsyncAction { id: i64, status: i64, progress_pct: i64 }
+pub struct StorageFileInfo { size_bytes: i64, is_local: bool, read_only: bool }
+pub struct ToastPayload { template_id: i64, duration_sec: i64, silent: bool }
+pub struct DispatcherQueue { thread_id: i64, pending_items: i64, active: bool }
+pub struct PackageVersion { major: i64, minor: i64, build: i64, revision: i64 }
+pub struct AppWindowId { window_id: i64, display_id: i64 }
+
+pub fn winrt_hstring_empty() -> HString { return HString { length: 0, hash: 0, is_empty: true }; }
+pub fn winrt_hstring_new(len: i64, h: i64) -> HString { return HString { length: len, hash: h, is_empty: len == 0 }; }
+pub fn winrt_hstring_utf16_bytes(s: &HString) -> i64 { return (s.length + 1) * 2; }
+pub fn winrt_factory_new(cls: i64) -> ActivationFactory { return ActivationFactory { class_hash: cls, ref_count: 1 }; }
+pub fn winrt_factory_is_valid(f: &ActivationFactory) -> bool { return f.class_hash != 0 && f.ref_count > 0; }
+pub fn winrt_async_started(id: i64) -> WinRtAsyncAction { return WinRtAsyncAction { id: id, status: 0, progress_pct: 0 }; }
+pub fn winrt_async_complete(a: &WinRtAsyncAction) -> WinRtAsyncAction {
+    return WinRtAsyncAction { id: a.id, status: 1, progress_pct: 100 };
+}
+pub fn winrt_async_cancel(a: &WinRtAsyncAction) -> WinRtAsyncAction {
+    return WinRtAsyncAction { id: a.id, status: 2, progress_pct: a.progress_pct };
+}
+pub fn winrt_async_is_completed(a: &WinRtAsyncAction) -> bool { return a.status == 1; }
+pub fn winrt_storage_file(size: i64, local: bool, ro: bool) -> StorageFileInfo {
+    return StorageFileInfo { size_bytes: size, is_local: local, read_only: ro };
+}
+pub fn winrt_storage_can_write(f: &StorageFileInfo) -> bool { return f.is_local && !f.read_only; }
+pub fn winrt_toast_new(tmpl: i64, dur: i64, silent: bool) -> ToastPayload {
+    return ToastPayload { template_id: tmpl, duration_sec: dur, silent: silent };
+}
+pub fn winrt_toast_is_long(t: &ToastPayload) -> bool { return t.duration_sec >= 25; }
+pub fn winrt_dispatcher_new(tid: i64) -> DispatcherQueue { return DispatcherQueue { thread_id: tid, pending_items: 0, active: true }; }
+pub fn winrt_dispatcher_enqueue(q: &DispatcherQueue) -> DispatcherQueue {
+    return DispatcherQueue { thread_id: q.thread_id, pending_items: q.pending_items + 1, active: q.active };
+}
+pub fn winrt_dispatcher_drain(q: &DispatcherQueue) -> DispatcherQueue {
+    return DispatcherQueue { thread_id: q.thread_id, pending_items: 0, active: q.active };
+}
+pub fn winrt_pkg_version(maj: i64, min: i64, bld: i64, rev: i64) -> PackageVersion {
+    return PackageVersion { major: maj, minor: min, build: bld, revision: rev };
+}
+pub fn winrt_pkg_version_packed(v: &PackageVersion) -> i64 {
+    return v.major * 1000000 + v.minor * 10000 + v.build * 100 + v.revision;
+}
+pub fn winrt_app_window_id(wid: i64, did: i64) -> AppWindowId { return AppWindowId { window_id: wid, display_id: did }; }
+pub fn winrt_app_window_valid(w: &AppWindowId) -> bool { return w.window_id > 0; }

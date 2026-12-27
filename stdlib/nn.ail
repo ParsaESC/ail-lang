@@ -1,0 +1,65 @@
+/// AIL Standard Library — std::nn (v3.1.0)
+/// Neural network layers, attention, normalization, and optimizer state.
+
+pub struct LinearConfig { in_features: i64, out_features: i64, has_bias: bool }
+pub struct Conv2DConfig { in_channels: i64, out_channels: i64, kernel_size: i64, stride: i64, padding: i64 }
+pub struct LayerNormConfig { normalized_dim: i64, eps: f64 }
+pub struct AttentionConfig { d_model: i64, num_heads: i64, seq_len: i64, causal: bool }
+pub struct SgdConfig { lr: f64, momentum: f64, weight_decay: f64 }
+pub struct AdamConfig { lr: f64, beta1: f64, beta2: f64, eps: f64, step: i64 }
+pub struct DropoutConfig { prob: f64, training: bool }
+
+pub fn linear_tanh(t: Tape, x: i64, w: i64, b: i64) -> i64 {
+    let xw = ad_matmul(t, x, w);
+    let z = ad_add_bias(t, xw, b);
+    return ad_tanh(t, z);
+}
+pub fn linear_sigmoid(t: Tape, x: i64, w: i64, b: i64) -> i64 {
+    let xw = ad_matmul(t, x, w);
+    let z = ad_add_bias(t, xw, b);
+    return ad_sigmoid(t, z);
+}
+pub fn linear_relu(t: Tape, x: i64, w: i64, b: i64) -> i64 {
+    let xw = ad_matmul(t, x, w);
+    let z = ad_add_bias(t, xw, b);
+    return ad_relu(t, z);
+}
+pub fn nn_linear_new(in_f: i64, out_f: i64, has_bias: bool) -> LinearConfig {
+    return LinearConfig { in_features: in_f, out_features: out_f, has_bias: has_bias };
+}
+pub fn nn_linear_param_count(cfg: &LinearConfig) -> i64 {
+    let mut n = cfg.in_features * cfg.out_features;
+    if cfg.has_bias { n += cfg.out_features; }
+    return n;
+}
+pub fn nn_conv2d_new(in_c: i64, out_c: i64, k: i64, stride: i64, pad: i64) -> Conv2DConfig {
+    return Conv2DConfig { in_channels: in_c, out_channels: out_c, kernel_size: k, stride: stride, padding: pad };
+}
+pub fn nn_conv2d_param_count(cfg: &Conv2DConfig) -> i64 {
+    return cfg.out_channels * cfg.in_channels * cfg.kernel_size * cfg.kernel_size + cfg.out_channels;
+}
+pub fn nn_layernorm_new(dim: i64, eps: f64) -> LayerNormConfig {
+    return LayerNormConfig { normalized_dim: dim, eps: eps };
+}
+pub fn nn_attention_new(d_model: i64, num_heads: i64, seq_len: i64, causal: bool) -> AttentionConfig {
+    return AttentionConfig { d_model: d_model, num_heads: num_heads, seq_len: seq_len, causal: causal };
+}
+pub fn nn_attention_head_dim(cfg: &AttentionConfig) -> i64 { return cfg.d_model / cfg.num_heads; }
+pub fn nn_attention_qkv_params(cfg: &AttentionConfig) -> i64 { return 4 * cfg.d_model * cfg.d_model; }
+pub fn nn_sgd_new(lr: f64, momentum: f64, wd: f64) -> SgdConfig {
+    return SgdConfig { lr: lr, momentum: momentum, weight_decay: wd };
+}
+pub fn nn_sgd_step_scalar(param: f64, grad: f64, cfg: &SgdConfig) -> f64 {
+    return param - cfg.lr * (grad + cfg.weight_decay * param);
+}
+pub fn nn_adam_new(lr: f64, b1: f64, b2: f64, eps: f64) -> AdamConfig {
+    return AdamConfig { lr: lr, beta1: b1, beta2: b2, eps: eps, step: 0 };
+}
+pub fn nn_dropout_scale(cfg: &DropoutConfig) -> f64 {
+    if !cfg.training || cfg.prob <= 0.0 { return 1.0; }
+    return 1.0 / (1.0 - cfg.prob);
+}
+pub fn nn_mse_scalar(pred: f64, target: f64) -> f64 {
+    let d = pred - target;
+    return d * d;
+}

@@ -1,0 +1,70 @@
+/// ail_cli v3.2.0 — Pure-AIL Command-Line Argument & Flag Parser
+/// Classification: minimal-working (real argc/argv inspection, flag matching, and subcommand dispatch)
+
+use std::io;
+use std::test;
+
+pub enum CliCommand {
+    None = 0,
+    Build = 1,
+    Test = 2,
+    Help = 3,
+}
+
+pub struct CliOptions {
+    command: i64,
+    verbose: bool,
+    release: bool,
+    positional_count: i64,
+}
+
+pub fn cli_parse_flag(opts: &mut CliOptions, arg: str) -> bool {
+    if str_eq(arg, "-v") || str_eq(arg, "--verbose") {
+        opts.verbose = true;
+        return true;
+    }
+    if str_eq(arg, "-r") || str_eq(arg, "--release") {
+        opts.release = true;
+        return true;
+    }
+    if str_eq(arg, "-h") || str_eq(arg, "--help") {
+        opts.command = CliCommand::Help;
+        return true;
+    }
+    if str_eq(arg, "build") && opts.command == CliCommand::None {
+        opts.command = CliCommand::Build;
+        return true;
+    }
+    if str_eq(arg, "test") && opts.command == CliCommand::None {
+        opts.command = CliCommand::Test;
+        return true;
+    }
+    opts.positional_count += 1;
+    return false;
+}
+
+pub fn cli_parse_process_args() -> CliOptions {
+    let mut opts = CliOptions { command: CliCommand::None, verbose: false, release: false, positional_count: 0 };
+    let n = argc();
+    for i in 1..n {
+        cli_parse_flag(&mut opts, argv(i));
+    }
+    return opts;
+}
+
+fn main() -> i64 {
+    let mut opts = cli_parse_process_args();
+    // Self-test parsing simulated flags
+    assert(cli_parse_flag(&mut opts, "build"), "recognizes build subcommand");
+    assert(cli_parse_flag(&mut opts, "--release"), "recognizes --release");
+    assert(cli_parse_flag(&mut opts, "-v"), "recognizes -v");
+    assert(!cli_parse_flag(&mut opts, "src/main.ail"), "treats file path as positional");
+
+    assert_eq(opts.command, CliCommand::Build);
+    assert(opts.release, "release enabled");
+    assert(opts.verbose, "verbose enabled");
+    assert_eq(opts.positional_count, 1);
+
+    println("ail_cli: flag and subcommand parser checks passed");
+    return 0;
+}

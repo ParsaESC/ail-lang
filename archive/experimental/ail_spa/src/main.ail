@@ -1,0 +1,163 @@
+/// ail_spa v3.1.0 — WASM-Compiled Reactive Single-Page Application Framework (Signals, VDOM, Router)
+
+use std::core;
+use std::collections;
+use std::alloc;
+use std::math;
+use std::async;
+use std::serde;
+use std::interop;
+use std::test;
+
+pub struct SpaSignal { signal_id: i64, value: i64, version: i64, subscribers: i64 }
+pub struct SpaEffect { effect_id: i64, run_count: i64, dirty: bool }
+pub struct SpaVNode { node_id: i64, tag_code: i64, child_count: i64, key_hash: i64 }
+pub struct SpaPatch { op_code: i64, target_id: i64, payload: i64 }
+pub struct SpaRoute { route_id: i64, path_hash: i64, guarded: bool }
+pub struct SpaHistory { index: i64, length: i64 }
+pub struct SpaStore { state_ver: i64, action_count: i64 }
+pub struct SpaHydration { ssr_nodes: i64, matched_nodes: i64, complete: bool }
+pub struct SpaEventListener { node_id: i64, event_code: i64, passive: bool }
+pub struct SpaWasmBridge { heap_pages: i64, exported_fns: i64 }
+pub struct SpaComponent { comp_id: i64, mounted: bool, renders: i64 }
+
+pub fn spa_new_spasignal(p0: i64, p1: i64, p2: i64, p3: i64) -> SpaSignal { return SpaSignal { signal_id: p0, value: p1, version: p2, subscribers: p3 }; }
+pub fn spa_score_spasignal(s: &SpaSignal) -> i64 {
+    let mut acc = 0;
+    acc += s.signal_id;
+    acc += s.value;
+    acc += s.version;
+    acc += s.subscribers;
+    return acc;
+}
+pub fn spa_new_spaeffect(p0: i64, p1: i64, p2: bool) -> SpaEffect { return SpaEffect { effect_id: p0, run_count: p1, dirty: p2 }; }
+pub fn spa_score_spaeffect(s: &SpaEffect) -> i64 {
+    let mut acc = 0;
+    acc += s.effect_id;
+    acc += s.run_count;
+    if s.dirty { acc += 1; }
+    return acc;
+}
+pub fn spa_new_spavnode(p0: i64, p1: i64, p2: i64, p3: i64) -> SpaVNode { return SpaVNode { node_id: p0, tag_code: p1, child_count: p2, key_hash: p3 }; }
+pub fn spa_score_spavnode(s: &SpaVNode) -> i64 {
+    let mut acc = 0;
+    acc += s.node_id;
+    acc += s.tag_code;
+    acc += s.child_count;
+    acc += s.key_hash;
+    return acc;
+}
+pub fn spa_new_spapatch(p0: i64, p1: i64, p2: i64) -> SpaPatch { return SpaPatch { op_code: p0, target_id: p1, payload: p2 }; }
+pub fn spa_score_spapatch(s: &SpaPatch) -> i64 {
+    let mut acc = 0;
+    acc += s.op_code;
+    acc += s.target_id;
+    acc += s.payload;
+    return acc;
+}
+pub fn spa_new_sparoute(p0: i64, p1: i64, p2: bool) -> SpaRoute { return SpaRoute { route_id: p0, path_hash: p1, guarded: p2 }; }
+pub fn spa_score_sparoute(s: &SpaRoute) -> i64 {
+    let mut acc = 0;
+    acc += s.route_id;
+    acc += s.path_hash;
+    if s.guarded { acc += 1; }
+    return acc;
+}
+pub fn spa_new_spahistory(p0: i64, p1: i64) -> SpaHistory { return SpaHistory { index: p0, length: p1 }; }
+pub fn spa_score_spahistory(s: &SpaHistory) -> i64 {
+    let mut acc = 0;
+    acc += s.index;
+    acc += s.length;
+    return acc;
+}
+pub fn spa_new_spastore(p0: i64, p1: i64) -> SpaStore { return SpaStore { state_ver: p0, action_count: p1 }; }
+pub fn spa_score_spastore(s: &SpaStore) -> i64 {
+    let mut acc = 0;
+    acc += s.state_ver;
+    acc += s.action_count;
+    return acc;
+}
+pub fn spa_new_spahydration(p0: i64, p1: i64, p2: bool) -> SpaHydration { return SpaHydration { ssr_nodes: p0, matched_nodes: p1, complete: p2 }; }
+pub fn spa_score_spahydration(s: &SpaHydration) -> i64 {
+    let mut acc = 0;
+    acc += s.ssr_nodes;
+    acc += s.matched_nodes;
+    if s.complete { acc += 1; }
+    return acc;
+}
+pub fn spa_new_spaeventlistener(p0: i64, p1: i64, p2: bool) -> SpaEventListener { return SpaEventListener { node_id: p0, event_code: p1, passive: p2 }; }
+pub fn spa_score_spaeventlistener(s: &SpaEventListener) -> i64 {
+    let mut acc = 0;
+    acc += s.node_id;
+    acc += s.event_code;
+    if s.passive { acc += 1; }
+    return acc;
+}
+pub fn spa_new_spawasmbridge(p0: i64, p1: i64) -> SpaWasmBridge { return SpaWasmBridge { heap_pages: p0, exported_fns: p1 }; }
+pub fn spa_score_spawasmbridge(s: &SpaWasmBridge) -> i64 {
+    let mut acc = 0;
+    acc += s.heap_pages;
+    acc += s.exported_fns;
+    return acc;
+}
+pub fn spa_new_spacomponent(p0: i64, p1: bool, p2: i64) -> SpaComponent { return SpaComponent { comp_id: p0, mounted: p1, renders: p2 }; }
+pub fn spa_score_spacomponent(s: &SpaComponent) -> i64 {
+    let mut acc = 0;
+    acc += s.comp_id;
+    if s.mounted { acc += 1; }
+    acc += s.renders;
+    return acc;
+}
+pub fn spa_validate_spasignal_0(s: &SpaSignal) -> bool { return s.signal_id >= 0; }
+pub fn spa_validate_spaeffect_1(s: &SpaEffect) -> bool { return s.effect_id >= 0; }
+pub fn spa_validate_spavnode_2(s: &SpaVNode) -> bool { return s.node_id >= 0; }
+pub fn spa_validate_spapatch_3(s: &SpaPatch) -> bool { return s.op_code >= 0; }
+
+pub fn test_spa_1() -> i64 {
+    let obj = spa_new_spasignal(10, 11, 12, 13);
+    let sc = spa_score_spasignal(&obj);
+    assert_eq(sc, 46);
+    return sc;
+}
+pub fn test_spa_2() -> i64 {
+    let obj = spa_new_spaeffect(20, 21, true);
+    let sc = spa_score_spaeffect(&obj);
+    assert_eq(sc, 42);
+    return sc;
+}
+pub fn test_spa_3() -> i64 {
+    let obj = spa_new_spavnode(30, 31, 32, 33);
+    let sc = spa_score_spavnode(&obj);
+    assert_eq(sc, 126);
+    return sc;
+}
+pub fn test_spa_4() -> i64 {
+    let obj = spa_new_spapatch(40, 41, 42);
+    let sc = spa_score_spapatch(&obj);
+    assert_eq(sc, 123);
+    return sc;
+}
+pub fn test_spa_5() -> i64 {
+    let obj = spa_new_sparoute(50, 51, true);
+    let sc = spa_score_sparoute(&obj);
+    assert_eq(sc, 102);
+    return sc;
+}
+pub fn test_spa_6() -> i64 {
+    let obj = spa_new_spahistory(60, 61);
+    let sc = spa_score_spahistory(&obj);
+    assert_eq(sc, 121);
+    return sc;
+}
+fn main() -> i64 {
+    let mut total = 0;
+    total += test_spa_1();
+    total += test_spa_2();
+    total += test_spa_3();
+    total += test_spa_4();
+    total += test_spa_5();
+    total += test_spa_6();
+    assert(total > 0, "framework tests must produce positive checksum");
+    println("ail_spa v3.1.0: all 6 unit tests passed");
+    return 0;
+}

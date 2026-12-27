@@ -1,0 +1,100 @@
+<div align="center">
+
+# AIL (`ail-lang`) — v1.0.0
+
+**Agent-Native Compiled Systems & AI Programming Language**
+
+**English** | [فارسی](README.fa.md)
+
+[![Version](https://img.shields.io/badge/version-1.0.0-2563eb.svg)](CHANGELOG.md)
+[![CI](https://github.com/parsashabani6/ail-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/parsashabani6/ail-lang/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](LICENSE)
+[![Compiler](https://img.shields.io/badge/ailc--rs-zero--dep%20Rust-orange.svg)](ailc-rs/build.sh)
+[![Spec Budget](https://img.shields.io/badge/AIL__SPEC__MINI-%3C%20650%20tokens-8b5cf6.svg)](AIL_SPEC_MINI.md)
+
+</div>
+
+> **خلاصه فارسی:** زبان **AIL** یک زبان برنامه‌نویسی کامپایل‌شده و بومی ایجنت‌های هوش مصنوعی است که با کامپایلر مستقل راست (`ailc-rs` بدون وابستگی خارجی)، بازخورد زیر یک میلی‌ثانیه، پیام‌های خطای ۳۴ توکنی، سرور داخلی `MCP` و `LSP 3.17` و خروجی ایمن `ISO C11` طراحی شده است. برای مطالعه مستندات کامل فارسی به [README.fa.md](README.fa.md) مراجعه کنید.
+
+**AIL** is an **Agent-Native compiled systems & AI programming language** engineered for sub-millisecond feedback loops, compact machine-readable diagnostics, and safe native ISO C11 binaries.
+
+- **Single zero-dependency native compiler (`ailc-rs`)**: ~1.9 MB stripped binary built directly with `rustc` (zero external crates, zero `cargo`), shipping the full frontend, borrow checker, ISO C11 backend, package manager (`ail.toml` / `ail.lock`), stdio MCP server (`ailc-rs mcp`), and LSP 3.17 server (`ailc-rs lsp`).
+- **Sub-millisecond checks & `34`-token diagnostics**: `< 1 ms` cold check latency (`~0.09 ms` over persistent MCP), `34`-token compact JSON errors (`21.9x` smaller than `rustc`), and `10/10` idempotent zero-token auto-fixes (`ailc-rs fix`).
+- **Memory-safe native output**: Strict ISO C11 (`0` warnings under `gcc -std=c11 -Wall -Wextra -Werror`) with RAII ownership, NLL borrow checking, `Send`/`Sync` concurrency checks, and `0` leaks / `0` UB under ASan/LSan/UBSan.
+
+---
+
+## 5-Minute Quickstart
+
+### 1. Install
+```sh
+# Linux / macOS (builds ailc-rs from source with rustc, zero cargo needed)
+./scripts/install.sh --from-source
+
+# Optional: verify release archive checksums first
+./scripts/install.sh --verify-sha256 SHA256SUMS --from-source
+```
+
+On Windows PowerShell:
+```powershell
+pwsh -File scripts/install.ps1 -FromSource
+```
+
+### 2. Scaffold, Lock, Build & Run a Project
+```sh
+ailc-rs init hello_ail --template cli
+cd hello_ail
+ailc-rs lock .
+ailc-rs build --locked
+ailc-rs run
+```
+
+### 3. Connect AI Agents (MCP) or Editors (LSP)
+```sh
+# Start stdio MCP server for AI coding agents (Claude Desktop, Cursor, Gemini CLI, etc.)
+ailc-rs mcp
+
+# Start stdio LSP 3.17 server (diagnostics, hover, completion, go-to-definition, code actions)
+ailc-rs lsp
+```
+
+See [docs/MCP_SETUP.md](docs/MCP_SETUP.md) for agent client configuration and [docs/PROJECTS.md](docs/PROJECTS.md) for `ail.toml` / `ail.lock` workflows.
+
+---
+
+## 20-Task Multi-Language Evaluation (Honest Benchmark)
+
+Measured on Linux `x86_64` (`gcc 12.2.0`, `rustc 1.63.0`, `python3 3.11.2`) across **20 identical tasks** (20/20 identical outputs across AIL, Python, Rust, and C11; full breakdown in [audit/V416_AGENT_EVAL.md](audit/V416_AGENT_EVAL.md)):
+
+| Metric | AIL (`1.0.0`) | Python 3.11 | Rust 1.63 | C11 (`gcc -O2`) |
+| --- | ---: | ---: | ---: | ---: |
+| Source Tokens (20 tasks, BPE-proxy) | **1,539** | **1,104** | 1,640 | 2,330 |
+| Spec-Injection Overhead (`AIL_SPEC_MINI.md`) | ~604 (`chars/4`) | 0 | 0 | 0 |
+| Diagnostic Tokens (type error) | **34** | 61 | 745 | 283 |
+| Zero-Token Auto-Fix Rate (10 bug classes) | **10/10 (100%)** | N/A | N/A | N/A |
+| Check / Compile Latency (median) | **~1.0 ms** (`0.09 ms` MCP) | ~18 ms | 279.5 ms | 28.0 ms |
+| Execution Runtime (20-task median) | **0.80 ms** | 10.32 ms | 1.15 ms | **0.72 ms** |
+| Native Binary Size (20-task median) | 98.9 KB | interpreted | 11.6 MB | **15.9 KB** |
+
+### Where Python, Rust & C11 Still Win
+- **Pretraining familiarity**: LLMs already know Python, Rust, and C11 with `0` spec tokens. AIL requires injecting [AIL_SPEC_MINI.md](AIL_SPEC_MINI.md) (`< 650` tokens), which pays off over multi-file or multi-turn sessions rather than one-off throwaway scripts.
+- **Raw script conciseness**: Dynamically typed Python (`1,104` tokens) stays ~28% shorter than statically typed AIL (`1,539` tokens) for quick scripts.
+- **Minimal binary size**: Bare C11 binaries (`15.9 KB`) are smaller than AIL binaries (`98.9 KB`) because AIL links its RAII/JSON/TCP/AD runtime.
+- **Package ecosystem**: Rust (`crates.io`) and Python (`PyPI`) have vast third-party ecosystems; AIL currently supports local path dependencies via `ail.toml` + `ail.lock`.
+
+---
+
+## Documentation & Policies
+
+- [AIL_SPEC_MINI.md](AIL_SPEC_MINI.md) — `< 650`-token LLM system-prompt specification
+- [docs/SPEC_1_0.md](docs/SPEC_1_0.md) — Frozen AIL 1.0 language specification
+- [docs/PROJECTS.md](docs/PROJECTS.md) — Project scaffolding, `ail.toml`, and reproducible `ail.lock`
+- [docs/MCP_SETUP.md](docs/MCP_SETUP.md) — Built-in `ailc-rs mcp` stdio server guide
+- [docs/INTEROP.md](docs/INTEROP.md) — C ABI interop (`extern "C"`) and Python `ctypes` guide
+- [SECURITY.md](SECURITY.md) — Security policy, threat model, and sandboxing guidance
+- [GAPS.md](GAPS.md) — Honest ledger of verified capabilities vs. known limitations
+- [CHANGELOG.md](CHANGELOG.md) — Release history from `v3.1.0` through `v1.0.0`
+
+## License
+
+Dual-licensed under either **MIT** ([LICENSE-MIT](LICENSE-MIT)) or **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE)), at your option. See [LICENSE](LICENSE).

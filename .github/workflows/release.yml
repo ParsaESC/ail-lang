@@ -1,0 +1,26 @@
+name: AIL Release
+on:
+  push:
+    tags: ["v*"]
+jobs:
+  package:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - name: Build native runtime (Unix)
+        if: runner.os != 'Windows'
+        run: make build-runtime
+      - name: Archive release artifact
+        shell: bash
+        run: |
+          mkdir -p dist
+          tar -czf "dist/ail-${{ github.ref_name }}-${{ runner.os }}.tar.gz" ailc bin runtime stdlib docs playground README.md LICENSE || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ail-${{ runner.os }}
+          path: dist/

@@ -1,0 +1,23 @@
+/// Example 19: AI Inference Server with KV Cache & Batching (v3.1.0)
+use std::core;
+use std::nn;
+use std::net;
+
+pub struct InferenceRequest { req_id: i64, prompt_tokens: i64, max_new_tokens: i64 }
+pub struct KvBatchSlot { slot_id: i64, cached_tokens: i64, active: bool }
+
+pub fn kv_reserve(slot: i64, prompt: i64) -> KvBatchSlot { return KvBatchSlot { slot_id: slot, cached_tokens: prompt, active: true }; }
+pub fn kv_step(s: &KvBatchSlot, gen: i64) -> KvBatchSlot { return KvBatchSlot { slot_id: s.slot_id, cached_tokens: s.cached_tokens + gen, active: true }; }
+
+fn main() -> i64 {
+    let attn = nn_attention_new(4096, 32, 2048, true);
+    let req = InferenceRequest { req_id: 1, prompt_tokens: 128, max_new_tokens: 64 };
+    let kv0 = kv_reserve(0, req.prompt_tokens);
+    let kv = kv_step(&kv0, req.max_new_tokens);
+    let addr = addr_v4_localhost(8080);
+    assert_eq(nn_attention_head_dim(&attn), 128);
+    assert_eq(kv.cached_tokens, 192);
+    assert(addr_v4_is_loopback(&addr), "bound to localhost");
+    println("Example 19 (AI Inference Server): attention head & KV batch slot verified");
+    return 0;
+}

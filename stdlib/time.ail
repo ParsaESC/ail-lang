@@ -1,0 +1,7 @@
+/// AIL Standard Library — std::time (v4.4.0)
+/// Runtime-backed monotonic clock, Unix epoch clock, and millisecond sleep.
+
+pub fn monotonic_ms() -> i64 { return time_monotonic_ms(); }
+pub fn unix_ms() -> i64 { return time_unix_ms(); }
+pub fn sleep_ms(ms: i64) -> void { time_sleep_ms(ms); }
+pub fn elapsed_ms(start_ms: i64) -> i64 { return time_monotonic_ms() - start_ms; }

@@ -1,0 +1,8 @@
+fn main() {
+    let doc = "{\"name\":\"ail\",\"score\":99}";
+    let v = if json_is_valid(doc) { 1 } else { 0 };
+    let nm = json_get_str(doc, "name");
+    let sc = json_get_i64(doc, "score");
+    let esc = json_escape("a\"b");
+    println(f"valid={v} name={nm.as_str()} score={sc} esc={esc.as_str()}");
+}

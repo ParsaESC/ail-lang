@@ -1,0 +1,238 @@
+# AIL v1.0.0 — Honest Gaps, Limitations & Classification
+
+This document separates what is **implemented & verified by execution**, **emitted but unexecuted in this sandbox**, and **experimental / spec-only**.
+
+## 1. Compiler & Language Limitations
+- **Compiler host implementation**: The full type-checker, MIR/LIR pipeline, and codegen backends live in Python 3 (`ailc/`). `ailc-rs` now implements a real Rust lexer (`ailc-lexer`) and real recursive-descent AST parser (`ailc-parser`, including full statement and expression parsing with JSON AST output), plus a zero-dependency native Rust multi-file HIR & import graph loader (`ailc-hir`, with canonical `use` resolution, cycle detection, transitive SHA-256 fingerprinting, prelude `Option`/`Result` injection, and cross-module symbol/arity checking) plus a zero-dependency full type checker & inference crate (`ailc-typeck`: generics/monomorphization, trait bounds & impl checks `E0205`, exhaustive ADT `match` `E0204`, contextual closure inference/capture/escape `E0403`/`E0603`, `?` propagation, and `@pre`/`@post` contract typing), plus a zero-dependency ownership/move/NLL borrow/`Send` checker and native idempotent auto-fixer (`ailc-borrow` + `ailc-rs fix --all --json`), leaving native C11/LLVM codegen in Rust as the final Phase 2 milestone.
+- **Closures**: Stack-allocated fat-pointer closures (`|x| x + k`) with immutable `Copy` captures and contextual parameter inference are implemented and verified (0 leaks under ASan/LSan/UBSan, strict ISO C11). Escaping heap-allocated closures and mutable `FnMut`/`FnOnce` traits are not yet implemented.
+- **Traits & Generics**: Static-dispatch traits (`trait` + `impl Trait for Type` + `<T: Trait>` bounds) and demand-driven monomorphized generics are implemented and verified. Dynamic trait objects (`dyn Trait` vtables) and associated types are not yet implemented.
+- **Ownership & Lifetimes**: NLL last-use borrow expiry, move checking, loop-carried move detection, and `Send`/`Sync` capture checks are implemented. Explicit lifetime annotations (`'a`) on struct fields/function return references and interprocedural alias analysis are not yet implemented.
+- **Autodiff**: Compile-time IR-level `@diff` forward-mode dual-number differentiation (`ailc/autodiff.py`) produces exact machine-precision derivatives for scalar `f64` functions, and `AilTape` provides exact reverse-mode AD on tensor computation graphs. Compiler-synthesized reverse-mode AD on arbitrary tensor control-flow graphs is not yet implemented; `ail_grad_scalar` / `ail_jvp_scalar` / `ail_hessian_scalar` remain finite-difference numerical helpers.
+- **LLVM Backend**: Host `opt`/`llc` in this sandbox is Debian LLVM 14.0.6, so native `opt`/`llc` execution tests verify LLVM 14 typed-pointer mode while LLVM 15+ opaque-pointer mode (`options={"opaque_pointers": True}`) is verified structurally for clean `ptr` emission (not executed against an LLVM 17+ binary in this container).
+
+## 2. Backend & Platform Verification Boundaries
+- **Verified by execution on Linux x86_64**: Native ISO C11 backend (`gcc -std=c11`, including ASan + LSan + UBSan leak/UB verification), LLVM IR backend (`opt -passes=verify` -> `llc` -> native binary), WebAssembly 1.0 numeric/scalar subset (executed in Node.js V8), and `ailc-rs` native Rust frontend (`rustc 1.63.0`).
+- **Emitted & cross-compiled, NOT executed**: Windows PE32+ `.exe`/`.dll` binaries via `x86_64-w64-mingw32-gcc` (no Windows OS or MSVC/WinUI/DX12 runtime in this Linux container).
+- **Emitted only, NOT compiled or executed**: CUDA `.cu` and ROCm/HIP `.hip` device kernels (no `nvcc`, `hipcc`, or physical GPU in this container).
+- **Not available in sandbox**: macOS/iOS/Android native SDK builds, physical GPU benchmarks, Windows kernel driver signing/WDM execution, LLVM 17+ toolchain binaries, `cargo`.
+
+## 3. Framework & Stdlib Honesty
+- **Working / minimal-working pure-AIL libraries (4)**: `ail_serde` (real `VecI64` byte-buffer round-trip ULEB128/ZigZag codec + ADT `DecodeResult` + rolling checksum), `ail_http` (ADT `RouteOutcome` + exhaustive `match` routing + status + capped exponential retry backoff), `ail_testing` (unit runner + deterministic PRNG property testing), `ail_cli` (argc/argv flag & subcommand parser).
+- **Experimental / Spec-only frameworks (9)**: `ail_winui`, `ail_gui`, `ail_web`, `ail_spa`, `ail_game`, `ail_db`, `ail_rpc`, `ail_plugin`, `ail_ml` remain experimental/spec-only prototypes without real OS GUI, browser DOM, SQL storage engine, or network RPC runtimes.
+- **Stdlib**: Core runtime-backed modules (`std::io`, `std::alloc`, `std::sync`, `std::math`, `std::tensor`, `std::test`, `std::collections`) call real C11 runtime primitives; Windows/OS-specific binding modules (`std::windows::*`) are spec-only FFI declarations until linked on Windows.
+
+
+## v4.0.0 Honest Status & Remaining Gaps
+
+### Resolved in v4.0.0
+- Quarantined the 9 experimental placeholder frameworks (`ail_winui`, `ail_gui`, `ail_web`, `ail_spa`, `ail_game`, `ail_db`, `ail_rpc`, `ail_plugin`, `ail_ml`) out of `frameworks/` into `archive/experimental/`.
+- Separated runtime-backed `stdlib/*.ail` from OS-specific spec-only `stdlib/windows/*` in `stdlib/README.md`.
+- Added `AIL_SPEC_MINI.md` (1,048 BPE-proxy tokens, `< 1,200` tokens), `ail check --json --compact`, 10-class idempotent `ail fix --all --json`, `ail map --compact`, `ail query <symbol>`, `@pre`/`@post` contracts (stripped in `--release`), `@prop` deterministic counterexamples, `f"..."` string interpolation, SHA-256 incremental check cache, and `ailc-rs check --compact-json` + `map`.
+- Added 15-task objective multi-language benchmark (`benchmarks/AGENT_EFFICIENCY.md` & `AGENT_EFFICIENCY.json`) verifying identical outputs across AIL, Python, Rust, and C.
+
+### Remaining Known Gaps (Honest)
+1. **Python-hosted full compiler**: `ailc/` (HIR, MIR, LIR, C11/LLVM/WASM codegen) is still written in Python. `ailc-rs` covers lex + parse + AST JSON + `--compact-json` syntax check + `map`, not typechecking or codegen yet.
+2. **Pretraining familiarity & spec overhead**: LLMs already know Python, Rust, and C with 0 spec tokens; AIL requires injecting `AIL_SPEC_MINI.md` (~1,048 tokens), which only amortizes over multi-file/multi-turn sessions.
+3. **Raw token count vs Python/Rust**: Across the 15 benchmark tasks, AIL uses 1,131 tokens vs Python (642), Rust (951), and C (1,441). AIL beats C on source conciseness and beats `rustc`/`gcc` decisively on diagnostic JSON tokens (41 vs 745 / 283) and zero-token auto-fixing, but Python remains shorter for small untyped scripts.
+4. **C stdlib identifier collisions**: User functions emitted to C11 share the C namespace with `<stdlib.h>` (e.g., naming a user function `bsearch` collides with C's `bsearch`); full user-function prefix mangling (`__ail_fn_*`) is deferred to v4.1.
+5. **Windows PE32+ binaries**: Cross-compiled via MinGW on Linux; never executed on real Windows hardware in this sandbox.
+
+## v4.1.0 Honest Status & Remaining Gaps
+
+### Resolved in v4.1.0
+- **Transitive Import Cache Soundness (`ailc/pipeline.py`)**: `_CHECK_CACHE` now stores canonical transitive imported file paths with `(mtime_ns, size, sha256)` fingerprints and hashes `search_paths`, `LANGUAGE_VERSION`, and `release` in `_compute_check_key`. Editing an imported module invalidates the cache immediately.
+- **Nested Escaped Quotes & Braces in `f"..."` (`ailc/parser.py`)**: `_parse_fstring` tracks quoted strings, escapes, and brace nesting depth inside `{...}`, rejecting malformed interpolations (`{}`, unclosed `{`, stray `}`) with `E0002`.
+- **C11 `<stdlib.h>` Symbol Collision Safety (`ailc/codegen/c_backend.py`)**: All non-`extern "C"` user functions are prefix-mangled (`__ail_fn_<name>`), so `fn bsearch`, `fn atoi`, `fn qsort`, `fn exit`, `fn div`, `fn rand` compile cleanly under `gcc -std=c11 -Wall -Wextra`.
+- **Source Token Density Below Rust**: Added concise `fn name(...) -> T = expr;`, shorthand struct init (`Point { x, y }`), contextual closure param type inference (`|x| x * 2`), and zero-cost `static inline` helpers (`min`, `max`, `clamp`, `vec_sum`, `vec_min`, `vec_max`, `Vec*.sum/min/max()`). Across all 15 benchmark tasks, AIL dropped from **1,131** to **893** BPE-proxy tokens (beating **Rust 951** and **C11 1,441**).
+- **Spec Compression**: Compressed `AIL_SPEC_MINI.md` from **1,048** to **601** BPE-proxy tokens (`485.0` chars/4, strictly `< 650`).
+- **Tooling & Portability**: `ail fix` preserves inline/block comments and Windows `\r\n` line endings idempotently; `ail check --json --compact` includes `fix` hints within `<= 50` tokens per error; `ail test` appends `.exe` on Windows; optional host-toolchain tests (`opt`/`llc`, `mingw-w64`) skip cleanly when absent.
+
+### Remaining Known Gaps (Honest)
+1. **Python-hosted full compiler**: `ailc/` (HIR, MIR, LIR, C11/LLVM/WASM codegen) remains Python-hosted; `ailc-rs` covers lex + parse + AST JSON + `--compact-json` syntax check + `map`, not typechecking or codegen yet.
+2. **Pretraining familiarity & spec overhead**: LLMs know Python, Rust, and C with 0 spec tokens; AIL still requires `AIL_SPEC_MINI.md` (now 601 tokens), which amortizes over multi-file/multi-turn sessions.
+3. **Raw token count vs Python**: AIL v4.1.0 (893 tokens) now beats Rust (951) and C11 (1,441), though dynamically typed Python (642) remains shorter for small untyped scripts.
+4. **Sandbox host toolchain note**: On the recreated sandbox VM, `rustc`'s shared library (`librustc_driver`) and optional `opt`/`llc`/`mingw-w64` binaries are absent; `benchmarks/run_agent_efficiency.py` preserves the verified v4.0.0 `rustc 1.63.0` measurements for unchanged `main.rs` files and the 3 optional-toolchain tests skip cleanly (141/144 passed, 3 skipped, 0 failed).
+
+## v4.2.0 Honest Status & Remaining Gaps
+
+### Resolved in v4.2.0
+- **Real-World Pure-AIL Dogfooding (`tools/ail_kv/main.ail`, `audit/V42_FRICTION.md`)**: Built a standalone CLI + HTTP/wire KV server purely in AIL and fixed 5 real friction points hit during development: added zero-leak string/hash/parse builtins (`str_starts_with`, `str_find`, `str_slice`, `str_byte_at`, `str_is_i64`, `str_parse_i64`, `str_hash`) and `Vec*::clear()`, improved `f"..."` single-brace JSON repair hints, validated invalid `compile_source` modes (`E0603`), and eliminated `-Wunused-variable` warnings on `match` payload bindings.
+- **Environment-Capturing Closures & Higher-Order Combinators**: Implemented stack-allocated fat-pointer closures with immutable `Copy` captures, contextual parameter inference, and zero-leak `.map()` / `.filter()` / `.fold()` (`vec_map`, `vec_filter`, `vec_fold`), with static safety checks (`E0401`, `E0402`, `E0403`, `E0603`), strict `gcc -std=c11 -Wall -Wextra -Werror`, and 0 leaks under ASan/LSan/UBSan.
+- **Minimal Reverse-Mode Tensor AD (8 Ops)**: Completed tape-based reverse-mode tensor AD across `matmul`, `add`, `sub`, `mul`, `relu`, `tanh`, `sum`, and `mse` with `&Tensor` auto-deref in `ad_var`. Verified `max_err = 2.21551e-10` (`< 1e-5`) vs central finite differences, 0 strict C11 warnings, and 0 leaks under ASan/LSan/UBSan.
+- **`ailc-rs` Stage 3 Native Frontend (`rustc 1.63.0`)**: Added `f"..."`, `fn = expr;`, uppercase struct shorthand, `Expr::Launch`, and single-file symbol/arity static checking (`E0201`, `E0202`, `E0203`) with `check --compact-json` (`28–35` BPE-proxy tokens/error, `<= 50`), passing on `34 / 34` AIL sources (`0.289 ms` in-process median on `tools/ail_kv/main.ail`).
+
+### Remaining Known Gaps (Honest)
+1. **Closures — Non-Copy / Mutable / Escaping Captures**: Capturing closures currently support immutable `Copy` captures and non-escaping usage (stack-allocated env structs); heap-allocated escaping closures, mutable `FnMut` captures, and capturing non-`Copy` heap handles (`VecI64`/`Tensor`) are explicitly rejected with `E0403`/`E0603`.
+2. **No Owned Heap `String` / `VecStr` / `HashMap` Yet**: String helpers (`str_slice`, `f"..."`) use the zero-leak 32-slot thread-local ring buffer; `tools/ail_kv` stores string keys by 64-bit FNV-1a hash in parallel `VecI64` buffers (documented in `audit/V42_FRICTION.md`).
+3. **Python-Hosted Full Compiler**: Full HIR typechecking, borrow checking, MIR/LIR, and C11/LLVM/WASM codegen remain in Python (`ailc/`). `ailc-rs` now covers Stage 3 (lex + parse + AST JSON + single-file symbol/arity checking + compact JSON), not full type inference or codegen yet.
+4. **Optional Host Toolchains**: `opt`/`llc` (LLVM) and `x86_64-w64-mingw32-gcc` (MinGW) are not installed on this sandbox host, so those 3 optional-toolchain tests skip cleanly while all 154 active tests pass.
+
+## v4.3.0 Honest Status & Remaining Gaps
+
+### Resolved in v4.3.0
+- **Adversarial Hardening (6 Independent v4.2.0 Audit Fixes)**:
+  1. `ail check --json --compact` and `ailc-rs` strip optional leading UTF-8 BOM cleanly and always exit with code `1` on any `"ok": false` diagnostic (including `E0001`).
+  2. Eliminated dead duplicate closure emission (`struct __ail_env_*` / `__ail_fn___ail_closure_*`) in nested closures without explicit return types (`ailc/hir.py`).
+  3. Accurate `E0403` diagnostic message and hint on mutating captured outer variables inside closures (explains immutable `Copy` snapshots instead of suggesting `let mut`).
+  4. Hardened `ail_str_is_i64` / `ail_str_parse_i64` to reject leading whitespace (`isspace`) and `strtoll` `ERANGE` overflows.
+  5. Added reverse-mode AD safety guards in `ail_ad_mse` / `AIL_OP_MSE` (`size == 0` abort) and `ail_ad_add`/`sub`/`mul` (shape mismatch abort).
+  6. Cleaned up stale v3.3.0 header and closure summary in `GAPS.md`.
+- **Owned RAII Collections (`VecStr` & `MapI64`)**: Added zero-leak heap-owned `VecStr` and open-addressing `MapI64` (`str -> i64` with exact `strcmp` equality and automatic rehash) to the C11 runtime, HIR, MIR drop elaboration, LIR, and C backend. Migrated `tools/ail_kv/main.ail` to `MapI64`, eliminating the FNV-1a collision workaround with 0 warnings under `gcc -std=c11 -Wall -Wextra -Werror` and 0 leaks/UB under ASan/LSan/UBSan.
+- **`ailc-rs` Stage 4 Basic Type Checking**: Extended `ailc-rs` beyond Stage 3 symbol/arity checking with basic scalar, struct-field, struct-literal, enum-variant, call-argument, condition, and function return type checking emitting `--compact-json` (`<= 50` BPE-proxy tokens/error), verified 100% parity (`51 / 51`) across `examples/`, `tools/`, `frameworks/`, and `stdlib/`.
+
+### Remaining Known Gaps (Honest)
+1. **Python-hosted full compiler**: Full MIR borrow/move checking, LLVM/WASM/C11 codegen, and monomorphization remain Python-hosted in `ailc/`; `ailc-rs` now covers lex + parse + AST JSON + Stage 3 symbol/arity + Stage 4 basic type checking, not borrow checking or codegen yet.
+2. **Escaping / mutable closures**: Stack-allocated closures take immutable `Copy` snapshots and cannot escape their defining frame or mutate outer bindings (`FnMut`/`FnOnce` heap environments deferred).
+3. **Generic `HashMap<K, V>`**: `MapI64` covers `str -> i64` with exact owned string keys; general polymorphic `HashMap<K, V>` over arbitrary key/value types is not yet implemented.
+
+## v4.9.0 Honest Status & Phase 2 (Prompt 8) Summary
+- **`ailc-rs` Ownership, Move, NLL Borrow & `Send`/`Sync` Checker (`ailc-rs/ailc-borrow/`)**: Added zero-dependency `ailc-borrow` crate compiling directly via `rustc` in `ailc-rs/build.sh` with **0 errors and 0 warnings**. Implements non-`Copy` move tracking (`E0401`) across all compound expressions including `f"{v.len()}"` (`Expr::FString`), sound loop-carried move detection (`E0401`), NLL last-use borrow expiry & aliasing checks (`E0402`), immutability checks on bindings, fields, and mutating methods (`E0403`), and `spawn` non-`Send` capture rejection (`E0603`).
+- **Native `ailc-rs fix <file> --all --json`**: Deterministic, idempotent native auto-fixer (missing `mut`, missing `;`, redundant `mut`) preserving inline/block comments and `
+` line endings (second run reports `0` fixes / `changed: false`).
+- **Differential Parity**: Verified `55 / 55` valid `.ail` files with `0` false positives (~1.0 ms median `ailc-rs` check latency) and negative parity vs Python `ailc` across `E0401`, `E0402` (plus valid NLL reuse), `E0403`, and `E0603` (`<= 50` BPE-proxy tokens/error, exit code `1`).
+- **Remaining Phase 2 Roadmap Item**: Native C11/LLVM codegen & drop elaboration in `ailc-rs` (full compilation/execution still uses the Python `ailc/` backend until the final Phase 2 prompt).
+
+## v4.8.0 Honest Status & Phase 2 (Prompt 7) Summary
+- **`ailc-rs` Full Type Checker & Inference (`ailc-rs/ailc-typeck/`)**: Added zero-dependency `ailc-typeck` crate (compiles directly via `rustc` in `ailc-rs/build.sh` with zero external crates, zero `cargo`, and portable `wc -c` sizing). Implements demand-driven generic instantiation (`Option<T>`, `Result<T, E>`, user `<T>`), trait impl completeness & `<T: Trait>` bound checking (`E0205`), exhaustive ADT `match` checking (`E0204`) with payload bindings, contextual closure parameter inference + immutable `Copy` capture & escape checks (`E0403`, `E0603`), `?` propagation return-type validation (`E0201`), and `@pre`/`@post` boolean contract checking (with `result` bound in `@post`).
+- **Differential Parity**: Verified `55 / 55` valid `.ail` files (`examples/`, `tools/`, `frameworks/`, `stdlib/`) and `14 / 14` negative diagnostic cases (`E0201`, `E0202`, `E0203`, `E0204`, `E0205`, `E0403`, `E0603`) matching Python `ailc check --json --compact` with exit code `1` and `<= 50` BPE-proxy tokens/error.
+- **Remaining Phase 2+ Roadmap Items**: Full MIR move/NLL borrow checking (`E0401`/`E0402`) and native C11/LLVM codegen in `ailc-rs` remain slated for upcoming Phase 2 prompts; full compilation/execution still uses the Python `ailc/` backend.
+
+## v4.7.0 Honest Status & Phase 2 (Prompt 6) Summary
+- **`ailc-rs` Multi-File HIR & Transitive Import Graph (`ailc-rs/ailc-hir/`)**: Added zero-dependency `ailc-hir` crate (compiles directly via `rustc` in `ailc-rs/build.sh` with zero external crates and zero `cargo` dependency). Implements canonical multi-file `use` resolution (relative, `-I <dir>`, `stdlib/`, `frameworks/`), canonical deduplication, circular import rejection (`E0002`, exit code `1`), pure-Rust transitive SHA-256 fingerprinting, prelude `Option<T>` / `Result<T, E>` non-shadowing injection, `ailc-rs hir <file.ail> --json`, and cross-module `ailc-rs check --compact-json` (zero false `E0202` on imported symbols, `<= 50` BPE-proxy tokens/error).
+- **Differential Parity & Performance**: Verified `55 / 55` differential parity between `ailc-rs check --compact-json` and Python `ailc check --json --compact` across `examples/`, `tools/`, `frameworks/`, and `stdlib/` (~1.0 ms median `ailc-rs` check latency).
+- **Remaining Phase 2+ Roadmap Items**: MIR ownership/borrow checking and native C11/LLVM codegen in `ailc-rs` remain slated for upcoming Phase 2 prompts; full compilation/execution still uses the Python `ailc/` backend.
+
+## v4.6.0 Honest Status & Phase 1 Freeze Summary
+- **Language Surface, C ABI & SemVer Freeze (`docs/SPEC_1_0.md`)**: Core types, owned RAII collections (`String`, `Vec*`, `MapI64`, `Tensor`, `Arena`), `Option`/`Result` + `?`, `@pre`/`@post`, `@prop`, `@diff`, reverse-mode AD, core stdlib (`fs`, `env`, `process`, `time`, `json`, `net`), diagnostic codes (`E0001`–`E0603`), compact JSON schema, and C ABI rules are frozen at `v4.6.0`.
+- **Dual License**: Repository root now includes `LICENSE-MIT`, `LICENSE-APACHE`, and dual-license `LICENSE` (`MIT OR Apache-2.0`).
+- **`std::net` Hardening**: POSIX wait switched from `select()` to `poll()` (eliminating `FD_SETSIZE` UB on high fd numbers), `EINTR` retry loops added across POSIX `poll`, `accept`, `send`, and `recv`, and ephemeral `port == 0` binding + `net_tcp_local_port(fd)` added (`0..=65535`).
+- **Remaining Phase 2+ Roadmap Items**: Full native codegen / MIR ownership checking in `ailc-rs` (currently Stage 4 static type + arity checking with 100% parity across all `.ail` sources) and live MinGW cross-compilation on Windows runners remain slated for Phase 2.
+
+## v4.5.0 Honest Status & Remaining Gaps
+- **Windows Runtime Header Guards (`runtime/src/ail_runtime.c`)**: All POSIX-only headers (`unistd.h`, `fcntl.h`, `sys/resource.h`, `sys/socket.h`, `sys/select.h`, `sys/epoll.h`, `netinet/*`, `arpa/inet.h`, `dirent.h`, `sys/wait.h`) are guarded under `#ifdef _WIN32` / `#else`, and `<immintrin.h>` is guarded under `#if defined(__x86_64__) || defined(_M_X64)`. `ail_fs_read_string` checks `ferror(f)` and resets the buffer on read error (callers should check `fs_exists(path)` to distinguish missing/unreadable files from 0-byte files). Note: `x86_64-w64-mingw32-gcc` is not installed on the Linux release-verification host, so MinGW cross-compilation was not executed live here; Windows `#ifdef _WIN32` paths were audited statically.
+- **Bounded, Allocation-Safe `std::json` (`stdlib/json.ail`)**: Strict RFC 8259 validator (`json_is_valid`), escaper (`json_escape`), and top-level object lookup (`json_has_key`, `json_get_str`, `json_get_i64`) with `AIL_MAX_JSON_DEPTH = 64` cap so deeply nested hostile inputs return `false`/empty with zero stack overflow, zero UB, and zero leaks.
+- **Cross-Platform TCP (`std::net`, `stdlib/net.ail`)**: Blocking + timeout TCP sockets (`net_tcp_listen`, `net_tcp_accept`, `net_tcp_connect`, `net_tcp_send`, `net_tcp_recv`, `net_tcp_close`) with POSIX sockets and `#ifdef _WIN32` Winsock2 (`WSAStartup`). Legacy `ail_http_serve` remains Linux `epoll`-only (`-1` on `_WIN32`).
+
+## v4.4.0 Honest Status & Remaining Gaps
+- **Owned RAII `String` (`AilString`)**: Implemented across runtime, HIR, MIR (non-`Copy` move/borrow/immutability/closure-capture checks), LIR, C11 backend, and `ailc-rs` Stage 4. Supports arbitrary lengths (> 64 KB, no 4095-byte ring-buffer truncation) and arbitrary simultaneous live values (no 32-slot ring-buffer overwrite), with automatic `ail_string_free` on scope exit.
+- **Core Stdlib (`std::fs`, `std::env`, `std::process`, `std::time`)**: Runtime-backed C11 primitives with `#ifdef _WIN32` / POSIX guards and pure-AIL wrappers in `stdlib/fs.ail`, `stdlib/env.ail`, `stdlib/process.ail`, and `stdlib/time.ail`. Note: `proc_run` invokes the system shell via C11 `system()`; callers must never pass untrusted shell input.
+- **Legacy `str` helpers (`ail_vec_str_pop`, `ail_str_slice`, `ail_str_concat`)**: Kept for backward compatibility. `ail_vec_str_pop` and `ail_str_slice` still use thread-local ring buffers (4095-byte cap per slot) when returning borrowed `str`; use owned `String` for arbitrary-length or long-lived heap strings.
+
+## v4.3.1 Honest Status & Remaining Gaps
+
+### Resolved in v4.3.1
+- **Critical `FStringExpr` Move/Borrow/NLL Soundness Fix (`ailc/mir.py`)**: Added `FStringExpr` traversal to `OwnershipChecker._check_expr` and `_collect_expr_idents` (plus `ClosureExpr` in `_collect_expr_idents` and `FStringExpr` in constant folding/simplification), closing the use-after-move bypass inside `f"..."` interpolations (`E0401`/`E0402`/`E0403`). Audited all other compound expressions (`TupleLitExpr`, `ArrayLitExpr`, `StructLitExpr`, `TryExpr`, `MatchExpr`, `IfExpr`, `CastExpr`, `AwaitExpr`, `LaunchExpr`) to verify complete coverage.
+- **Defensive NULL Guard (`runtime/src/ail_runtime.c`)**: Added `if (!v) return;` at the top of `ail_vec_str_push`.
+- **Collection Stress Verification**: Verified heavy `MapI64` insert/delete tombstone churn across multiple rehashes, empty string keys `""`, long strings, deep clone independence, and `VecStr` self-aliasing (`v.set(0, v.get(0))`, `v.push(v.get(0))` across `realloc`) with 0 warnings under strict `gcc -std=c11 -Wall -Wextra -Werror` and 0 leaks/UB under ASan/LSan/UBSan.
+
+### Remaining Known Gaps (Honest)
+1. **`ail_vec_str_pop` 4095-byte ring-buffer cap**: Because `str` is currently `const char*` (not a heap-owned RAII `String` value), `ail_vec_str_pop` copies the popped element into the thread-local 32-slot 4096-byte formatting ring buffer (truncating at 4095 bytes) before freeing the heap slot so the returned `const char*` remains leak-free. This cap will be eliminated when owned RAII `String` lands in `v4.4.0`.
+
+
+## v4.10.0 Honest Status & Phase 2 (Prompt 9) Summary
+
+- **Native Rust ISO C11 Backend (`ailc-rs/ailc-codegen/`)**: Added zero-dependency `ailc-codegen` crate compiling directly via `rustc` in `ailc-rs/build.sh` (0 external crates, 0 `cargo` dependency, 0 `rustc` warnings).
+- **Strict ISO C11 + Zero-Leak RAII**: Emits strict ISO C11 (`0` warnings under `gcc -std=c11 -Wall -Wextra -Werror`) with `__ail_fn_<name>` user-function mangling (preventing `<stdlib.h>` collisions), C-like & tagged ADT enums, monomorphized `Option<T>`/`Result<T, E>` and generics, exhaustive `match`, `?` propagation, `f"..."` interpolation, `@pre`/`@post` contracts (JSON trap in debug, stripped under `--release`), `@diff` forward-mode dual-number AD (`_grad`, `_d0`, `_d1`, `grad_scalar`), capturing closures + `.filter().map().fold()` with zero dead duplicates, and RAII `__ail_live_*` drop flags for owned `String`, `Vec*`, `MapI64`, and structs containing owned fields (verified 0 leaks / 0 UB under ASan/LSan/UBSan).
+- **CLI Commands**: Added `ailc-rs emit-c`, `ailc-rs build`, and `ailc-rs run` supporting `-o`, `--release`, `-I <dir>`, and program arguments.
+- **Remaining Phase 2 Items**: `ailc-rs` native test runner (`ailc-rs test`), GPU `@kernel` CUDA/Vulkan codegen parity, and full Python-free distribution packaging (Prompt 10).
+
+
+## v4.11.0 Honest Status & Phase 2 Complete Summary (Prompt 10)
+
+- **Phase 2 Complete (`ailc-rs` Full Native Compiler Parity)**: `ailc-rs` now implements the complete zero-dependency native Rust compiler pipeline (`ailc-lexer` → `ailc-parser` → `ailc-hir` → `ailc-typeck` → `ailc-borrow` → `ailc-codegen` → `ailc-cli`) compiling directly via `rustc` in `ailc-rs/build.sh` with `0` external crates and `0` `cargo` dependency.
+- **Reverse-Mode AD & Windows `.exe` Support**: Lowered `AilTape` and all reverse-mode AD builtins (`ad_tape_new`/`ad_tape_free`, `ad_var`, `ad_matmul`, `ad_add`, `ad_sub`, `ad_mul`, `ad_relu`, `ad_tanh`, `ad_sigmoid`, `ad_sum`, `ad_mse`, `ad_backward`, `ad_grad`, `ad_value`, `ad_scalar`, `ad_zero_grad`, `ad_sgd_step`) with central finite-difference gradient verification (`max_err < 1e-5`) and `0` leaks / `0` UB under ASan/LSan/UBSan. Added automatic `cfg!(windows)` `.exe` suffix in `ailc-rs build` and `ailc-rs run`.
+- **Full Differential Parity Harness (`tests/test_v411_ailc_rs_parity.py`)**: Verified `55 / 55` repository-wide `.ail` check parity (`examples/`, `tools/`, `frameworks/`, `stdlib/`), end-to-end execution parity on runnable examples and `tools/ail_kv/main.ail --self-test`, and `1,050 / 1,050` seeded randomized valid + negative program parity against Python `ailc`.
+- **Binary Size & Latency**: Stripped `ailc-rs` binary is `< 2 MB` (target `< 5 MB`) with median cold-start `check` latency `< 5 ms`.
+- **Remaining Future Scope (Post-Phase 2)**: GPU `@kernel` CUDA/Vulkan backend parity in `ailc-rs`, native `ailc-rs test` runner, and Windows cross-compilation CI verification.
+
+## v4.12.0 Honest Status & Remaining Gaps
+
+### Resolved in v4.12.0
+- **Built-in Native `ailc-rs mcp` Stdio MCP Server (`ailc-rs/ailc-mcp/`)**: Added a zero-dependency newline-delimited JSON-RPC 2.0 MCP server directly inside `ailc-rs` supporting `initialize`, `notifications/initialized`, `ping`, `tools/list`, and `tools/call` across 9 core tools (`ail_check`, `ail_fix`, `ail_hir`, `ail_map`, `ail_query`, `ail_emit_c`, `ail_build`, `ail_run`, `ail_spec_mini`), with strict stdout hygiene, hardened JSON parser (`MAX_JSON_DEPTH = 64`), compact JSON diagnostics (`<= 50` tokens/diag), and clean EOF exit `0`.
+- **Agent IDE Setup Guide (`docs/MCP_SETUP.md`)**: Copy-paste 1-block MCP server configs for Claude Code, Cursor, Windsurf, and VS Code / Antigravity.
+
+### Remaining Known Gaps (Honest)
+1. **Transport**: `ailc-rs mcp` implements stdio JSON-RPC 2.0 transport (standard for local IDE/CLI agents); HTTP/SSE remote transport is not implemented.
+2. **Closures & Dynamic Traits**: Stack-allocated `Copy`-capture closures and static-dispatch traits are supported; heap escaping closures (`FnMut`/`FnOnce`), `dyn Trait` vtables, and explicit `'a` lifetimes remain out of scope for 1.x.
+3. **Optional Host Toolchains**: CUDA `.cu`, ROCm `.hip`, and native Windows execution are not executed in this Linux container.
+
+## v4.13.0 Honest Status & Remaining Gaps
+
+### Resolved in v4.13.0
+- **Built-in Native `ailc-rs lsp` Stdio Language Server (`ailc-rs/ailc-lsp/`)**: Added a zero-dependency LSP 3.17 language server compiling directly via `rustc` (reusing `ailc-mcp`'s bounded JSON parser), implementing `Content-Length` stdio framing, full document sync (`didOpen`/`didChange`/`didSave`/`didClose`), live `publishDiagnostics` from `ailc-hir` + `ailc-typeck` + `ailc-borrow`, `textDocument/definition` (local & imported), `textDocument/hover`, `textDocument/codeAction` (quick-fixes via `ailc-borrow`), `textDocument/documentSymbol`, and clean `shutdown` -> `exit` (`0`).
+- **VS Code / Cursor Extension (`extensions/vscode-ail/`)**: Added clean extension manifest (`package.json`), TextMate grammar (`syntaxes/ail.tmLanguage.json`), `language-configuration.json`, stdio launcher (`extension.js`), and `README.md` with zero bundled `node_modules/`.
+
+### Remaining Known Gaps (Honest)
+1. **LSP Incremental Sync & Completions**: `ailc-rs lsp` uses full document sync (`textDocumentSync: 1`) and covers diagnostics, definition, hover, quick-fix code actions, and document symbols; incremental text edits (`change: 2`), autocomplete (`textDocument/completion`), and semantic tokens are not yet implemented.
+2. **Closures & Dynamic Traits**: Stack-allocated `Copy`-capture closures and static-dispatch traits are supported; heap escaping closures (`FnMut`/`FnOnce`), `dyn Trait` vtables, and explicit `'a` lifetimes remain out of scope for 1.x.
+3. **Optional Host Toolchains**: CUDA `.cu`, ROCm `.hip`, and native Windows execution are not executed in this Linux container.
+
+## v4.14.0 Honest Status & Remaining Gaps (Phase 3 Complete)
+
+### Resolved in v4.14.0
+- **Phase 3 (Agent-Native DX) Complete**: Combined native `ailc-rs mcp` stdio MCP server (v4.12.0), native `ailc-rs lsp` stdio Language Server + VS Code/Cursor extension (v4.13.0), and built-in zero-dependency project/package manager `ailc-pkg` (v4.14.0) inside a single stripped zero-crate Rust binary (`ailc-rs`).
+- **Project Scaffolding, `ail.toml` & Reproducible `ail.lock` (`ailc-rs/ailc-pkg/`, `docs/PROJECTS.md`)**: Added `ailc-rs init <name> [--template cli|lib]` (refuses non-empty directories), strict minimal `ail.toml` parser (`[package]`, `[dependencies]` local path deps, `[build]`) rejecting malformed manifests with `E0501`, deterministic transitive SHA-256 `ail.lock` (`ailc-rs lock`), strict `--locked` tamper verification, and workspace-aware `check`/`build`/`run` (both CLI and MCP).
+
+### Remaining Known Gaps (Honest)
+1. **Remote Registry Dependencies**: `ail.toml` and `ail.lock` support local path dependencies (`{ path = "...", version = "..." }`) with transitive SHA-256 locking; remote HTTP/git registry fetching is intentionally deferred to a future network-package milestone.
+2. **LSP Incremental Sync & Completions**: `ailc-rs lsp` uses full document sync (`textDocumentSync: 1`) covering diagnostics, definition, hover, quick-fix code actions, and document symbols; incremental sync and autocomplete are not yet implemented.
+3. **Closures & Dynamic Traits**: Stack-allocated `Copy`-capture closures and static-dispatch traits are supported; heap escaping closures (`FnMut`/`FnOnce`), `dyn Trait` vtables, and explicit `'a` lifetimes remain out of scope for 1.x.
+4. **Optional Host Toolchains**: CUDA `.cu`, ROCm `.hip`, and native Windows execution are not executed in this Linux container.
+
+## v4.15.0 Honest Status & Remaining Gaps
+
+### Resolved in v4.15.0
+- **3 Production-Grade Pure-AIL Dogfood Apps (`apps/kv_server`, `apps/log_analyzer`, `apps/mlp_trainer`)**: Scaffolded via `ailc-rs init`, locked with deterministic `ail.lock`, built via `ailc-rs build --locked` (`0` warnings under strict `gcc -std=c11 -Wall -Wextra -Werror`), and verified via `--self-test` under ASan/LSan/UBSan (`ASAN_OPTIONS=detect_leaks=1`, `0` leaks, `0` UB):
+  1. `apps/kv_server`: Persistent loopback TCP/JSON key-value server (`127.0.0.1:0` ephemeral port, PUT/GET/DEL/PERSIST/RELOAD over real TCP).
+  2. `apps/log_analyzer`: High-speed CLI JSON-lines log analyzer (`VecStr`, `MapI64`, capturing closures `.map().filter().fold()`, `@pre`/`@post` contracts).
+  3. `apps/mlp_trainer`: Reverse-mode tensor AD 2-layer MLP trainer (40 SGD steps, `loss` drops from `0.786` to `2.53e-5`, central finite-difference `max_err = 1.58e-11 < 1e-5`).
+- **Dogfooding Friction Fixes (`audit/V415_FRICTION.md`)**: Added zero-leak `str_split_lines(s: str) -> VecStr` across `runtime/`, `ailc-rs`, and `ailc/` (handling `
+` and `
+`), and documented `tensor_zeros`/`tensor_get`/`tensor_set`/`tensor_clone` in `AIL_SPEC_MINI.md` (`< 650` tokens).
+
+### Remaining Known Gaps (Honest)
+1. **Collection Iteration Ergonomics**: Iterating `VecStr`/`VecI64` still uses indexed `for i in 0..v.len()` rather than `for item in v` iterator syntax.
+2. **Remote Registry Dependencies**: `ail.toml`/`ail.lock` support local path dependencies with transitive SHA-256 locking; remote HTTP/git registries are not yet implemented.
+3. **Optional Host Toolchains**: CUDA `.cu`, ROCm `.hip`, and native Windows execution are not executed in this Linux container.
+
+## v4.16.0 Honest Status & Remaining Gaps (Phase 4 Complete)
+
+### Resolved in v4.16.0
+- **Phase 4 Complete**: Fixed all 3 dual-compiler divergences between Python `ailc` and Rust `ailc-rs` (`&mut T` -> `&T` auto-reborrow without `&&mut T`, 1-arg `assert(cond)` and 2-arg `assert(cond, msg)` parity, and bare `Tensor` + `Tensor<f64, [R, C]>` + `ad_tape_new`/`ad_tape_free` parity). All 3 dogfood apps (`apps/kv_server`, `apps/log_analyzer`, `apps/mlp_trainer`) now compile and produce byte-for-byte identical `--self-test` outputs under both compilers.
+- **20-Task Multi-Language Agent Efficiency Benchmark (`benchmarks/AGENT_EFFICIENCY.md`, `benchmarks/AGENT_EFFICIENCY.json`, `audit/V416_AGENT_EVAL.md`)**: Expanded from 15 to 20 real tasks (adding owned `String` + `std::fs`, `VecStr` + `str_split_lines` + `MapI64`, `std::json` parse/escape, loopback `std::net` TCP echo, and reverse-mode AD gradient check) with 20/20 identical outputs across AIL (`1,539` tokens, `0.80 ms` median runtime), Python (`1,104` tokens, `10.32 ms`), Rust (`1,640` tokens, `1.15 ms`), and C11 (`2,330` tokens, `0.72 ms`).
+
+### Remaining Known Gaps (Honest)
+1. **Pretraining Familiarity & Spec Cost**: LLMs already know Python/Rust/C11 with `0` spec tokens; AIL requires `AIL_SPEC_MINI.md` (~603 BPE-proxy tokens), which amortizes across multi-file/multi-turn sessions.
+2. **Remote Package Registry & Collection Iterators**: `ail.toml`/`ail.lock` support local path dependencies; remote HTTP/git registries and `for item in vec` iterator syntax are deferred beyond v4.16.0.
+3. **Optional Host Toolchains**: CUDA `.cu`, ROCm `.hip`, and native Windows execution are not executed in this Linux container.
+
+## v4.17.0 (Phase 5 — Prompt 16: Hardening, Fuzzing & <=45-Token Diagnostics)
+- **Resolved**:
+  - Added explicit bounded recursion & depth caps (`MAX_PARSE_DEPTH = 128`, `MAX_EXPR_DEPTH = 128`, `MAX_FSTRING_DEPTH = 16`, `MAX_JSON_DEPTH = 64`) across `ailc-rs`, Python `ailc`, MCP/LSP, and `std::json` C11 runtime (clean `E0002`, exit `1`, zero panics/stack overflows).
+  - Fixed UTF-8 multi-byte char-boundary slicing panic in `ailc-rs/ailc-lexer` on 2/3-char operators and UTF-8 string decoding.
+  - Added `tools/fuzz_ailc_rs.py` + `ailc-rs fuzz-batch` exercising `100,000+` deterministic hostile/mutated inputs across lexer/parser/typeck/borrow/codegen, `ailc-rs fix`, MCP/LSP JSON-RPC framing, and C11 `std::json` under ASan/LSan/UBSan (`0` crashes, `0` leaks, `0` UB).
+  - Tightened compact diagnostic JSON to `30–36` BPE-proxy tokens (`<= 45` target, down from `54` in v4.16.0) across both `ailc-rs` and Python `ailc`.
+
+## v4.18.0 (Phase 5 — Prompt 17: Native Multi-OS CI Matrix + Integer-Literal Overflow Check)
+- **Resolved**:
+  - Rejected out-of-range `i64` integer literals (`> 9223372036854775807`, `< -9223372036854775808` negated, and 200-digit / overflow hex literals) cleanly with `E0002` (compact JSON, exit code `1`) in both Python `ailc` and Rust `ailc-rs`.
+  - Added zero-cargo Windows PowerShell builder `ailc-rs/build.ps1` mirroring `ailc-rs/build.sh` crate-for-crate (`target/ailc-rs.exe`).
+  - Upgraded `.github/workflows/ci.yml` to a native 3-OS matrix (`ubuntu-latest` x86_64, `windows-latest` x86_64, `macos-latest` aarch64) covering `ailc-rs` native builds, `unittest` suite, strict C11 + ASan/LSan/UBSan on all 3 `apps/`, Winsock2/`std::fs`/`std::time` smoke on Windows, fuzz smoke, and `scripts/verify_release.py`.
+  - Added zero-dependency cross-platform release gate `scripts/verify_release.py`.
+- **Honest Verification Boundary**:
+  - Linux `x86_64` CI steps (including `ailc-rs`, full `unittest` suite, strict C11 + ASan/LSan/UBSan on all 3 apps, fuzzing, and `scripts/verify_release.py`) are executed and verified directly in this sandbox; `windows-latest` and `macos-latest` CI jobs are defined and structurally audited here and execute natively on GitHub Actions runners.
+
+## v4.19.0 (Phase 5 Complete — Prompt 18: Security Audit, Runtime Overflow Hardening & Reproducible Checksums)
+- **Resolved**:
+  - Truncated huge overflowed integer literals (`> 24` chars) in `E0002` messages across both Python `ailc` and Rust `ailc-rs` so hostile 200-digit literals stay `<= 45` BPE-proxy tokens in compact JSON diagnostics.
+  - Hardened `runtime/src/ail_runtime.c` with explicit overflow/negative guards before allocations in `ail_tensor_zeros`, `ail_tensor_fill`, `ail_string_reserve`, `ail_string_with_capacity`, `ail_vec_i64_push`, `ail_vec_f64_push`, and `ail_vec_str_push` (verified under ASan/LSan/UBSan: clean `ail_panic`, `0` UB, `0` leaks).
+  - Hardened `ailc-pkg` manifest validation to reject invalid `package.name`, `build.entry` `..`/absolute/NUL escapes, and `dependencies` absolute/NUL/multi-level `../..` traversals.
+  - Added root `SECURITY.md` (supported versions, vulnerability reporting, honest threat model including `proc_run` shell-injection warning, sandboxing guidance, `std::json`/`std::net` limits) and deterministic `scripts/gen_checksums.py` (`SHA256SUMS` generator & verifier).
+  - Enhanced `scripts/verify_release.py` to invoke Python with `-B` / `PYTHONDONTWRITEBYTECODE=1` and report exact `apps_compile` failure details.
+- **Phase 5 Status**: Complete (v4.17.0 fuzzing + depth caps + `<=45`-token diagnostics, v4.18.0 multi-OS CI matrix + `build.ps1` + `i64` literal overflow + `verify_release.py`, v4.19.0 runtime overflow hardening + `SECURITY.md` + `gen_checksums.py`).
+
+## v1.0.0-rc1 (Phase 6 — Prompt 19: Zero-Friction Distribution, Installers & Public Docs)
+- **Added**:
+  - Cross-platform zero-cargo installers (`scripts/install.sh` for Linux/macOS, `scripts/install.ps1` for Windows PowerShell) with `--from-source` and `--verify-sha256` support, plus zero-cargo Homebrew formula template (`packaging/homebrew/ail.rb`).
+  - Public launch documentation: rewritten `README.md` (5-minute quickstart + honest 20-task benchmark table), `docs/INTEROP.md` (C ABI & Python `ctypes`), and `CHANGELOG.md` (`v3.1.0` -> `v1.0.0-rc1`).
+  - Native `ailc-rs --version` / `-V` flag and synchronized `1.0.0-rc1` version across Python `ailc`, `ailc-rs`, `AIL_SPEC_MINI.md`, and `GAPS.md`.

@@ -1,0 +1,35 @@
+{
+  "environment": {
+    "platform": "Linux-6.12.105+-x86_64-with-glibc2.36",
+    "machine": "x86_64",
+    "python": "3.11.2",
+    "gcc": "gcc (Debian 12.2.0-14+deb12u1) 12.2.0"
+  },
+  "numerical_matmul_128x128_x20": {
+    "ail_ms": 9.561,
+    "ail_rss_kb": 9984,
+    "ail_compile_ms": 152.43,
+    "c_ms": 8.564,
+    "c_rss_kb": 9984,
+    "c_compile_ms": 59.1,
+    "python_numpy_ms": 2.706,
+    "python_numpy_rss_kb": 14044,
+    "rust_ms": "skipped (rustc not installed)"
+  },
+  "mlp_xor_800_epochs": {
+    "ail_wall_ms": 2.274,
+    "python_numpy_compute_ms": 21.817,
+    "pytorch_ms": "skipped (torch not installed)"
+  },
+  "http_server_100_reqs": {
+    "requests": 100,
+    "ail_rps": 3544.1,
+    "ail_p50_latency_ms": 0.244,
+    "ail_p95_latency_ms": 0.352
+  },
+  "startup_time_median_10_runs": {
+    "ail_median_ms": 0.584,
+    "c_median_ms": 0.49,
+    "python_median_ms": 10.461
+  }
+}

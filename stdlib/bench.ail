@@ -1,0 +1,28 @@
+/// AIL Standard Library — std::bench (v3.1.0)
+/// Micro-benchmark configuration, timing samples, and throughput calculation.
+
+pub struct BenchConfig { warmup_iters: i64, measure_iters: i64, items_per_iter: i64 }
+pub struct BenchSample { min_ms: f64, median_ms: f64, max_ms: f64 }
+pub struct BenchThroughput { items_per_sec: f64, gflops: f64 }
+
+pub fn elapsed_ms(start: f64) -> f64 { return now_ms() - start; }
+pub fn bench_config_default() -> BenchConfig { return BenchConfig { warmup_iters: 2, measure_iters: 10, items_per_iter: 1 }; }
+pub fn bench_config_new(warm: i64, iters: i64, items: i64) -> BenchConfig {
+    return BenchConfig { warmup_iters: warm, measure_iters: iters, items_per_iter: items };
+}
+pub fn bench_sample_new(lo: f64, med: f64, hi: f64) -> BenchSample {
+    return BenchSample { min_ms: lo, median_ms: med, max_ms: hi };
+}
+pub fn bench_sample_spread(s: &BenchSample) -> f64 { return s.max_ms - s.min_ms; }
+pub fn bench_items_per_sec(items: i64, elapsed: f64) -> f64 {
+    if elapsed <= 0.0 { return 0.0; }
+    return ((items as f64) / elapsed) * 1000.0;
+}
+pub fn bench_gflops(flops: i64, elapsed: f64) -> f64 {
+    if elapsed <= 0.0 { return 0.0; }
+    return (flops as f64) / (elapsed * 1000000.0);
+}
+pub fn bench_speedup(baseline_ms: f64, candidate_ms: f64) -> f64 {
+    if candidate_ms <= 0.0 { return 0.0; }
+    return baseline_ms / candidate_ms;
+}

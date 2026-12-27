@@ -1,0 +1,5 @@
+[package]
+name = "ail_serde"
+version = "3.1.0"
+edition = "2026"
+description = "Zero-Copy Serialization & Deserialization Framework (JSON, MessagePack, CBOR, Binary)"

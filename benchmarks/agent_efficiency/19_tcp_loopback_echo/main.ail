@@ -1,0 +1,14 @@
+fn main() {
+    let srv = net_tcp_listen("127.0.0.1", 0);
+    let port = net_tcp_local_port(srv);
+    let cli = net_tcp_connect("127.0.0.1", port, 2000);
+    let peer = net_tcp_accept(srv, 2000);
+    let _s1 = net_tcp_send(cli, "ping_ail");
+    let got = net_tcp_recv(peer, 128, 2000);
+    let _s2 = net_tcp_send(peer, got.as_str());
+    let rep = net_tcp_recv(cli, 128, 2000);
+    net_tcp_close(peer);
+    net_tcp_close(cli);
+    net_tcp_close(srv);
+    println(f"echo={rep.as_str()}");
+}

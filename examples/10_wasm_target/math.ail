@@ -1,0 +1,19 @@
+/// Compute Fibonacci(n) iteratively in WebAssembly.
+pub fn fib(n: i64) -> i64 {
+    if n <= 1 {
+        return n;
+    }
+    let mut a = 0;
+    let mut b = 1;
+    for i in 2..(n + 1) {
+        let tmp = a + b;
+        a = b;
+        b = tmp;
+    }
+    return b;
+}
+
+/// Compute Euclidean distance squared in f64.
+pub fn dist_sq(x: f64, y: f64) -> f64 {
+    return x * x + y * y;
+}

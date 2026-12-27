@@ -1,0 +1,14 @@
+extern "C" fn puts(s: str) -> i32;
+extern "C" fn sqrt(x: f64) -> f64;
+extern "C" fn c_fast_gcd(a: i64, b: i64) -> i64;
+
+fn main() -> i64 {
+    puts("Hello directly from libc puts() via AIL FFI!");
+    let r = sqrt(144.0);
+    assert_near(r, 12.0, 1e-9);
+    let g = c_fast_gcd(1071, 462);
+    print("C helper gcd(1071, 462) = ");
+    println(g);
+    assert_eq(g, 21);
+    return 0;
+}

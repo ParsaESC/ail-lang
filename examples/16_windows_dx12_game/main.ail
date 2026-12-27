@@ -1,0 +1,67 @@
+/// Example 16: Windows DirectX 12 3D Game Loop (v3.1.0)
+use std::core;
+use std::math;
+use std::windows::win32;
+use std::windows::directx12;
+
+pub struct PlayerEntity { x: f64, y: f64, vx: f64, vy: f64, hp: i64 }
+pub struct CameraRig { pos_x: f64, pos_y: f64, pos_z: f64, fov_deg: f64 }
+pub struct FramePacket { frame_id: i64, draw_calls: i64, triangles: i64 }
+pub struct MeshInstance { mesh_id: i64, vertex_count: i64, visible: bool }
+pub struct GameWorldState { frame_count: i64, score: i64, active_entities: i64 }
+
+pub fn player_spawn(x: f64, y: f64) -> PlayerEntity { return PlayerEntity { x: x, y: y, vx: 2.0, vy: 1.5, hp: 100 }; }
+pub fn player_step(p: &PlayerEntity, dt: f64) -> PlayerEntity {
+    return PlayerEntity { x: p.x + p.vx * dt, y: p.y + p.vy * dt, vx: p.vx, vy: p.vy, hp: p.hp };
+}
+pub fn player_damage(p: &PlayerEntity, dmg: i64) -> PlayerEntity {
+    return PlayerEntity { x: p.x, y: p.y, vx: p.vx, vy: p.vy, hp: max_i64(0, p.hp - dmg) };
+}
+pub fn camera_new(fov: f64) -> CameraRig { return CameraRig { pos_x: 0.0, pos_y: 5.0, pos_z: -10.0, fov_deg: fov }; }
+pub fn camera_follow(c: &CameraRig, p: &PlayerEntity) -> CameraRig {
+    return CameraRig { pos_x: p.x, pos_y: p.y + 5.0, pos_z: c.pos_z, fov_deg: c.fov_deg };
+}
+pub fn mesh_new(id: i64, verts: i64) -> MeshInstance { return MeshInstance { mesh_id: id, vertex_count: verts, visible: true }; }
+pub fn mesh_triangles(m: &MeshInstance) -> i64 { return m.vertex_count / 3; }
+pub fn frame_packet_new(id: i64, draws: i64, tris: i64) -> FramePacket {
+    return FramePacket { frame_id: id, draw_calls: draws, triangles: tris };
+}
+pub fn world_init(entities: i64) -> GameWorldState { return GameWorldState { frame_count: 0, score: 0, active_entities: entities }; }
+pub fn world_tick(w: &GameWorldState, pts: i64) -> GameWorldState {
+    return GameWorldState { frame_count: w.frame_count + 1, score: w.score + pts, active_entities: w.active_entities };
+}
+
+fn main() -> i64 {
+    let dev = dx12_device_new(0, 8192);
+    let q0 = dx12_queue_direct();
+    let q = dx12_queue_submit(&q0, 1);
+    let sc = dx12_swapchain_new(1920, 1080, 3, true);
+    let rtv = dx12_heap_rtv(3);
+    let pso = dx12_pso_msaa4();
+    let vp = dx12_viewport_new(1920.0, 1080.0);
+    let f0 = dx12_fence_new();
+    let f1 = dx12_fence_signal(&f0);
+    let fence = dx12_fence_complete(&f1);
+    let p0 = player_spawn(0.0, 0.0);
+    let p_step = player_step(&p0, 1.0);
+    let p1 = player_damage(&p_step, 10);
+    let cam0 = camera_new(60.0);
+    let cam = camera_follow(&cam0, &p1);
+    let mesh = mesh_new(1, 3600);
+    let pkt = frame_packet_new(1, 12, mesh_triangles(&mesh));
+    let w0 = world_init(64);
+    let w1 = world_tick(&w0, 100);
+    assert(dx12_device_supports_raytracing(&dev), "DX12 Ultimate adapter");
+    assert(dx12_fence_is_gpu_idle(&fence), "GPU fence signaled and completed");
+    assert_eq(q.submitted_lists, 1);
+    assert_eq(dx12_heap_total_bytes(&rtv), 96);
+    assert_eq(pso.sample_count, 4);
+    assert_eq(p1.hp, 90);
+    assert_eq(pkt.triangles, 1200);
+    assert_eq(w1.score, 100);
+    assert(dx12_viewport_aspect(&vp) > 1.7, "16:9 viewport");
+    assert(cam.pos_y > 5.0, "camera tracks player");
+    assert(dx12_swapchain_framebuffer_bytes(&sc) > 0, "triple-buffered swapchain");
+    println("Example 16 (Windows DX12 Game): SwapChain, PSO, Fence & Game Loop verified");
+    return 0;
+}

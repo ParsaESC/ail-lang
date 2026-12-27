@@ -1,0 +1,22 @@
+/// AIL Standard Library — std::async (v3.1.0)
+/// Cooperative task handles, poll states, executor queues, and channel configs.
+
+pub struct TaskHandle { task_id: i64, priority: i64, completed: bool }
+pub struct PollState { is_ready: bool, result_code: i64 }
+pub struct ChannelConfig { capacity: i64, buffered: i64, closed: bool }
+
+pub fn async_now_ms() -> f64 { return now_ms(); }
+pub fn task_new(id: i64, prio: i64) -> TaskHandle { return TaskHandle { task_id: id, priority: prio, completed: false }; }
+pub fn task_mark_done(t: &TaskHandle) -> TaskHandle { return TaskHandle { task_id: t.task_id, priority: t.priority, completed: true }; }
+pub fn task_is_done(t: &TaskHandle) -> bool { return t.completed; }
+pub fn poll_ready(code: i64) -> PollState { return PollState { is_ready: true, result_code: code }; }
+pub fn poll_pending() -> PollState { return PollState { is_ready: false, result_code: 0 }; }
+pub fn poll_is_ready(p: &PollState) -> bool { return p.is_ready; }
+pub fn channel_new(cap: i64) -> ChannelConfig { return ChannelConfig { capacity: cap, buffered: 0, closed: false }; }
+pub fn channel_can_send(c: &ChannelConfig) -> bool { return !c.closed && c.buffered < c.capacity; }
+pub fn channel_can_recv(c: &ChannelConfig) -> bool { return c.buffered > 0; }
+pub fn channel_send_meta(c: &ChannelConfig) -> ChannelConfig {
+    if c.closed || c.buffered >= c.capacity { return ChannelConfig { capacity: c.capacity, buffered: c.buffered, closed: c.closed }; }
+    return ChannelConfig { capacity: c.capacity, buffered: c.buffered + 1, closed: c.closed };
+}
+pub fn channel_close(c: &ChannelConfig) -> ChannelConfig { return ChannelConfig { capacity: c.capacity, buffered: c.buffered, closed: true }; }

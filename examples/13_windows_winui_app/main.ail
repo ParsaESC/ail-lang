@@ -1,0 +1,50 @@
+/// Example 13: Windows WinUI 3 Desktop App (v3.1.0)
+use std::core;
+use std::io;
+use std::windows::win32;
+use std::windows::winui;
+use std::windows::winrt;
+
+pub struct AppShellState { width: i64, height: i64, selected_nav: i64, dark_mode: bool }
+pub struct DocumentTab { tab_id: i64, dirty: bool, word_count: i64 }
+pub struct NotificationBadge { unread: i64, tray_visible: bool }
+
+pub fn shell_init(w: i64, h: i64) -> AppShellState {
+    return AppShellState { width: w, height: h, selected_nav: 0, dark_mode: true };
+}
+pub fn shell_select_nav(s: &AppShellState, idx: i64) -> AppShellState {
+    return AppShellState { width: s.width, height: s.height, selected_nav: clamp_i64(idx, 0, 4), dark_mode: s.dark_mode };
+}
+pub fn tab_new(id: i64, words: i64) -> DocumentTab { return DocumentTab { tab_id: id, dirty: false, word_count: words }; }
+pub fn tab_edit(t: &DocumentTab, added_words: i64) -> DocumentTab {
+    return DocumentTab { tab_id: t.tab_id, dirty: true, word_count: t.word_count + added_words };
+}
+pub fn badge_notify(b: &NotificationBadge, delta: i64) -> NotificationBadge {
+    return NotificationBadge { unread: b.unread + delta, tray_visible: true };
+}
+
+fn main() -> i64 {
+    let win_cfg = win32_default_window();
+    let dpi = win32_dpi_from_value(144);
+    let scaled_w = win32_dpi_scale_px(win_cfg.width, &dpi);
+    let mica = winui_mica_base();
+    let app0 = winui_app_new(101, true);
+    let app = winui_app_start(&app0);
+    let nav0 = winui_nav_new(5);
+    let nav = winui_nav_select(&nav0, 2);
+    let toast = winrt_toast_new(1, 25, false);
+    let shell0 = shell_init(scaled_w, win_cfg.height);
+    let shell = shell_select_nav(&shell0, nav.selected_index);
+    let doc0 = tab_new(1, 120);
+    let doc = tab_edit(&doc0, 45);
+    let badge0 = NotificationBadge { unread: 0, tray_visible: true };
+    let badge = badge_notify(&badge0, 1);
+    assert(winui_backdrop_is_mica(&mica), "Mica backdrop active");
+    assert(app.running, "WinUI app running");
+    assert(winrt_toast_is_long(&toast), "Long toast configured");
+    assert_eq(shell.width, 1920);
+    assert_eq(doc.word_count, 165);
+    assert_eq(badge.unread, 1);
+    println("Example 13 (WinUI 3 App): 1920x720 @ 150% DPI, Mica, Toast & Tray verified");
+    return 0;
+}

@@ -1,0 +1,27 @@
+name: AIL v3.0.0 Windows CI (First-Class)
+on: [push, pull_request]
+jobs:
+  windows-build-test-package:
+    strategy:
+      matrix:
+        os: [windows-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - name: Setup MSVC toolchain & verify
+        run: python bin/ail setup --target x86_64-pc-windows-msvc --json
+      - name: Build Windows examples (WinUI 3, Service, KMDF Driver, DX12 Game)
+        run: |
+          python bin/ail build examples/13_windows_winui_app/main.ail --target x86_64-pc-windows-msvc --release -o dist/winui_app.exe
+          python bin/ail build examples/14_windows_service/main.ail --target x86_64-pc-windows-msvc --release -o dist/ail_svc.exe
+          python bin/ail build examples/15_windows_kmdf_driver/main.ail --target x86_64-pc-windows-msvc --release -o dist/kmdf_sample.exe
+          python bin/ail build examples/16_windows_dx12_game/main.ail --target x86_64-pc-windows-msvc --release -o dist/dx12_game.exe
+      - name: Package MSIX, MSI (.wxs), and EXE (.iss)
+        run: python bin/ail package . --target windows --name ail-winui-app --out dist/windows-pkg --json
+      - name: Run Windows examples & capture proof logs
+        run: |
+          .\dist\winui_app.exe | Tee-Object dist\winui_app.log
+          .\dist\ail_svc.exe | Tee-Object dist\ail_svc.log
+          .\dist\dx12_game.exe | Tee-Object dist\dx12_game.log

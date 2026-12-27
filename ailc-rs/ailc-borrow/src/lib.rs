@@ -1,0 +1,1306 @@
+//! AIL v4.9.0 Native Rust Ownership, Move, NLL Borrow & Send/Sync Checker + Auto-Fixer (`ailc-borrow`).
+//! Zero external crate dependencies — compiles directly via `rustc` in `ailc-rs/build.sh`.
+//!
+//! Checks:
+//! 1. Move tracking (`E0401`) across let/assign/by-value calls and ALL compound expressions,
+//!    including `f"{v.len()}"` (`Expr::FString`), tuples, arrays, structs, if/match, and `?`.
+//! 2. Loop-carried move detection (`E0401`) for non-Copy outer variables moved inside loops.
+//! 3. Aliasing & NLL borrow checking (`E0402`) with last-use borrow expiry.
+//! 4. Mutability (`E0403`) on immutable bindings, fields, and mutating methods, plus
+//!    `Send`/`Sync` capture checking (`E0603`) across `spawn` boundaries.
+//! 5. Native idempotent auto-fixer (`fix_source`) preserving comments and `\r\n` line endings.
+
+extern crate ailc_lexer;
+extern crate ailc_parser;
+
+use ailc_parser::{Diag, Expr, FnDecl, ProgramSummary, Stmt};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone)]
+struct VarInfo {
+    ty_name: String,
+    is_mut: bool,
+    is_non_copy: bool,
+    is_non_send: bool,
+    moved: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveBorrow {
+    target: String,
+    is_mut: bool,
+    last_use_stmt: usize,
+}
+
+fn strip_ref_prefix(raw: &str) -> (&str, bool, bool) {
+    let mut s = raw.trim();
+    let mut is_ref = false;
+    let mut is_mut_ref = false;
+    loop {
+        if let Some(r) = s.strip_prefix("&mut") {
+            is_ref = true;
+            is_mut_ref = true;
+            s = r.trim();
+        } else if let Some(r) = s.strip_prefix('&') {
+            is_ref = true;
+            s = r.trim();
+        } else if let Some(r) = s.strip_prefix("mut ") {
+            is_mut_ref = true;
+            s = r.trim();
+        } else if let Some(r) = s.strip_prefix("*mut") {
+            is_ref = true;
+            is_mut_ref = true;
+            s = r.trim();
+        } else if let Some(r) = s.strip_prefix('*') {
+            is_ref = true;
+            s = r.trim();
+        } else {
+            break;
+        }
+    }
+    let base = s.split('<').next().unwrap_or(s).trim();
+    (base, is_ref, is_mut_ref)
+}
+
+fn is_builtin_non_copy(base: &str) -> bool {
+    matches!(
+        base,
+        "VecI64" | "VecF64" | "VecStr" | "MapI64" | "String" | "Tensor" | "Arena"
+    )
+}
+
+fn is_builtin_non_send(base: &str) -> bool {
+    // Mutex and Channel are Send/Sync; raw heap collections, String, Tensor, Arena, Tape are non-Send.
+    matches!(
+        base,
+        "VecI64" | "VecF64" | "VecStr" | "MapI64" | "String" | "Tensor" | "Arena" | "Tape"
+    )
+}
+
+fn is_borrowing_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "print" | "println" | "assert" | "assert_eq" | "assert_near" | "panic"
+            | "vec_sum" | "vec_min" | "vec_max" | "vec_map" | "vec_filter" | "vec_fold"
+            | "safetensors_save" | "gguf_save_header"
+    ) || name.starts_with("vec_") && !name.ends_with("_free")
+        || name.starts_with("map_") && !name.ends_with("_free")
+        || name.starts_with("string_") && !name.ends_with("_free")
+        || name.starts_with("tensor_") && !name.ends_with("_free")
+        || name.starts_with("ad_")
+        || name.starts_with("arena_") && !name.ends_with("_free")
+        || name.starts_with("tape_") && !name.ends_with("_free")
+        || name.starts_with("mutex_") && !name.ends_with("_free")
+        || name.starts_with("channel_") && !name.ends_with("_free")
+}
+
+fn is_free_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "vec_i64_free"
+            | "vec_f64_free"
+            | "vec_str_free"
+            | "map_i64_free"
+            | "string_free"
+            | "tensor_free"
+            | "tensor_f32_free"
+            | "arena_free"
+            | "tape_free"
+            | "mutex_i64_free"
+            | "channel_i64_free"
+    )
+}
+
+fn is_mutating_method(name: &str) -> bool {
+    matches!(name, "push" | "push_str" | "clear" | "set" | "del" | "pop")
+}
+
+fn infer_expr_type_name(e: &Expr, scopes: &[HashMap<String, VarInfo>], fn_rets: &HashMap<String, String>) -> String {
+    match e {
+        Expr::Ident(n) => {
+            for s in scopes.iter().rev() {
+                if let Some(v) = s.get(n) {
+                    return v.ty_name.clone();
+                }
+            }
+            String::new()
+        }
+        Expr::ArrayLit(els) => {
+            if let Some(first) = els.first() {
+                match first {
+                    Expr::Int(_) => "VecI64".to_string(),
+                    Expr::Float(_) => "VecF64".to_string(),
+                    Expr::Str(_) | Expr::FString(_) => "VecStr".to_string(),
+                    _ => "VecI64".to_string(),
+                }
+            } else {
+                "VecI64".to_string()
+            }
+        }
+        Expr::StructLit { name, .. } => name.clone(),
+        Expr::Path(segs) if segs.len() == 2 => segs[0].clone(),
+        Expr::Call { callee, .. } => match callee.as_ref() {
+            Expr::Ident(fname) => match fname.as_str() {
+                "vec_i64_new" | "vec_map" | "vec_filter" => "VecI64".to_string(),
+                "vec_f64_new" => "VecF64".to_string(),
+                "vec_str_new" | "vec_str_clone" | "map_i64_keys" | "fs_list_dir" | "env_args" => "VecStr".to_string(),
+                "map_i64_new" | "map_i64_clone" => "MapI64".to_string(),
+                "string_new" | "string_from" | "string_clone" | "fs_read_to_string" | "env_get" | "env_cwd"
+                | "json_escape" | "json_get_str" | "net_tcp_recv" => "String".to_string(),
+                "tensor_zeros" | "tensor_ones" | "tensor_fill" | "tensor_randn" | "tensor_clone"
+                | "tensor_add" | "tensor_sub" | "tensor_mul" | "tensor_matmul" | "tensor_transpose"
+                | "tensor_relu" | "tensor_sigmoid" | "tensor_tanh" => "Tensor".to_string(),
+                "arena_new" => "Arena".to_string(),
+                "tape_new" => "Tape".to_string(),
+                "mutex_i64_new" => "MutexI64".to_string(),
+                "channel_i64_new" => "ChannelI64".to_string(),
+                other => fn_rets.get(other).cloned().unwrap_or_default(),
+            },
+            Expr::Path(segs) if segs.len() == 2 => segs[0].clone(),
+            _ => String::new(),
+        },
+        Expr::MethodCall { receiver, method, .. } => {
+            if method == "clone" || method == "map" || method == "filter" {
+                return infer_expr_type_name(receiver, scopes, fn_rets);
+            }
+            if method == "keys" {
+                return "VecStr".to_string();
+            }
+            String::new()
+        }
+        _ => String::new(),
+    }
+}
+
+/// Extract identifier tokens appearing inside `{...}` interpolations of an `f"..."` string.
+fn extract_fstring_idents(raw: &str) -> Vec<String> {
+    let mut idents = Vec::new();
+    let bytes = raw.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    while i < n {
+        if bytes[i] == b'{' {
+            if i + 1 < n && bytes[i + 1] == b'{' {
+                i += 2;
+                continue;
+            }
+            let start = i + 1;
+            let mut depth = 1usize;
+            let mut j = start;
+            let mut in_str = false;
+            while j < n && depth > 0 {
+                let b = bytes[j];
+                if in_str {
+                    if b == b'\\' && j + 1 < n {
+                        j += 2;
+                        continue;
+                    }
+                    if b == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    if b == b'"' {
+                        in_str = true;
+                    } else if b == b'{' {
+                        depth += 1;
+                    } else if b == b'}' {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                }
+                j += 1;
+            }
+            if depth == 0 && j > start {
+                let snippet = &raw[start..j];
+                if let Ok(toks) = ailc_lexer::tokenize(snippet) {
+                    let mut prev_was_dot = false;
+                    for t in &toks {
+                        if t.kind == "DOT" {
+                            prev_was_dot = true;
+                            continue;
+                        }
+                        if t.kind == "IDENT" && !prev_was_dot {
+                            idents.push(t.value.clone());
+                        }
+                        prev_was_dot = false;
+                    }
+                }
+                i = j + 1;
+                continue;
+            }
+        } else if bytes[i] == b'}' && i + 1 < n && bytes[i + 1] == b'}' {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    idents
+}
+
+/// Collect all identifier names referenced in an expression (for NLL last-use analysis).
+fn collect_expr_idents(e: &Expr, out: &mut HashSet<String>) {
+    match e {
+        Expr::Ident(n) => { out.insert(n.clone()); }
+        Expr::FString(raw) => {
+            for id in extract_fstring_idents(raw) {
+                out.insert(id);
+            }
+        }
+        Expr::Unary { operand, .. } | Expr::Try(operand) => collect_expr_idents(operand, out),
+        Expr::Binary { left, right, .. } => {
+            collect_expr_idents(left, out);
+            collect_expr_idents(right, out);
+        }
+        Expr::Call { callee, args, .. } => {
+            collect_expr_idents(callee, out);
+            for a in args { collect_expr_idents(a, out); }
+        }
+        Expr::Launch { cfg_args, args, .. } => {
+            for a in cfg_args { collect_expr_idents(a, out); }
+            for a in args { collect_expr_idents(a, out); }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_expr_idents(receiver, out);
+            for a in args { collect_expr_idents(a, out); }
+        }
+        Expr::Field { object, .. } => collect_expr_idents(object, out),
+        Expr::Index { object, index } => {
+            collect_expr_idents(object, out);
+            collect_expr_idents(index, out);
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields { collect_expr_idents(v, out); }
+        }
+        Expr::ArrayLit(els) | Expr::TupleLit(els) => {
+            for el in els { collect_expr_idents(el, out); }
+        }
+        Expr::IfExpr { cond, then_e, else_e } => {
+            collect_expr_idents(cond, out);
+            collect_expr_idents(then_e, out);
+            collect_expr_idents(else_e, out);
+        }
+        Expr::Match { scrutinee, arm_bodies, .. } => {
+            collect_expr_idents(scrutinee, out);
+            for ab in arm_bodies { collect_stmts_idents(ab, out); }
+        }
+        Expr::Closure { body, .. } => collect_stmts_idents(body, out),
+        Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Str(_) | Expr::Path(_) => {}
+    }
+}
+
+fn collect_stmts_idents(stmts: &[Stmt], out: &mut HashSet<String>) {
+    for st in stmts {
+        match st {
+            Stmt::Let { value, .. } | Stmt::Expr(value) => collect_expr_idents(value, out),
+            Stmt::Assign { target, value, .. } => {
+                out.insert(target.clone());
+                collect_expr_idents(value, out);
+            }
+            Stmt::Return { value, .. } => {
+                if let Some(v) = value { collect_expr_idents(v, out); }
+            }
+            Stmt::If { cond, then_body, else_body } => {
+                collect_expr_idents(cond, out);
+                collect_stmts_idents(then_body, out);
+                collect_stmts_idents(else_body, out);
+            }
+            Stmt::While { cond, body } => {
+                collect_expr_idents(cond, out);
+                collect_stmts_idents(body, out);
+            }
+            Stmt::For { start, end, body, .. } => {
+                collect_expr_idents(start, out);
+                collect_expr_idents(end, out);
+                collect_stmts_idents(body, out);
+            }
+            Stmt::Loop { body } | Stmt::Spawn { body } => collect_stmts_idents(body, out),
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+}
+
+fn compute_last_uses(stmts: &[Stmt]) -> HashMap<String, usize> {
+    let mut last_use = HashMap::new();
+    for (idx, st) in stmts.iter().enumerate() {
+        let mut ids = HashSet::new();
+        collect_stmts_idents(std::slice::from_ref(st), &mut ids);
+        for id in ids {
+            last_use.insert(id, idx);
+        }
+    }
+    last_use
+}
+
+struct BorrowChecker {
+    non_copy_types: HashSet<String>,
+    non_send_types: HashSet<String>,
+    fn_param_is_ref: HashMap<String, Vec<bool>>,
+    fn_rets: HashMap<String, String>,
+    scopes: Vec<HashMap<String, VarInfo>>,
+    loop_scope_depths: Vec<usize>,
+    spawn_scope_depths: Vec<usize>,
+    closure_scope_depths: Vec<usize>,
+    diags: Vec<Diag>,
+}
+
+impl BorrowChecker {
+    fn new(prog: &ProgramSummary) -> Self {
+        let mut non_copy_types: HashSet<String> = [
+            "VecI64", "VecF64", "VecStr", "MapI64", "String", "Tensor", "Arena",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let mut non_send_types = non_copy_types.clone();
+        non_send_types.insert("Tape".to_string());
+
+        // Fixed-point propagation for structs/enums containing non-Copy / non-Send fields
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for st in &prog.structs {
+                for (_, fty) in &st.fields {
+                    let (base, is_ref, _) = strip_ref_prefix(fty);
+                    if !is_ref && (is_builtin_non_copy(base) || non_copy_types.contains(base)) {
+                        if non_copy_types.insert(st.name.clone()) {
+                            changed = true;
+                        }
+                    }
+                    if !is_ref && (is_builtin_non_send(base) || non_send_types.contains(base)) {
+                        if non_send_types.insert(st.name.clone()) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            for en in &prog.enums {
+                for v in &en.variants {
+                    for pty in &v.payload_types {
+                        let (base, is_ref, _) = strip_ref_prefix(pty);
+                        if !is_ref && (is_builtin_non_copy(base) || non_copy_types.contains(base)) {
+                            if non_copy_types.insert(en.name.clone()) {
+                                changed = true;
+                            }
+                        }
+                        if !is_ref && (is_builtin_non_send(base) || non_send_types.contains(base)) {
+                            if non_send_types.insert(en.name.clone()) {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut fn_param_is_ref = HashMap::new();
+        let mut fn_rets = HashMap::new();
+        for f in prog.functions.iter().chain(prog.extern_fns.iter()) {
+            let refs: Vec<bool> = f.param_types.iter().map(|(_, t)| strip_ref_prefix(t).1).collect();
+            fn_param_is_ref.insert(f.name.clone(), refs);
+            let (rbase, is_ref, _) = strip_ref_prefix(&f.return_type);
+            if !is_ref && !rbase.is_empty() {
+                fn_rets.insert(f.name.clone(), rbase.to_string());
+            }
+        }
+
+        Self {
+            non_copy_types,
+            non_send_types,
+            fn_param_is_ref,
+            fn_rets,
+            scopes: Vec::new(),
+            loop_scope_depths: Vec::new(),
+            spawn_scope_depths: Vec::new(),
+            closure_scope_depths: Vec::new(),
+            diags: Vec::new(),
+        }
+    }
+
+    fn err(&mut self, code: &'static str, line: usize, col: usize, msg: String, fix: &str) {
+        self.diags.push(Diag {
+            code,
+            line,
+            col,
+            msg,
+            fix: fix.to_string(),
+        });
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn def_var(&mut self, name: &str, ty_name: String, is_mut: bool, is_ref_type: bool) {
+        let is_non_copy = !is_ref_type && self.non_copy_types.contains(&ty_name);
+        let is_non_send = !is_ref_type && self.non_send_types.contains(&ty_name);
+        if let Some(top) = self.scopes.last_mut() {
+            top.insert(
+                name.to_string(),
+                VarInfo {
+                    ty_name,
+                    is_mut,
+                    is_non_copy,
+                    is_non_send,
+                    moved: false,
+                },
+            );
+        }
+    }
+
+    fn find_var_depth(&self, name: &str) -> Option<usize> {
+        for (idx, s) in self.scopes.iter().enumerate().rev() {
+            if s.contains_key(name) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn check_ident_use(&mut self, name: &str, line: usize, col: usize) {
+        if let Some(depth) = self.find_var_depth(name) {
+            let info = self.scopes[depth][name].clone();
+            if info.moved {
+                self.err(
+                    "E0401",
+                    line,
+                    col,
+                    format!("use of moved value {} ({})", name, info.ty_name),
+                    &format!("use {}.clone()", name),
+                );
+            }
+            if let Some(&spawn_depth) = self.spawn_scope_depths.last() {
+                if depth < spawn_depth && info.is_non_send {
+                    self.err(
+                        "E0603",
+                        line,
+                        col,
+                        format!("cannot capture non-Send {} ({}) in spawn", name, info.ty_name),
+                        "use Mutex or Channel",
+                    );
+                }
+            }
+        }
+    }
+
+    fn move_var_if_non_copy(&mut self, name: &str, line: usize, col: usize) {
+        if let Some(depth) = self.find_var_depth(name) {
+            let info = self.scopes[depth][name].clone();
+            if info.moved {
+                self.err(
+                    "E0401",
+                    line,
+                    col,
+                    format!("use of moved value {} ({})", name, info.ty_name),
+                    &format!("use {}.clone()", name),
+                );
+                return;
+            }
+            if info.is_non_copy {
+                if let Some(v) = self.scopes[depth].get_mut(name) {
+                    v.moved = true;
+                }
+            }
+        }
+    }
+
+    fn check_expr(&mut self, e: &Expr, line: usize, col: usize, active_borrows: &[ActiveBorrow]) {
+        match e {
+            Expr::Ident(name) => {
+                self.check_ident_use(name, line, col);
+            }
+            Expr::FString(raw) => {
+                for id in extract_fstring_idents(raw) {
+                    self.check_ident_use(&id, line, col);
+                }
+            }
+            Expr::Unary { op, operand } => {
+                if op == "&" || op == "&mut" {
+                    if let Expr::Ident(ref name) = operand.as_ref() {
+                        self.check_ident_use(name, line, col);
+                        return;
+                    }
+                }
+                self.check_expr(operand, line, col, active_borrows);
+            }
+            Expr::Try(operand) => {
+                self.check_expr(operand, line, col, active_borrows);
+            }
+            Expr::Binary { left, right, .. } => {
+                self.check_expr(left, line, col, active_borrows);
+                self.check_expr(right, line, col, active_borrows);
+            }
+            Expr::Call { callee, args, line: cl, col: cc } => {
+                let callee_name = match callee.as_ref() {
+                    Expr::Ident(n) => Some(n.as_str()),
+                    _ => None,
+                };
+                if callee_name.is_none() {
+                    self.check_expr(callee, *cl, *cc, active_borrows);
+                }
+                for (i, a) in args.iter().enumerate() {
+                    if let Expr::Ident(ref aname) = a {
+                        let is_move_arg = match callee_name {
+                            Some(fnm) if is_free_builtin(fnm) => true,
+                            Some(fnm) if is_borrowing_builtin(fnm) => false,
+                            Some(fnm) => {
+                                let is_ref = self
+                                    .fn_param_is_ref
+                                    .get(fnm)
+                                    .and_then(|v| v.get(i))
+                                    .copied()
+                                    .unwrap_or(false);
+                                !is_ref
+                            }
+                            None => false,
+                        };
+                        if is_move_arg {
+                            self.move_var_if_non_copy(aname, *cl, *cc);
+                        } else {
+                            self.check_ident_use(aname, *cl, *cc);
+                        }
+                    } else {
+                        self.check_expr(a, *cl, *cc, active_borrows);
+                    }
+                }
+            }
+            Expr::Launch { cfg_args, args, line: ll, col: lc, .. } => {
+                for a in cfg_args { self.check_expr(a, *ll, *lc, active_borrows); }
+                for a in args { self.check_expr(a, *ll, *lc, active_borrows); }
+            }
+            Expr::MethodCall { receiver, method, args } => {
+                if let Expr::Ident(ref rname) = receiver.as_ref() {
+                    self.check_ident_use(rname, line, col);
+                    if is_mutating_method(method) {
+                        if let Some(depth) = self.find_var_depth(rname) {
+                            let is_mut = self.scopes[depth][rname].is_mut;
+                            if !is_mut {
+                                self.err(
+                                    "E0403",
+                                    line,
+                                    col,
+                                    format!("cannot call .{}() on immutable {}", method, rname),
+                                    &format!("declare let mut {}", rname),
+                                );
+                            }
+                            if active_borrows.iter().any(|b| b.target == *rname) {
+                                self.err(
+                                    "E0402",
+                                    line,
+                                    col,
+                                    format!("cannot mutate {} while borrowed", rname),
+                                    "end borrow before mutation",
+                                );
+                            }
+                        }
+                    }
+                    if method == "free" {
+                        self.move_var_if_non_copy(rname, line, col);
+                    }
+                } else {
+                    self.check_expr(receiver, line, col, active_borrows);
+                }
+                for a in args {
+                    self.check_expr(a, line, col, active_borrows);
+                }
+            }
+            Expr::Field { object, .. } => {
+                self.check_expr(object, line, col, active_borrows);
+            }
+            Expr::Index { object, index } => {
+                self.check_expr(object, line, col, active_borrows);
+                self.check_expr(index, line, col, active_borrows);
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, fv) in fields {
+                    if let Expr::Ident(ref fnm) = fv {
+                        self.move_var_if_non_copy(fnm, line, col);
+                    } else {
+                        self.check_expr(fv, line, col, active_borrows);
+                    }
+                }
+            }
+            Expr::ArrayLit(els) | Expr::TupleLit(els) => {
+                for el in els {
+                    if let Expr::Ident(ref n) = el {
+                        self.move_var_if_non_copy(n, line, col);
+                    } else {
+                        self.check_expr(el, line, col, active_borrows);
+                    }
+                }
+            }
+            Expr::IfExpr { cond, then_e, else_e } => {
+                self.check_expr(cond, line, col, active_borrows);
+                let snap = self.scopes.clone();
+                self.check_expr(then_e, line, col, active_borrows);
+                let after_then = self.scopes.clone();
+                self.scopes = snap;
+                self.check_expr(else_e, line, col, active_borrows);
+                // Merge moved flags conservatively (moved if moved in either branch)
+                for (s_cur, s_then) in self.scopes.iter_mut().zip(after_then.iter()) {
+                    for (k, v_then) in s_then {
+                        if v_then.moved {
+                            if let Some(v_cur) = s_cur.get_mut(k) {
+                                v_cur.moved = true;
+                            }
+                        }
+                    }
+                }
+            }
+            Expr::Match { scrutinee, arm_patterns, arm_bodies, line: ml, col: mc, .. } => {
+                self.check_expr(scrutinee, *ml, *mc, active_borrows);
+                let snap = self.scopes.clone();
+                let mut merged_moved: Vec<HashSet<String>> = vec![HashSet::new(); snap.len()];
+                for (i, ab) in arm_bodies.iter().enumerate() {
+                    self.scopes = snap.clone();
+                    self.push_scope();
+                    if let Some(pat) = arm_patterns.get(i) {
+                        for b in &pat.bindings {
+                            self.def_var(b, String::new(), false, false);
+                        }
+                    }
+                    self.check_block(ab, *ml, *mc);
+                    self.pop_scope();
+                    for (d, sc) in self.scopes.iter().enumerate() {
+                        for (k, v) in sc {
+                            if v.moved {
+                                merged_moved[d].insert(k.clone());
+                            }
+                        }
+                    }
+                }
+                self.scopes = snap;
+                for (d, mset) in merged_moved.iter().enumerate() {
+                    for k in mset {
+                        if let Some(v) = self.scopes[d].get_mut(k) {
+                            v.moved = true;
+                        }
+                    }
+                }
+            }
+            Expr::Closure { params, body, line: cl, col: cc, .. } => {
+                self.closure_scope_depths.push(self.scopes.len());
+                self.push_scope();
+                for p in params {
+                    self.def_var(p, String::new(), false, false);
+                }
+                self.check_block(body, *cl, *cc);
+                self.pop_scope();
+                self.closure_scope_depths.pop();
+            }
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Str(_) | Expr::Path(_) => {}
+        }
+    }
+
+    fn check_block(&mut self, stmts: &[Stmt], fn_line: usize, fn_col: usize) {
+        let last_uses = compute_last_uses(stmts);
+        let mut active_borrows: Vec<ActiveBorrow> = Vec::new();
+
+        for (idx, st) in stmts.iter().enumerate() {
+            // NLL expiry: drop borrows whose borrower's last use was before this statement
+            active_borrows.retain(|b| b.last_use_stmt >= idx);
+
+            match st {
+                Stmt::Let { name, is_mut, ty, value, line, col } => {
+                    // Check borrow creation: `let r = &x;` or `let r = &mut x;`
+                    let mut new_borrow: Option<ActiveBorrow> = None;
+                    if let Expr::Unary { op, operand } = value {
+                        if op == "&" || op == "&mut" {
+                            if let Expr::Ident(ref target) = operand.as_ref() {
+                                self.check_ident_use(target, *line, *col);
+                                let want_mut = op == "&mut";
+                                if want_mut {
+                                    if let Some(depth) = self.find_var_depth(target) {
+                                        if !self.scopes[depth][target].is_mut {
+                                            self.err(
+                                                "E0403",
+                                                *line,
+                                                *col,
+                                                format!("cannot mut-borrow immutable {}", target),
+                                                &format!("declare let mut {}", target),
+                                            );
+                                        }
+                                    }
+                                    if active_borrows.iter().any(|b| b.target == *target) {
+                                        self.err(
+                                            "E0402",
+                                            *line,
+                                            *col,
+                                            format!("cannot mut-borrow {} while already borrowed", target),
+                                            "end prior borrow before &mut",
+                                        );
+                                    }
+                                } else if active_borrows.iter().any(|b| b.target == *target && b.is_mut) {
+                                    self.err(
+                                        "E0402",
+                                        *line,
+                                        *col,
+                                        format!("cannot borrow {} while mut-borrowed", target),
+                                        "end &mut borrow first",
+                                    );
+                                }
+                                let lu = last_uses.get(name).copied().unwrap_or(idx);
+                                new_borrow = Some(ActiveBorrow {
+                                    target: target.clone(),
+                                    is_mut: want_mut,
+                                    last_use_stmt: lu,
+                                });
+                            }
+                        }
+                    }
+
+                    if new_borrow.is_none() {
+                        if let Expr::Ident(ref src_name) = value {
+                            self.move_var_if_non_copy(src_name, *line, *col);
+                        } else {
+                            self.check_expr(value, *line, *col, &active_borrows);
+                        }
+                    }
+
+                    let (ty_name, is_ref_type) = if let Some(ref raw_t) = ty {
+                        let (b, r, _) = strip_ref_prefix(raw_t);
+                        (b.to_string(), r)
+                    } else if new_borrow.is_some() {
+                        (String::new(), true)
+                    } else {
+                        (infer_expr_type_name(value, &self.scopes, &self.fn_rets), false)
+                    };
+
+                    if name.starts_with('(') && name.ends_with(')') {
+                        for part in name[1..name.len() - 1].split(',') {
+                            let p = part.trim();
+                            if !p.is_empty() {
+                                self.def_var(p, String::new(), *is_mut, false);
+                            }
+                        }
+                    } else {
+                        let is_raw_mut_ptr = matches!(
+                            value,
+                            Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(fnm) if fnm == "arena_alloc")
+                        ) || ty.as_ref().map_or(false, |t| t.trim().starts_with("*mut"));
+                        self.def_var(name, ty_name, *is_mut || is_raw_mut_ptr, is_ref_type);
+                    }
+                    if let Some(b) = new_borrow {
+                        active_borrows.push(b);
+                    }
+                }
+                Stmt::Assign { target, value, line, col, .. } => {
+                    if let Expr::Ident(ref src_name) = value {
+                        self.move_var_if_non_copy(src_name, *line, *col);
+                    } else {
+                        self.check_expr(value, *line, *col, &active_borrows);
+                    }
+                    if target != "<lvalue>" {
+                        if let Some(depth) = self.find_var_depth(target) {
+                            let in_closure_outer = self
+                                .closure_scope_depths
+                                .last()
+                                .map_or(false, |&cd| depth < cd);
+                            if !in_closure_outer {
+                                let is_mut = self.scopes[depth][target].is_mut;
+                                if !is_mut {
+                                    self.err(
+                                        "E0403",
+                                        *line,
+                                        *col,
+                                        format!("cannot assign to immutable {}", target),
+                                        &format!("declare let mut {}", target),
+                                    );
+                                }
+                                if active_borrows.iter().any(|b| b.target == *target) {
+                                    self.err(
+                                        "E0402",
+                                        *line,
+                                        *col,
+                                        format!("cannot assign to {} while borrowed", target),
+                                        "end borrow first",
+                                    );
+                                }
+                                // Re-assigning restores ownership
+                                if let Some(v) = self.scopes[depth].get_mut(target) {
+                                    v.moved = false;
+                                }
+                            }
+                        }
+                    }
+                }
+                Stmt::Return { value, line, col } => {
+                    if let Some(v) = value {
+                        self.check_expr(v, *line, *col, &active_borrows);
+                    }
+                }
+                Stmt::If { cond, then_body, else_body } => {
+                    self.check_expr(cond, fn_line, fn_col, &active_borrows);
+                    let snap = self.scopes.clone();
+                    self.push_scope();
+                    self.check_block(then_body, fn_line, fn_col);
+                    self.pop_scope();
+                    let after_then = self.scopes.clone();
+                    self.scopes = snap;
+                    self.push_scope();
+                    self.check_block(else_body, fn_line, fn_col);
+                    self.pop_scope();
+                    for (s_cur, s_then) in self.scopes.iter_mut().zip(after_then.iter()) {
+                        for (k, v_then) in s_then {
+                            if v_then.moved {
+                                if let Some(v_cur) = s_cur.get_mut(k) {
+                                    v_cur.moved = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                Stmt::While { cond, body } => {
+                    self.check_expr(cond, fn_line, fn_col, &active_borrows);
+                    let outer_len = self.scopes.len();
+                    let was_moved: Vec<HashSet<String>> = self.scopes.iter()
+                        .map(|s| s.iter().filter(|(_, v)| v.moved).map(|(k, _)| k.clone()).collect())
+                        .collect();
+                    self.loop_scope_depths.push(outer_len);
+                    self.push_scope();
+                    self.check_block(body, fn_line, fn_col);
+                    self.pop_scope();
+                    self.loop_scope_depths.pop();
+                    for d in 0..outer_len {
+                        let newly_moved: Vec<String> = self.scopes[d].iter()
+                            .filter(|(k, v)| v.moved && !was_moved[d].contains(*k))
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        for nm in newly_moved {
+                            self.err("E0401", fn_line, fn_col, format!("moved outer var {} in loop", nm), &format!("use {}.clone() in loop", nm));
+                        }
+                    }
+                }
+                Stmt::For { var, start, end, body, .. } => {
+                    self.check_expr(start, fn_line, fn_col, &active_borrows);
+                    self.check_expr(end, fn_line, fn_col, &active_borrows);
+                    let outer_len = self.scopes.len();
+                    let was_moved: Vec<HashSet<String>> = self.scopes.iter()
+                        .map(|s| s.iter().filter(|(_, v)| v.moved).map(|(k, _)| k.clone()).collect())
+                        .collect();
+                    self.loop_scope_depths.push(outer_len);
+                    self.push_scope();
+                    self.def_var(var, "i64".to_string(), false, false);
+                    self.check_block(body, fn_line, fn_col);
+                    self.pop_scope();
+                    self.loop_scope_depths.pop();
+                    for d in 0..outer_len {
+                        let newly_moved: Vec<String> = self.scopes[d].iter()
+                            .filter(|(k, v)| v.moved && !was_moved[d].contains(*k))
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        for nm in newly_moved {
+                            self.err("E0401", fn_line, fn_col, format!("moved outer var {} in loop", nm), &format!("use {}.clone() in loop", nm));
+                        }
+                    }
+                }
+                Stmt::Loop { body } => {
+                    let outer_len = self.scopes.len();
+                    let was_moved: Vec<HashSet<String>> = self.scopes.iter()
+                        .map(|s| s.iter().filter(|(_, v)| v.moved).map(|(k, _)| k.clone()).collect())
+                        .collect();
+                    self.loop_scope_depths.push(outer_len);
+                    self.push_scope();
+                    self.check_block(body, fn_line, fn_col);
+                    self.pop_scope();
+                    self.loop_scope_depths.pop();
+                    for d in 0..outer_len {
+                        let newly_moved: Vec<String> = self.scopes[d].iter()
+                            .filter(|(k, v)| v.moved && !was_moved[d].contains(*k))
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        for nm in newly_moved {
+                            self.err("E0401", fn_line, fn_col, format!("moved outer var {} in loop", nm), &format!("use {}.clone() in loop", nm));
+                        }
+                    }
+                }
+                Stmt::Spawn { body } => {
+                    self.spawn_scope_depths.push(self.scopes.len());
+                    self.push_scope();
+                    self.check_block(body, fn_line, fn_col);
+                    self.pop_scope();
+                    self.spawn_scope_depths.pop();
+                }
+                Stmt::Expr(e) => {
+                    self.check_expr(e, fn_line, fn_col, &active_borrows);
+                }
+                Stmt::Break | Stmt::Continue => {}
+            }
+        }
+    }
+
+    fn check_fn(&mut self, f: &FnDecl) {
+        if f.body.is_empty() {
+            return;
+        }
+        self.push_scope();
+        for (pn, raw_ty) in &f.param_types {
+            let (base, is_ref, is_mut_flag) = strip_ref_prefix(raw_ty);
+            let is_mut = is_mut_flag;
+            self.def_var(pn, base.to_string(), is_mut, is_ref);
+        }
+        self.check_block(&f.body, f.line, f.col);
+        self.pop_scope();
+    }
+}
+
+pub fn check_borrows(prog: &ProgramSummary) -> Vec<Diag> {
+    let mut bc = BorrowChecker::new(prog);
+    for f in &prog.functions {
+        bc.check_fn(f);
+    }
+    for imp in &prog.impls {
+        for m in &imp.methods {
+            bc.check_fn(m);
+        }
+    }
+    bc.diags
+}
+
+// ---------------------------------------------------------------------------
+// WS2: Native Idempotent Auto-Fixer (`ailc-rs fix <file> --all --json`)
+// Preserves inline/block comments and `\r\n` vs `\n` line endings.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct AppliedFix {
+    pub code: String,
+    pub action: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FixOutcome {
+    pub fixed_source: String,
+    pub fixes_applied: Vec<AppliedFix>,
+    pub changed: bool,
+}
+
+fn split_code_and_comment(line: &str) -> (&str, &str) {
+    let bytes = line.as_bytes();
+    let mut in_str = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+        } else {
+            if b == b'"' {
+                in_str = true;
+            } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                return (&line[..i], &line[i..]);
+            }
+        }
+        i += 1;
+    }
+    (line, "")
+}
+
+fn extract_missing_mut_var(msg: &str) -> Option<String> {
+    if let Some(rest) = msg.strip_prefix("cannot assign to immutable ") {
+        return Some(rest.trim().to_string());
+    }
+    if let Some(rest) = msg.strip_prefix("cannot mut-borrow immutable ") {
+        return Some(rest.trim().to_string());
+    }
+    if let Some(pos) = msg.find(" on immutable ") {
+        return Some(msg[pos + 14..].trim().to_string());
+    }
+    None
+}
+
+fn add_mut_to_let(lines: &mut [String], var_name: &str, err_line: usize) -> bool {
+    let pat = format!("let {} ", var_name);
+    let pat_colon = format!("let {}:", var_name);
+    let pat_eq = format!("let {}=", var_name);
+    let max_idx = err_line.min(lines.len());
+    for i in (0..max_idx).rev() {
+        let (code, comment) = split_code_and_comment(&lines[i]);
+        if code.contains(&format!("let mut {}", var_name)) {
+            return false;
+        }
+        for pat_s in [&pat, &pat_colon, &pat_eq] {
+            if let Some(idx) = code.find(pat_s.as_str()) {
+                let mut new_code = String::with_capacity(code.len() + 4);
+                new_code.push_str(&code[..idx + 4]); // "let "
+                new_code.push_str("mut ");
+                new_code.push_str(&code[idx + 4..]);
+                lines[i] = format!("{}{}", new_code, comment);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn find_unmutated_mut_vars(source: &str) -> Vec<(usize, String)> {
+    let toks = match ailc_lexer::tokenize(source) {
+        Ok(t) => t,
+        Err(_) => return Vec::new(),
+    };
+    let prog = match ailc_parser::parse(&toks) {
+        Ok(p) => p,
+        Err(_) => return Vec::new(),
+    };
+    // Collect all mutated variable names across the entire file
+    let mut mutated: HashSet<String> = HashSet::new();
+    fn scan_stmts(stmts: &[Stmt], mutated: &mut HashSet<String>) {
+        for s in stmts {
+            match s {
+                Stmt::Assign { target, value, .. } => {
+                    mutated.insert(target.clone());
+                    scan_expr(value, mutated);
+                }
+                Stmt::Let { value, .. } | Stmt::Expr(value) => scan_expr(value, mutated),
+                Stmt::Return { value, .. } => {
+                    if let Some(v) = value { scan_expr(v, mutated); }
+                }
+                Stmt::If { cond, then_body, else_body } => {
+                    scan_expr(cond, mutated);
+                    scan_stmts(then_body, mutated);
+                    scan_stmts(else_body, mutated);
+                }
+                Stmt::While { cond, body } => {
+                    scan_expr(cond, mutated);
+                    scan_stmts(body, mutated);
+                }
+                Stmt::For { start, end, body, .. } => {
+                    scan_expr(start, mutated);
+                    scan_expr(end, mutated);
+                    scan_stmts(body, mutated);
+                }
+                Stmt::Loop { body } | Stmt::Spawn { body } => scan_stmts(body, mutated),
+                Stmt::Break | Stmt::Continue => {}
+            }
+        }
+    }
+    fn scan_expr(e: &Expr, mutated: &mut HashSet<String>) {
+        match e {
+            Expr::Unary { op, operand } => {
+                if op == "&mut" {
+                    if let Expr::Ident(n) = operand.as_ref() {
+                        mutated.insert(n.clone());
+                    }
+                }
+                scan_expr(operand, mutated);
+            }
+            Expr::MethodCall { receiver, method, args } => {
+                if is_mutating_method(method) {
+                    if let Expr::Ident(n) = receiver.as_ref() {
+                        mutated.insert(n.clone());
+                    }
+                }
+                scan_expr(receiver, mutated);
+                for a in args { scan_expr(a, mutated); }
+            }
+            Expr::Call { callee, args, .. } => {
+                // Any builtin/function call taking a variable by pointer (e.g., vec_i64_push(v, 1))
+                if let Expr::Ident(fnm) = callee.as_ref() {
+                    if fnm.ends_with("_push") || fnm.ends_with("_push_str") || fnm.ends_with("_set")
+                        || fnm.ends_with("_clear") || fnm.ends_with("_del") || fnm.ends_with("_pop")
+                    {
+                        if let Some(Expr::Ident(n)) = args.first() {
+                            mutated.insert(n.clone());
+                        }
+                    }
+                }
+                scan_expr(callee, mutated);
+                for a in args { scan_expr(a, mutated); }
+            }
+            Expr::Binary { left, right, .. } => {
+                scan_expr(left, mutated);
+                scan_expr(right, mutated);
+            }
+            Expr::Field { object, .. } | Expr::Try(object) => scan_expr(object, mutated),
+            Expr::Index { object, index } => {
+                scan_expr(object, mutated);
+                scan_expr(index, mutated);
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, v) in fields { scan_expr(v, mutated); }
+            }
+            Expr::ArrayLit(es) | Expr::TupleLit(es) => {
+                for el in es { scan_expr(el, mutated); }
+            }
+            Expr::IfExpr { cond, then_e, else_e } => {
+                scan_expr(cond, mutated);
+                scan_expr(then_e, mutated);
+                scan_expr(else_e, mutated);
+            }
+            Expr::Match { scrutinee, arm_bodies, .. } => {
+                scan_expr(scrutinee, mutated);
+                for ab in arm_bodies { scan_stmts(ab, mutated); }
+            }
+            Expr::Closure { body, .. } => scan_stmts(body, mutated),
+            Expr::Launch { cfg_args, args, .. } => {
+                for a in cfg_args { scan_expr(a, mutated); }
+                for a in args { scan_expr(a, mutated); }
+            }
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Str(_) | Expr::FString(_) | Expr::Ident(_) | Expr::Path(_) => {}
+        }
+    }
+
+    let mut let_muts: Vec<(usize, String)> = Vec::new();
+    fn collect_let_muts(stmts: &[Stmt], out: &mut Vec<(usize, String)>) {
+        for s in stmts {
+            match s {
+                Stmt::Let { name, is_mut, line, .. } => {
+                    if *is_mut && !name.starts_with('(') {
+                        out.push((*line, name.clone()));
+                    }
+                }
+                Stmt::If { then_body, else_body, .. } => {
+                    collect_let_muts(then_body, out);
+                    collect_let_muts(else_body, out);
+                }
+                Stmt::While { body, .. } | Stmt::For { body, .. } | Stmt::Loop { body } | Stmt::Spawn { body } => {
+                    collect_let_muts(body, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for f in &prog.functions {
+        scan_stmts(&f.body, &mut mutated);
+        collect_let_muts(&f.body, &mut let_muts);
+    }
+    for imp in &prog.impls {
+        for m in &imp.methods {
+            scan_stmts(&m.body, &mut mutated);
+            collect_let_muts(&m.body, &mut let_muts);
+        }
+    }
+
+    let_muts
+        .into_iter()
+        .filter(|(_, name)| !mutated.contains(name))
+        .collect()
+}
+
+/// Deterministic, idempotent auto-fixer preserving comments and `\r\n` vs `\n` line endings.
+pub fn fix_source(source: &str) -> FixOutcome {
+    let has_crlf = source.contains("\r\n");
+    let eol = if has_crlf { "\r\n" } else { "\n" };
+    let has_trailing_nl = source.ends_with('\n');
+    let mut lines: Vec<String> = source
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+        .collect();
+    if has_trailing_nl && lines.last().map_or(false, |l| l.is_empty()) {
+        lines.pop();
+    }
+
+    let mut fixes_applied = Vec::new();
+    let mut any_changed = false;
+
+    for _pass in 0..3 {
+        let cur_src = {
+            let mut s = lines.join(eol);
+            if has_trailing_nl {
+                s.push_str(eol);
+            }
+            s
+        };
+        let mut pass_changed = false;
+
+        // 1. Parse-level missing semicolon fix (`Expected SEMI ... at L:C`)
+        let toks = match ailc_lexer::tokenize(&cur_src) {
+            Ok(t) => t,
+            Err(_) => break,
+        };
+        match ailc_parser::parse(&toks) {
+            Err(emsg) => {
+                if emsg.contains("Expected SEMI") {
+                    if let Some(at_pos) = emsg.rfind(" at ") {
+                        let loc = &emsg[at_pos + 4..];
+                        if let Some(line_num) = loc.split(':').next().and_then(|s| s.parse::<usize>().ok()) {
+                            let target_idx = line_num.saturating_sub(2);
+                            if target_idx < lines.len() {
+                                let (code, comment) = split_code_and_comment(&lines[target_idx]);
+                                let trimmed = code.trim_end();
+                                if !trimmed.is_empty() && !trimmed.ends_with(';') && !trimmed.ends_with('{') && !trimmed.ends_with('}') {
+                                    let ws_after = &code[trimmed.len()..];
+                                    lines[target_idx] = format!("{};{}{}", trimmed, ws_after, comment);
+                                    fixes_applied.push(AppliedFix {
+                                        code: "E0002".to_string(),
+                                        action: format!("Inserted missing `;` on line {}", target_idx + 1),
+                                    });
+                                    pass_changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(prog) => {
+                // 2. Borrow-level E0403 missing `mut` fix
+                let bdiags = check_borrows(&prog);
+                for d in &bdiags {
+                    if d.code == "E0403" {
+                        if let Some(var_name) = extract_missing_mut_var(&d.msg) {
+                            if add_mut_to_let(&mut lines, &var_name, d.line) {
+                                fixes_applied.push(AppliedFix {
+                                    code: "E0403".to_string(),
+                                    action: format!("Added `mut` to `{}`", var_name),
+                                });
+                                pass_changed = true;
+                            }
+                        }
+                    }
+                }
+
+                // 3. Redundant `mut` cleanup (only when no E0403 fixes were just applied in this pass)
+                if !pass_changed {
+                    let redundant = find_unmutated_mut_vars(&cur_src);
+                    for (line_no, var_name) in redundant {
+                        let idx = line_no.saturating_sub(1);
+                        if idx < lines.len() {
+                            let (code, comment) = split_code_and_comment(&lines[idx]);
+                            let target = format!("let mut {}", var_name);
+                            if let Some(pos) = code.find(&target) {
+                                let mut new_code = String::with_capacity(code.len());
+                                new_code.push_str(&code[..pos]);
+                                new_code.push_str("let ");
+                                new_code.push_str(&code[pos + 8..]);
+                                lines[idx] = format!("{}{}", new_code, comment);
+                                fixes_applied.push(AppliedFix {
+                                    code: "W0403".to_string(),
+                                    action: format!("Removed redundant `mut` on `{}`", var_name),
+                                });
+                                pass_changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if pass_changed {
+            any_changed = true;
+        } else {
+            break;
+        }
+    }
+
+    let mut fixed_source = lines.join(eol);
+    if has_trailing_nl {
+        fixed_source.push_str(eol);
+    }
+
+    FixOutcome {
+        fixed_source,
+        fixes_applied,
+        changed: any_changed,
+    }
+}

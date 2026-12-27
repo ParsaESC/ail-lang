@@ -1,0 +1,38 @@
+/// AIL Standard Library — std::alloc (v3.1.0)
+/// Arena, pool, and slab allocator descriptors and alignment utilities.
+
+pub struct BumpRegion { capacity: i64, used: i64, align: i64 }
+pub struct PoolAllocator { block_size: i64, total_blocks: i64, free_blocks: i64 }
+pub struct SlabHeader { object_size: i64, active_count: i64, max_objects: i64 }
+
+pub fn make_arena(bytes: i64) -> Arena { return arena_new(bytes); }
+pub fn align_up(size: i64, align: i64) -> i64 {
+    if align <= 1 { return size; }
+    let rem = size % align;
+    if rem == 0 { return size; }
+    return size + (align - rem);
+}
+pub fn is_aligned(addr: i64, align: i64) -> bool {
+    if align <= 1 { return true; }
+    return (addr % align) == 0;
+}
+pub fn bump_new(cap: i64, align: i64) -> BumpRegion { return BumpRegion { capacity: cap, used: 0, align: align }; }
+pub fn bump_remaining(b: &BumpRegion) -> i64 { return b.capacity - b.used; }
+pub fn bump_can_alloc(b: &BumpRegion, bytes: i64) -> bool { return b.used + align_up(bytes, b.align) <= b.capacity; }
+pub fn bump_alloc(b: &BumpRegion, bytes: i64) -> BumpRegion {
+    let need = align_up(bytes, b.align);
+    if b.used + need > b.capacity { return BumpRegion { capacity: b.capacity, used: b.used, align: b.align }; }
+    return BumpRegion { capacity: b.capacity, used: b.used + need, align: b.align };
+}
+pub fn bump_reset(b: &BumpRegion) -> BumpRegion { return BumpRegion { capacity: b.capacity, used: 0, align: b.align }; }
+pub fn pool_new(block_size: i64, total_blocks: i64) -> PoolAllocator {
+    return PoolAllocator { block_size: block_size, total_blocks: total_blocks, free_blocks: total_blocks };
+}
+pub fn pool_used_bytes(p: &PoolAllocator) -> i64 { return (p.total_blocks - p.free_blocks) * p.block_size; }
+pub fn slab_new(obj_size: i64, max_obj: i64) -> SlabHeader {
+    return SlabHeader { object_size: obj_size, active_count: 0, max_objects: max_obj };
+}
+pub fn slab_utilization_pct(s: &SlabHeader) -> i64 {
+    if s.max_objects <= 0 { return 0; }
+    return (s.active_count * 100) / s.max_objects;
+}

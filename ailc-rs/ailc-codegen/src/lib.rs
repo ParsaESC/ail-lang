@@ -1,0 +1,3656 @@
+//! AIL v4.10.0 Native Rust MIR + Strict ISO C11 Backend (`ailc-codegen`).
+//! Zero external crate dependencies — compiles directly via `rustc` in `ailc-rs/build.sh`.
+//!
+//! Emits strict ISO C11 (zero GNU extensions, zero warnings under `gcc -std=c11 -Wall -Wextra -Werror`,
+//! zero leaks / zero UB under ASan/LSan/UBSan) directly from `ProgramSummary`.
+
+extern crate ailc_hir;
+extern crate ailc_lexer;
+extern crate ailc_parser;
+
+use ailc_parser::{
+    ConstDecl, EnumDecl, Expr, FnDecl, MatchPattern, ProgramSummary, Stmt, StructDecl,
+};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone)]
+pub struct CodegenOptions {
+    pub release: bool,
+    pub source_file: String,
+}
+
+impl Default for CodegenOptions {
+    fn default() -> Self {
+        Self {
+            release: false,
+            source_file: "<input>.ail".to_string(),
+        }
+    }
+}
+
+/// Entry point: emit a complete, strict ISO C11 translation unit for `prog`.
+pub fn emit_c(prog: &ProgramSummary, opts: &CodegenOptions) -> Result<String, String> {
+    let mut cg = Codegen::new(prog, opts.clone());
+    cg.generate()
+}
+
+// ── Type Helpers ────────────────────────────────────────────────────────
+
+fn is_primitive_type(ty: &str) -> bool {
+    matches!(
+        ty,
+        "i64" | "i32" | "u64" | "usize" | "f64" | "f32" | "bool" | "str" | "void" | "()" | ""
+    )
+}
+
+fn is_builtin_owned_type(ty: &str) -> bool {
+    matches!(
+        ty,
+        "String" | "VecI64" | "VecF64" | "VecStr" | "MapI64" | "Tensor" | "Arena" | "Tape"
+    ) || ty.starts_with("Tensor<")
+}
+
+fn strip_ref(ty: &str) -> (bool, bool, &str) {
+    let t = ty.trim();
+    if let Some(rest) = t.strip_prefix("&mut ") {
+        (true, true, rest.trim())
+    } else if let Some(rest) = t.strip_prefix("&mut") {
+        (true, true, rest.trim())
+    } else if let Some(rest) = t.strip_prefix('&') {
+        (true, false, rest.trim())
+    } else {
+        (false, false, t)
+    }
+}
+
+fn split_generic(ty: &str) -> Option<(String, Vec<String>)> {
+    let t = ty.trim();
+    let lt = t.find('<')?;
+    if !t.ends_with('>') {
+        return None;
+    }
+    let base = t[..lt].trim().to_string();
+    let inner = &t[lt + 1..t.len() - 1];
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0usize;
+    for ch in inner.chars() {
+        match ch {
+            '<' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            '>' => {
+                depth = depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            ',' if depth == 0 => {
+                let s = cur.trim().to_string();
+                if !s.is_empty() {
+                    args.push(s);
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let s = cur.trim().to_string();
+    if !s.is_empty() {
+        args.push(s);
+    }
+    Some((base, args))
+}
+
+fn sanitize_ident(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    out
+}
+
+fn mangle_type_name(ty: &str) -> String {
+    let (is_ref, is_mut, inner) = strip_ref(ty);
+    if is_ref {
+        let p = if is_mut { "mutref_" } else { "ref_" };
+        return format!("{}{}", p, mangle_type_name(inner));
+    }
+    if let Some((base, args)) = split_generic(inner) {
+        let mut parts = vec![format!("Ail_{}", sanitize_ident(&base))];
+        for a in args {
+            parts.push(mangle_type_name(&a));
+        }
+        return parts.join("__");
+    }
+    sanitize_ident(inner)
+}
+
+fn subst_type(ty: &str, map: &HashMap<String, String>) -> String {
+    let (is_ref, is_mut, inner) = strip_ref(ty);
+    if is_ref {
+        let s = subst_type(inner, map);
+        return if is_mut {
+            format!("&mut {}", s)
+        } else {
+            format!("&{}", s)
+        };
+    }
+    if let Some(rep) = map.get(inner) {
+        return rep.clone();
+    }
+    if let Some((base, args)) = split_generic(inner) {
+        let new_args: Vec<String> = args.iter().map(|a| subst_type(a, map)).collect();
+        return format!("{}<{}>", base, new_args.join(", "));
+    }
+    inner.to_string()
+}
+
+fn c_escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn is_c_std_header_fn(name: &str) -> bool {
+    matches!(
+        name,
+        "puts"
+            | "printf"
+            | "fprintf"
+            | "snprintf"
+            | "strlen"
+            | "strcmp"
+            | "memcpy"
+            | "memset"
+            | "malloc"
+            | "free"
+            | "calloc"
+            | "realloc"
+            | "exit"
+            | "abort"
+            | "atoi"
+            | "atof"
+            | "abs"
+            | "llabs"
+            | "labs"
+            | "div"
+            | "rand"
+            | "srand"
+            | "qsort"
+            | "bsearch"
+            | "sin"
+            | "cos"
+            | "tan"
+            | "exp"
+            | "log"
+            | "sqrt"
+            | "pow"
+            | "fabs"
+            | "floor"
+            | "ceil"
+            | "tanh"
+            | "atan2"
+            | "fmod"
+    ) || name.starts_with("ail_")
+}
+
+fn is_c_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "auto"
+            | "break"
+            | "case"
+            | "char"
+            | "const"
+            | "continue"
+            | "default"
+            | "do"
+            | "double"
+            | "else"
+            | "enum"
+            | "extern"
+            | "float"
+            | "for"
+            | "goto"
+            | "if"
+            | "inline"
+            | "int"
+            | "long"
+            | "register"
+            | "restrict"
+            | "return"
+            | "short"
+            | "signed"
+            | "sizeof"
+            | "static"
+            | "struct"
+            | "switch"
+            | "typedef"
+            | "union"
+            | "unsigned"
+            | "void"
+            | "volatile"
+            | "while"
+    )
+}
+
+fn c_var_name(name: &str) -> String {
+    if is_c_keyword(name) {
+        format!("__ail_v_{}", name)
+    } else {
+        name.to_string()
+    }
+}
+
+// ── Closure Metadata ────────────────────────────────────────────────────
+
+#[derive(Debug, Clone)]
+struct ClosureInfo {
+    env_struct: String,
+    fn_name: String,
+    captures: Vec<(String, String)>, // (var_name, ail_type)
+    params: Vec<(String, String)>,   // (param_name, ail_type)
+    ret_ty: String,
+    body_code: String,
+}
+
+#[derive(Debug, Clone)]
+struct OwnedLocal {
+    c_name: String,
+    live_flag: String,
+    ail_ty: String,
+}
+
+#[derive(Debug, Clone)]
+struct MonoEnum {
+    c_name: String,
+    ail_name: String,
+    is_c_like: bool,
+    variants: Vec<(String, Vec<String>)>, // (variant_name, concrete_payload_ail_types)
+}
+
+#[derive(Debug, Clone)]
+struct MonoStruct {
+    c_name: String,
+    ail_name: String,
+    fields: Vec<(String, String)>,
+}
+
+// ── Main Codegen Context ────────────────────────────────────────────────
+
+struct Codegen<'a> {
+    prog: &'a ProgramSummary,
+    opts: CodegenOptions,
+
+    // Lookup tables
+    struct_defs: HashMap<String, &'a StructDecl>,
+    enum_defs: HashMap<String, &'a EnumDecl>,
+    fn_defs: HashMap<String, &'a FnDecl>,
+    extern_defs: HashMap<String, &'a FnDecl>,
+    const_defs: HashMap<String, &'a ConstDecl>,
+    // (type_name, method_name) -> FnDecl
+    method_defs: HashMap<(String, String), &'a FnDecl>,
+    // variant_name -> enum_name (for unambiguous unit/payload variants)
+    variant_to_enum: HashMap<String, String>,
+
+    // Monomorphized concrete structs & enums
+    mono_structs: Vec<MonoStruct>,
+    mono_struct_map: HashMap<String, usize>, // c_name -> index
+    mono_enums: Vec<MonoEnum>,
+    mono_enum_map: HashMap<String, usize>,   // c_name -> index
+
+    // Monomorphized generic functions: (base_name, concrete_type_args) -> (mangled_c_name, FnDecl, subst_map)
+    mono_fns: Vec<(String, FnDecl, HashMap<String, String>)>,
+    mono_fn_seen: HashSet<String>,
+
+    // Emitted closures (hoisted at file scope)
+    closures: Vec<ClosureInfo>,
+    next_closure_id: usize,
+    next_tmp_id: usize,
+
+    // Per-function state
+    cur_fn_name: String,
+    cur_fn_ret_ty: String,
+    cur_fn_post_conds: Vec<(Expr, usize, usize)>,
+    var_types: HashMap<String, String>,          // ail var -> ail type
+    var_c_names: HashMap<String, String>,        // ail var -> c var name
+    closure_vars: HashMap<String, usize>,        // ail var -> closure id
+    scopes: Vec<Vec<OwnedLocal>>,                // active RAII scopes
+    loop_scope_depths: Vec<usize>,               // scope depth at loop entry (for break/continue drops)
+    type_subst: HashMap<String, String>,         // active generic type param subst
+    stmts_buf: Vec<String>,                      // hoisted statements before current expression
+    indent: usize,
+}
+
+impl<'a> Codegen<'a> {
+    fn new(prog: &'a ProgramSummary, opts: CodegenOptions) -> Self {
+        let mut struct_defs = HashMap::new();
+        for s in &prog.structs {
+            struct_defs.insert(s.name.clone(), s);
+        }
+        let mut enum_defs = HashMap::new();
+        let mut variant_to_enum = HashMap::new();
+        for e in &prog.enums {
+            enum_defs.insert(e.name.clone(), e);
+            for v in &e.variants {
+                variant_to_enum
+                    .entry(v.name.clone())
+                    .or_insert_with(|| e.name.clone());
+            }
+        }
+        let mut fn_defs = HashMap::new();
+        for f in &prog.functions {
+            fn_defs.insert(f.name.clone(), f);
+        }
+        let mut extern_defs = HashMap::new();
+        for f in &prog.extern_fns {
+            extern_defs.insert(f.name.clone(), f);
+        }
+        let mut const_defs = HashMap::new();
+        for c in &prog.consts {
+            const_defs.insert(c.name.clone(), c);
+        }
+        let mut method_defs = HashMap::new();
+        for imp in &prog.impls {
+            for m in &imp.methods {
+                method_defs.insert((imp.target.clone(), m.name.clone()), m);
+            }
+        }
+
+        Self {
+            prog,
+            opts,
+            struct_defs,
+            enum_defs,
+            fn_defs,
+            extern_defs,
+            const_defs,
+            method_defs,
+            variant_to_enum,
+            mono_structs: Vec::new(),
+            mono_struct_map: HashMap::new(),
+            mono_enums: Vec::new(),
+            mono_enum_map: HashMap::new(),
+            mono_fns: Vec::new(),
+            mono_fn_seen: HashSet::new(),
+            closures: Vec::new(),
+            next_closure_id: 1,
+            next_tmp_id: 1,
+            cur_fn_name: String::new(),
+            cur_fn_ret_ty: "void".to_string(),
+            cur_fn_post_conds: Vec::new(),
+            var_types: HashMap::new(),
+            var_c_names: HashMap::new(),
+            closure_vars: HashMap::new(),
+            scopes: Vec::new(),
+            loop_scope_depths: Vec::new(),
+            type_subst: HashMap::new(),
+            stmts_buf: Vec::new(),
+            indent: 1,
+        }
+    }
+
+    fn fresh_tmp(&mut self, prefix: &str) -> String {
+        let id = self.next_tmp_id;
+        self.next_tmp_id += 1;
+        format!("__ail_{}_{}", prefix, id)
+    }
+
+    fn pad(&self) -> String {
+        "    ".repeat(self.indent)
+    }
+
+    fn resolve_ty(&self, ty: &str) -> String {
+        let t = ty.trim();
+        if t.is_empty() || t == "()" {
+            return "void".to_string();
+        }
+        if self.type_subst.is_empty() {
+            t.to_string()
+        } else {
+            subst_type(t, &self.type_subst)
+        }
+    }
+
+    fn c_type(&mut self, ail_ty: &str) -> String {
+        let t = self.resolve_ty(ail_ty);
+        let (is_ref, is_mut, inner) = strip_ref(&t);
+        if is_ref {
+            let base_c = self.c_type(inner);
+            return if is_mut {
+                format!("{}*", base_c)
+            } else {
+                format!("const {}*", base_c)
+            };
+        }
+        match inner {
+            "i64" | "usize" | "isize" => "int64_t".to_string(),
+            "i32" => "int32_t".to_string(),
+            "u64" => "uint64_t".to_string(),
+            "u32" => "uint32_t".to_string(),
+            "f64" => "double".to_string(),
+            "f32" => "float".to_string(),
+            "bool" => "bool".to_string(),
+            "str" => "const char*".to_string(),
+            "void" | "()" | "" => "void".to_string(),
+            "String" => "AilString".to_string(),
+            "VecI64" => "AilVecI64".to_string(),
+            "VecF64" => "AilVecF64".to_string(),
+            "VecStr" => "AilVecStr".to_string(),
+            "MapI64" => "AilMapI64".to_string(),
+            "Tensor" => "AilTensor".to_string(),
+            "Arena" => "AilArena".to_string(),
+            "Tape" => "AilTape*".to_string(),
+            "MutexI64" => "AilMutexI64*".to_string(),
+            "ChannelI64" => "AilChannelI64*".to_string(),
+            "TensorF32" => "AilTensorF32".to_string(),
+            t if t.starts_with("Tensor<") => "AilTensor".to_string(),
+            _ => {
+                self.ensure_type_registered(inner);
+                mangle_type_name(inner)
+            }
+        }
+    }
+
+    fn ensure_type_registered(&mut self, ty: &str) {
+        let (_, _, inner) = strip_ref(ty);
+        if is_primitive_type(inner) || is_builtin_owned_type(inner) {
+            return;
+        }
+        // Generic instantiation e.g. Option<i64>, Result<Cmd, StoreError>, Pair<i64>
+        if let Some((base, args)) = split_generic(inner) {
+            // Skip uninstantiated type variables
+            for a in &args {
+                if a.len() == 1 && a.chars().next().map_or(false, |c| c.is_ascii_uppercase()) {
+                    return;
+                }
+            }
+            for a in &args {
+                self.ensure_type_registered(a);
+            }
+            if let Some(ed) = self.enum_defs.get(&base).copied() {
+                let c_name = mangle_type_name(inner);
+                if self.mono_enum_map.contains_key(&c_name) {
+                    return;
+                }
+                let mut map = HashMap::new();
+                for (tp, arg) in ed.type_params.iter().zip(args.iter()) {
+                    map.insert(tp.name.clone(), arg.clone());
+                }
+                let mut variants = Vec::new();
+                for v in &ed.variants {
+                    let pts: Vec<String> = v
+                        .payload_types
+                        .iter()
+                        .map(|p| subst_type(p, &map))
+                        .collect();
+                    for p in &pts {
+                        self.ensure_type_registered(p);
+                    }
+                    variants.push((v.name.clone(), pts));
+                }
+                let idx = self.mono_enums.len();
+                self.mono_enum_map.insert(c_name.clone(), idx);
+                self.mono_enums.push(MonoEnum {
+                    c_name,
+                    ail_name: inner.to_string(),
+                    is_c_like: false,
+                    variants,
+                });
+                return;
+            }
+            if let Some(sd) = self.struct_defs.get(&base).copied() {
+                let c_name = mangle_type_name(inner);
+                if self.mono_struct_map.contains_key(&c_name) {
+                    return;
+                }
+                let mut map = HashMap::new();
+                for (tp, arg) in sd.type_params.iter().zip(args.iter()) {
+                    map.insert(tp.name.clone(), arg.clone());
+                }
+                let mut fields = Vec::new();
+                for (fnm, fty) in &sd.fields {
+                    let cf = subst_type(fty, &map);
+                    self.ensure_type_registered(&cf);
+                    fields.push((fnm.clone(), cf));
+                }
+                let idx = self.mono_structs.len();
+                self.mono_struct_map.insert(c_name.clone(), idx);
+                self.mono_structs.push(MonoStruct {
+                    c_name,
+                    ail_name: inner.to_string(),
+                    fields,
+                });
+                return;
+            }
+            return;
+        }
+
+        // Non-generic enum
+        if let Some(ed) = self.enum_defs.get(inner).copied() {
+            if !ed.type_params.is_empty() {
+                return;
+            }
+            let c_name = mangle_type_name(inner);
+            if self.mono_enum_map.contains_key(&c_name) {
+                return;
+            }
+            let is_c_like = ed.variants.iter().all(|v| v.payload_types.is_empty());
+            let mut variants = Vec::new();
+            for v in &ed.variants {
+                for p in &v.payload_types {
+                    self.ensure_type_registered(p);
+                }
+                variants.push((v.name.clone(), v.payload_types.clone()));
+            }
+            let idx = self.mono_enums.len();
+            self.mono_enum_map.insert(c_name.clone(), idx);
+            self.mono_enums.push(MonoEnum {
+                c_name,
+                ail_name: inner.to_string(),
+                is_c_like,
+                variants,
+            });
+            return;
+        }
+
+        // Non-generic struct
+        if let Some(sd) = self.struct_defs.get(inner).copied() {
+            if !sd.type_params.is_empty() {
+                return;
+            }
+            let c_name = mangle_type_name(inner);
+            if self.mono_struct_map.contains_key(&c_name) {
+                return;
+            }
+            let mut fields = Vec::new();
+            for (fnm, fty) in &sd.fields {
+                self.ensure_type_registered(fty);
+                fields.push((fnm.clone(), fty.clone()));
+            }
+            let idx = self.mono_structs.len();
+            self.mono_struct_map.insert(c_name.clone(), idx);
+            self.mono_structs.push(MonoStruct {
+                c_name,
+                ail_name: inner.to_string(),
+                fields,
+            });
+        }
+    }
+
+    fn is_owned_type(&self, ty: &str) -> bool {
+        self.is_owned_type_rec(ty, &mut HashSet::new())
+    }
+
+    fn is_owned_type_rec(&self, ty: &str, seen: &mut HashSet<String>) -> bool {
+        let t = self.resolve_ty(ty);
+        let (is_ref, _, inner) = strip_ref(&t);
+        if is_ref {
+            return false;
+        }
+        if is_builtin_owned_type(inner) {
+            return true;
+        }
+        if is_primitive_type(inner) {
+            return false;
+        }
+        let c_name = mangle_type_name(inner);
+        if !seen.insert(c_name.clone()) {
+            return false;
+        }
+        if let Some(&idx) = self.mono_struct_map.get(&c_name) {
+            let ms = &self.mono_structs[idx];
+            return ms.fields.iter().any(|(_, fty)| self.is_owned_type_rec(fty, seen));
+        }
+        if let Some(&idx) = self.mono_enum_map.get(&c_name) {
+            let me = &self.mono_enums[idx];
+            if me.is_c_like {
+                return false;
+            }
+            return me.variants.iter().any(|(_, pts)| {
+                pts.iter().any(|p| self.is_owned_type_rec(p, seen))
+            });
+        }
+        false
+    }
+
+    fn drop_call_for_type(&self, ail_ty: &str, ptr_expr: &str) -> Option<String> {
+        let t = self.resolve_ty(ail_ty);
+        let (is_ref, _, inner) = strip_ref(&t);
+        if is_ref {
+            return None;
+        }
+        match inner {
+            "String" => Some(format!("ail_string_free({});", ptr_expr)),
+            "VecI64" => Some(format!("ail_vec_i64_free({});", ptr_expr)),
+            "VecF64" => Some(format!("ail_vec_f64_free({});", ptr_expr)),
+            "VecStr" => Some(format!("ail_vec_str_free({});", ptr_expr)),
+            "MapI64" => Some(format!("ail_map_i64_free({});", ptr_expr)),
+            "Tensor" => Some(format!("ail_tensor_free({});", ptr_expr)),
+            t if t.starts_with("Tensor<") => Some(format!("ail_tensor_free({});", ptr_expr)),
+            "Tape" => Some(format!("ail_tape_free(*({}));", ptr_expr)),
+            "Arena" => Some(format!("ail_arena_free({});", ptr_expr)),
+            _ => {
+                if self.is_owned_type(inner) {
+                    Some(format!("__ail_drop_{}({});", mangle_type_name(inner), ptr_expr))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    // ── Top-Level Generation ────────────────────────────────────────────
+
+    fn generate(&mut self) -> Result<String, String> {
+        // 1. Pre-register all non-generic structs, enums, and concrete types referenced in signatures
+        for e in &self.prog.enums {
+            if e.type_params.is_empty() {
+                self.ensure_type_registered(&e.name);
+            }
+        }
+        for s in &self.prog.structs {
+            if s.type_params.is_empty() {
+                self.ensure_type_registered(&s.name);
+            }
+        }
+        for f in &self.prog.functions {
+            if f.type_params.is_empty() {
+                for (_, pt) in &f.param_types {
+                    self.ensure_type_registered(pt);
+                }
+                self.ensure_type_registered(&f.return_type);
+                self.scan_stmts_for_types(&f.body);
+            }
+        }
+        for imp in &self.prog.impls {
+            self.ensure_type_registered(&imp.target);
+            for m in &imp.methods {
+                for (_, pt) in &m.param_types {
+                    if pt != "Self" && pt != "&Self" && pt != "&mut Self" {
+                        self.ensure_type_registered(pt);
+                    }
+                }
+                if m.return_type != "Self" {
+                    self.ensure_type_registered(&m.return_type);
+                }
+                self.scan_stmts_for_types(&m.body);
+            }
+        }
+
+        // 2. Emit function bodies first (into a buffer) so all closures and monomorphized
+        //    generic types/functions discovered during body lowering are collected before header emission!
+        let mut fn_protos = Vec::new();
+        let mut fn_bodies = Vec::new();
+        let mut has_diff_fns = false;
+
+        // Non-generic free functions
+        let fns: Vec<FnDecl> = self.prog.functions.clone();
+        for f in &fns {
+            if !f.type_params.is_empty() {
+                continue;
+            }
+            let (proto, body) = self.emit_function(f, &format!("__ail_fn_{}", f.name), None)?;
+            fn_protos.push(proto);
+            fn_bodies.push(body);
+            if f.is_diff {
+                has_diff_fns = true;
+                let (d_protos, d_bodies) = self.emit_diff_derivatives(f)?;
+                fn_protos.extend(d_protos);
+                fn_bodies.extend(d_bodies);
+            }
+        }
+
+        // Impl methods
+        let impls = self.prog.impls.clone();
+        for imp in &impls {
+            for m in &imp.methods {
+                let c_name = format!("__ail_fn_{}__{}", sanitize_ident(&imp.target), m.name);
+                let (proto, body) = self.emit_function(m, &c_name, Some(&imp.target))?;
+                fn_protos.push(proto);
+                fn_bodies.push(body);
+            }
+        }
+
+        // Monomorphized generic functions (worklist loop in case a mono fn calls another generic fn)
+        let mut mono_idx = 0;
+        while mono_idx < self.mono_fns.len() {
+            let (c_name, fdecl, subst) = self.mono_fns[mono_idx].clone();
+            mono_idx += 1;
+            let saved_subst = std::mem::replace(&mut self.type_subst, subst);
+            let (proto, body) = self.emit_function(&fdecl, &c_name, None)?;
+            self.type_subst = saved_subst;
+            fn_protos.push(proto);
+            fn_bodies.push(body);
+        }
+
+        // 3. Assemble final strict ISO C11 file in dependency order
+        let mut out = String::with_capacity(16384);
+        out.push_str("/* Generated by ailc-rs v1.0.0 — strict ISO C11 */\n");
+        out.push_str("#include <stdint.h>\n");
+        out.push_str("#include <stdbool.h>\n");
+        out.push_str("#include <stddef.h>\n");
+        out.push_str("#include <stdio.h>\n");
+        out.push_str("#include <stdlib.h>\n");
+        out.push_str("#include <string.h>\n");
+        out.push_str("#include <math.h>\n");
+        out.push_str("#include \"ail_runtime.h\"\n\n");
+
+        // Dual number helpers if @diff is used
+        if has_diff_fns {
+            out.push_str(DUAL_RUNTIME_C);
+            out.push('\n');
+        }
+
+        // Extern "C" declarations
+        for ex in &self.prog.extern_fns {
+            if is_c_std_header_fn(&ex.name) {
+                continue;
+            }
+            let ret_c = self.c_type(&ex.return_type);
+            let params_c: Vec<String> = if ex.param_types.is_empty() {
+                vec!["void".to_string()]
+            } else {
+                ex.param_types
+                    .iter()
+                    .map(|(pn, pt)| format!("{} {}", self.c_type(pt), c_var_name(pn)))
+                    .collect()
+            };
+            out.push_str(&format!("extern {} {}({});\n", ret_c, ex.name, params_c.join(", ")));
+        }
+
+        // C-like enums first
+        for me in &self.mono_enums {
+            if !me.is_c_like {
+                continue;
+            }
+            out.push_str("typedef enum {\n");
+            for (i, (vname, _)) in me.variants.iter().enumerate() {
+                out.push_str(&format!("    {}_{} = {},\n", me.c_name, vname, i));
+            }
+            out.push_str(&format!("}} {};\n\n", me.c_name));
+        }
+
+        // Topologically emit structs and tagged enums
+        let type_order = self.topo_sort_types();
+        for (is_enum, idx) in type_order {
+            if is_enum {
+                let me = self.mono_enums[idx].clone();
+                if me.is_c_like {
+                    continue;
+                }
+                for (i, (vname, _)) in me.variants.iter().enumerate() {
+                    out.push_str(&format!("#define {}_TAG_{} {}\n", me.c_name, vname, i));
+                }
+                out.push_str("typedef struct {\n");
+                out.push_str("    int32_t tag;\n");
+                let has_any_payload = me.variants.iter().any(|(_, pts)| !pts.is_empty());
+                if has_any_payload {
+                    out.push_str("    union {\n");
+                    for (vname, pts) in &me.variants {
+                        if pts.is_empty() {
+                            continue;
+                        }
+                        out.push_str("        struct { ");
+                        for (fi, pt) in pts.iter().enumerate() {
+                            let ct = self.c_type(pt);
+                            out.push_str(&format!("{} f{}; ", ct, fi));
+                        }
+                        out.push_str(&format!("}} v_{};\n", vname));
+                    }
+                    out.push_str("    } data;\n");
+                }
+                out.push_str(&format!("}} {};\n\n", me.c_name));
+            } else {
+                let ms = self.mono_structs[idx].clone();
+                out.push_str("typedef struct {\n");
+                if ms.fields.is_empty() {
+                    out.push_str("    int32_t _empty;\n");
+                } else {
+                    for (fnm, fty) in &ms.fields {
+                        let ct = self.c_type(fty);
+                        out.push_str(&format!("    {} {};\n", ct, c_var_name(fnm)));
+                    }
+                }
+                out.push_str(&format!("}} {};\n\n", ms.c_name));
+            }
+        }
+
+        // Recursive RAII drop helpers for structs and tagged enums containing owned fields
+        for ms in &self.mono_structs.clone() {
+            if self.is_owned_type(&ms.ail_name) {
+                out.push_str(&format!("static inline void __ail_drop_{}({}* p) {{\n", ms.c_name, ms.c_name));
+                for (fnm, fty) in ms.fields.iter().rev() {
+                    if let Some(dc) = self.drop_call_for_type(fty, &format!("&p->{}", c_var_name(fnm))) {
+                        out.push_str(&format!("    {}\n", dc));
+                    }
+                }
+                out.push_str("}\n\n");
+            }
+        }
+        for me in &self.mono_enums.clone() {
+            if !me.is_c_like && self.is_owned_type(&me.ail_name) {
+                out.push_str(&format!("static inline void __ail_drop_{}({}* p) {{\n", me.c_name, me.c_name));
+                out.push_str("    switch (p->tag) {\n");
+                for (vname, pts) in &me.variants {
+                    let owned_fields: Vec<(usize, &String)> = pts
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, p)| self.is_owned_type(p))
+                        .collect();
+                    if owned_fields.is_empty() {
+                        continue;
+                    }
+                    out.push_str(&format!("        case {}_TAG_{}:\n", me.c_name, vname));
+                    for (fi, pt) in owned_fields.into_iter().rev() {
+                        if let Some(dc) = self.drop_call_for_type(pt, &format!("&p->data.v_{}.f{}", vname, fi)) {
+                            out.push_str(&format!("            {}\n", dc));
+                        }
+                    }
+                    out.push_str("            break;\n");
+                }
+                out.push_str("        default: break;\n");
+                out.push_str("    }\n");
+                out.push_str("}\n\n");
+            }
+        }
+
+        // Top-level constants
+        for c in &self.prog.consts.clone() {
+            let ct = self.c_type(&c.ty);
+            let cv = self.emit_const_expr(&c.value);
+            out.push_str(&format!("static const {} __ail_const_{} = {};\n", ct, c.name, cv));
+        }
+        if !self.prog.consts.is_empty() {
+            out.push('\n');
+        }
+
+        // Forward declarations for all user functions (so closures and mutual recursion work)
+        for proto in &fn_protos {
+            out.push_str(proto);
+            out.push_str(";\n");
+        }
+        if !fn_protos.is_empty() {
+            out.push('\n');
+        }
+
+        // Hoisted closures (env structs + closure functions)
+        for cl in &self.closures.clone() {
+            out.push_str("typedef struct {\n");
+            if cl.captures.is_empty() {
+                out.push_str("    int32_t _empty;\n");
+            } else {
+                for (cn, cty) in &cl.captures {
+                    let ct = self.c_type(cty);
+                    out.push_str(&format!("    {} {};\n", ct, c_var_name(cn)));
+                }
+            }
+            out.push_str(&format!("}} {};\n", cl.env_struct));
+
+            let ret_c = self.c_type(&cl.ret_ty);
+            let mut ps = vec!["void* __env_ptr".to_string()];
+            for (pn, pty) in &cl.params {
+                ps.push(format!("{} {}", self.c_type(pty), c_var_name(pn)));
+            }
+            out.push_str(&format!("static {} {}({}) {{\n", ret_c, cl.fn_name, ps.join(", ")));
+            if cl.captures.is_empty() {
+                out.push_str("    (void)__env_ptr;\n");
+            } else {
+                out.push_str(&format!("    const {}* __env = (const {}*)__env_ptr;\n", cl.env_struct, cl.env_struct));
+                for (cn, cty) in &cl.captures {
+                    let ct = self.c_type(cty);
+                    let cv = c_var_name(cn);
+                    out.push_str(&format!("    {} {} = __env->{};\n", ct, cv, cv));
+                    out.push_str(&format!("    (void){};\n", cv));
+                }
+            }
+            out.push_str(&cl.body_code);
+            out.push_str("}\n\n");
+        }
+
+        // Function definitions
+        for body in &fn_bodies {
+            out.push_str(body);
+            out.push('\n');
+        }
+
+        // C entrypoint `main`
+        if let Some(mf) = self.fn_defs.get("main").copied() {
+            out.push_str("int main(int argc, char** argv) {\n");
+            out.push_str("    ail_init_args(argc, argv);\n");
+            let ret = mf.return_type.trim();
+            if ret.is_empty() || ret == "void" || ret == "()" {
+                out.push_str("    __ail_fn_main();\n");
+                out.push_str("    return 0;\n");
+            } else {
+                out.push_str("    return (int)__ail_fn_main();\n");
+            }
+            out.push_str("}\n");
+        }
+
+        Ok(out)
+    }
+
+    fn scan_stmts_for_types(&mut self, stmts: &[Stmt]) {
+        for s in stmts {
+            match s {
+                Stmt::Let { ty, value, .. } => {
+                    if let Some(t) = ty {
+                        self.ensure_type_registered(t);
+                    }
+                    self.scan_expr_for_types(value);
+                }
+                Stmt::Assign { value, .. } | Stmt::Expr(value) => {
+                    self.scan_expr_for_types(value);
+                }
+                Stmt::Return { value: Some(v), .. } => self.scan_expr_for_types(v),
+                Stmt::If { cond, then_body, else_body } => {
+                    self.scan_expr_for_types(cond);
+                    self.scan_stmts_for_types(then_body);
+                    self.scan_stmts_for_types(else_body);
+                }
+                Stmt::While { cond, body } => {
+                    self.scan_expr_for_types(cond);
+                    self.scan_stmts_for_types(body);
+                }
+                Stmt::For { start, end, body, .. } => {
+                    self.scan_expr_for_types(start);
+                    self.scan_expr_for_types(end);
+                    self.scan_stmts_for_types(body);
+                }
+                Stmt::Loop { body } | Stmt::Spawn { body } => self.scan_stmts_for_types(body),
+                _ => {}
+            }
+        }
+    }
+
+    fn scan_expr_for_types(&mut self, e: &Expr) {
+        match e {
+            Expr::StructLit { name, fields } => {
+                self.ensure_type_registered(name);
+                for (_, v) in fields {
+                    self.scan_expr_for_types(v);
+                }
+            }
+            Expr::Call { callee, args, .. } => {
+                self.scan_expr_for_types(callee);
+                for a in args {
+                    self.scan_expr_for_types(a);
+                }
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                self.scan_expr_for_types(receiver);
+                for a in args {
+                    self.scan_expr_for_types(a);
+                }
+            }
+            Expr::Binary { left, right, .. } => {
+                self.scan_expr_for_types(left);
+                self.scan_expr_for_types(right);
+            }
+            Expr::Unary { operand, .. } | Expr::Try(operand) => self.scan_expr_for_types(operand),
+            Expr::IfExpr { cond, then_e, else_e } => {
+                self.scan_expr_for_types(cond);
+                self.scan_expr_for_types(then_e);
+                self.scan_expr_for_types(else_e);
+            }
+            Expr::Match { scrutinee, arm_bodies, .. } => {
+                self.scan_expr_for_types(scrutinee);
+                for b in arm_bodies {
+                    self.scan_stmts_for_types(b);
+                }
+            }
+            Expr::Closure { param_types, return_type, body, .. } => {
+                for (_, pt) in param_types {
+                    if !pt.is_empty() {
+                        self.ensure_type_registered(pt);
+                    }
+                }
+                if let Some(rt) = return_type {
+                    self.ensure_type_registered(rt);
+                }
+                self.scan_stmts_for_types(body);
+            }
+            Expr::ArrayLit(es) | Expr::TupleLit(es) => {
+                for x in es {
+                    self.scan_expr_for_types(x);
+                }
+            }
+            Expr::Field { object, .. } => self.scan_expr_for_types(object),
+            Expr::Index { object, index } => {
+                self.scan_expr_for_types(object);
+                self.scan_expr_for_types(index);
+            }
+            _ => {}
+        }
+    }
+
+    fn topo_sort_types(&self) -> Vec<(bool, usize)> {
+        // Nodes: (is_enum, idx) for non-c-like enums and structs
+        let mut nodes: Vec<(bool, usize)> = Vec::new();
+        for i in 0..self.mono_structs.len() {
+            nodes.push((false, i));
+        }
+        for i in 0..self.mono_enums.len() {
+            if !self.mono_enums[i].is_c_like {
+                nodes.push((true, i));
+            }
+        }
+        let mut visited: HashSet<(bool, usize)> = HashSet::new();
+        let mut order: Vec<(bool, usize)> = Vec::new();
+
+        fn visit(
+            cg: &Codegen,
+            node: (bool, usize),
+            visited: &mut HashSet<(bool, usize)>,
+            order: &mut Vec<(bool, usize)>,
+        ) {
+            if !visited.insert(node) {
+                return;
+            }
+            let dep_tys: Vec<String> = if node.0 {
+                let me = &cg.mono_enums[node.1];
+                me.variants
+                    .iter()
+                    .flat_map(|(_, pts)| pts.iter().cloned())
+                    .collect()
+            } else {
+                let ms = &cg.mono_structs[node.1];
+                ms.fields.iter().map(|(_, fty)| fty.clone()).collect()
+            };
+            for dt in dep_tys {
+                let (is_ref, _, inner) = strip_ref(&dt);
+                if is_ref || is_primitive_type(inner) || is_builtin_owned_type(inner) {
+                    continue;
+                }
+                let cn = mangle_type_name(inner);
+                if let Some(&si) = cg.mono_struct_map.get(&cn) {
+                    visit(cg, (false, si), visited, order);
+                } else if let Some(&ei) = cg.mono_enum_map.get(&cn) {
+                    if !cg.mono_enums[ei].is_c_like {
+                        visit(cg, (true, ei), visited, order);
+                    }
+                }
+            }
+            order.push(node);
+        }
+
+        for n in nodes {
+            visit(self, n, &mut visited, &mut order);
+        }
+        order
+    }
+
+    fn emit_const_expr(&self, e: &Expr) -> String {
+        match e {
+            Expr::Int(s) => format!("INT64_C({})", s),
+            Expr::Float(s) => s.clone(),
+            Expr::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+            Expr::Str(s) => c_escape_str(s),
+            Expr::Unary { op, operand } => format!("({}{})", op, self.emit_const_expr(operand)),
+            Expr::Binary { op, left, right } => format!(
+                "({} {} {})",
+                self.emit_const_expr(left),
+                op,
+                self.emit_const_expr(right)
+            ),
+            _ => "0".to_string(),
+        }
+    }
+
+    // ── Function Emission ───────────────────────────────────────────────
+
+    fn emit_function(
+        &mut self,
+        f: &FnDecl,
+        c_name: &str,
+        self_type: Option<&str>,
+    ) -> Result<(String, String), String> {
+        self.cur_fn_name = f.name.clone();
+        let ret_ty = self.resolve_self_ty(&f.return_type, self_type);
+        self.cur_fn_ret_ty = ret_ty.clone();
+        self.cur_fn_post_conds = f.post_conds.clone();
+        self.var_types.clear();
+        self.var_c_names.clear();
+        self.closure_vars.clear();
+        self.scopes.clear();
+        self.loop_scope_depths.clear();
+        self.stmts_buf.clear();
+        self.indent = 1;
+
+        let ret_c = self.c_type(&ret_ty);
+        let mut param_strs = Vec::new();
+        let mut owned_params = Vec::new();
+        let mut all_param_c_names = Vec::new();
+
+        for (pn, raw_pt) in &f.param_types {
+            let pt = if pn == "self" && raw_pt.is_empty() {
+                self_type.unwrap_or("i64").to_string()
+            } else {
+                self.resolve_self_ty(raw_pt, self_type)
+            };
+            let pt_c = self.c_type(&pt);
+            let cv = c_var_name(pn);
+            param_strs.push(format!("{} {}", pt_c, cv));
+            self.var_types.insert(pn.clone(), pt.clone());
+            self.var_c_names.insert(pn.clone(), cv.clone());
+            all_param_c_names.push(cv.clone());
+            if self.is_owned_type(&pt) && pt != "Tape" {
+                owned_params.push((cv, pt));
+            }
+        }
+        let params_sig = if param_strs.is_empty() {
+            "void".to_string()
+        } else {
+            param_strs.join(", ")
+        };
+        let proto = format!("{} {}({})", ret_c, c_name, params_sig);
+
+        let mut body = String::new();
+        body.push_str(&proto);
+        body.push_str(" {\n");
+
+        // Suppress unused-parameter warnings cleanly
+        for cv in &all_param_c_names {
+            body.push_str(&format!("    (void){};\n", cv));
+        }
+
+        // Push root scope and register owned params for RAII drop
+        self.scopes.push(Vec::new());
+        for (cv, pt) in owned_params {
+            let lf = format!("__ail_live_{}", cv);
+            body.push_str(&format!("    bool {} = true;\n", lf));
+            if let Some(sc) = self.scopes.last_mut() {
+                sc.push(OwnedLocal {
+                    c_name: cv,
+                    live_flag: lf,
+                    ail_ty: pt,
+                });
+            }
+        }
+
+        // Emit @pre contracts (unless --release)
+        if !self.opts.release {
+            for (cond, line, _col) in &f.pre_conds {
+                let (cc, _) = self.emit_expr(cond, Some("bool"))?;
+                self.flush_hoisted(&mut body);
+                body.push_str(&format!(
+                    "    if (!({})) {{ ail_contract_fail(\"pre\", {}, {}, {}, {}); }}\n",
+                    cc,
+                    c_escape_str(&f.name),
+                    c_escape_str(&expr_summary(cond)),
+                    c_escape_str(&self.opts.source_file),
+                    line
+                ));
+            }
+        }
+
+        // Emit function body statements
+        let n_stmts = f.body.len();
+        let is_void = ret_ty == "void" || ret_ty == "()" || ret_ty.is_empty();
+        let mut ended_with_return = false;
+
+        for (idx, st) in f.body.iter().enumerate() {
+            let is_last = idx + 1 == n_stmts;
+            if is_last && !is_void {
+                if let Stmt::Expr(e) = st {
+                    self.emit_return_stmt(Some(e), &mut body)?;
+                    ended_with_return = true;
+                    continue;
+                }
+            }
+            if matches!(st, Stmt::Return { .. }) {
+                ended_with_return = true;
+            }
+            self.emit_stmt(st, &mut body)?;
+        }
+
+        // If void function didn't end with explicit return, drop root scope
+        if !ended_with_return {
+            if is_void {
+                self.emit_drops_from_depth(0, &mut body);
+            } else {
+                // Defensive fallback return for C11 -Wreturn-type when all match/if branches returned
+                self.emit_drops_from_depth(0, &mut body);
+                body.push_str(&format!("    {} __ail_fallthrough = {{0}};\n", ret_c));
+                body.push_str("    return __ail_fallthrough;\n");
+            }
+        }
+        self.scopes.pop();
+
+        body.push_str("}\n");
+        Ok((proto, body))
+    }
+
+    fn resolve_self_ty(&self, ty: &str, self_type: Option<&str>) -> String {
+        let t = self.resolve_ty(ty);
+        if let Some(st) = self_type {
+            if t == "Self" {
+                return st.to_string();
+            }
+            if t == "&Self" {
+                return format!("&{}", st);
+            }
+            if t == "&mut Self" {
+                return format!("&mut {}", st);
+            }
+        }
+        t
+    }
+
+    fn flush_hoisted(&mut self, out: &mut String) {
+        if self.stmts_buf.is_empty() {
+            return;
+        }
+        let buf = std::mem::take(&mut self.stmts_buf);
+        for line in buf {
+            out.push_str(&line);
+        }
+    }
+
+    fn emit_drops_from_depth(&self, min_depth: usize, out: &mut String) {
+        let pad = self.pad();
+        for sc in self.scopes.iter().skip(min_depth).rev() {
+            for loc in sc.iter().rev() {
+                if let Some(dc) = self.drop_call_for_type(&loc.ail_ty, &format!("&{}", loc.c_name)) {
+                    out.push_str(&format!(
+                        "{}if ({}) {{ {} {} = false; }}\n",
+                        pad, loc.live_flag, dc, loc.live_flag
+                    ));
+                }
+            }
+        }
+    }
+
+    fn mark_moved_if_ident(&mut self, e: &Expr, _out_or_buf: bool) {
+        if let Expr::Ident(name) = e {
+            if let Some(cv) = self.var_c_names.get(name).cloned() {
+                let mut live_flag = None;
+                for sc in self.scopes.iter().rev() {
+                    if let Some(loc) = sc.iter().rev().find(|l| l.c_name == cv) {
+                        live_flag = Some(loc.live_flag.clone());
+                        break;
+                    }
+                }
+                if let Some(lf) = live_flag {
+                    let pad = self.pad();
+                    self.stmts_buf.push(format!("{}{} = false;\n", pad, lf));
+                }
+            }
+        }
+    }
+
+    fn register_owned_tmp(&mut self, ty: &str, init_expr: String) -> String {
+        let tmp = self.fresh_tmp("own");
+        let ct = self.c_type(ty);
+        let lf = format!("__ail_live_{}", tmp);
+        let pad = self.pad();
+        self.stmts_buf
+            .push(format!("{}{} {} = {};\n", pad, ct, tmp, init_expr));
+        self.stmts_buf.push(format!("{}bool {} = true;\n", pad, lf));
+        if let Some(sc) = self.scopes.last_mut() {
+            sc.push(OwnedLocal {
+                c_name: tmp.clone(),
+                live_flag: lf,
+                ail_ty: ty.to_string(),
+            });
+        }
+        tmp
+    }
+
+    // ── Statement Emission ──────────────────────────────────────────────
+
+    fn emit_stmt(&mut self, stmt: &Stmt, out: &mut String) -> Result<(), String> {
+        let pad = self.pad();
+        match stmt {
+            Stmt::Let { name, ty, value, .. } => {
+                // Handle standalone closure binding: `let f = |x: i64| ...;`
+                if let Expr::Closure { .. } = value {
+                    let cid = self.lower_closure(value, None, None)?;
+                    let cl = self.closures[cid - 1].clone();
+                    let cv = c_var_name(name);
+                    let env_var = format!("__ail_cenv_{}", cv);
+                    out.push_str(&format!("{}{} {} = {{0}};\n", pad, cl.env_struct, env_var));
+                    for (cn, _) in &cl.captures {
+                        let ccv = c_var_name(cn);
+                        out.push_str(&format!("{}{}.{} = {};\n", pad, env_var, ccv, ccv));
+                    }
+                    out.push_str(&format!("{}(void){};\n", pad, env_var));
+                    self.closure_vars.insert(name.clone(), cid);
+                    self.var_c_names.insert(name.clone(), env_var);
+                    self.var_types.insert(name.clone(), format!("__closure_{}", cid));
+                    return Ok(());
+                }
+
+                let hint_ty = ty.as_ref().map(|t| self.resolve_ty(t));
+                let (val_c, inferred_ty) = self.emit_expr(value, hint_ty.as_deref())?;
+                let final_ty = hint_ty.unwrap_or(inferred_ty);
+                self.ensure_type_registered(&final_ty);
+
+                // If the RHS was an owned variable or owned temporary, mark source moved
+                if self.is_owned_type(&final_ty) {
+                    self.mark_moved_if_ident(value, true);
+                    // Also if val_c itself is a tracked __ail_own_* tmp, transfer ownership!
+                    let mut transferred_lf = None;
+                    for sc in self.scopes.iter().rev() {
+                        if let Some(loc) = sc.iter().rev().find(|l| l.c_name == val_c) {
+                            transferred_lf = Some(loc.live_flag.clone());
+                            break;
+                        }
+                    }
+                    if let Some(lf) = transferred_lf {
+                        self.stmts_buf.push(format!("{}{} = false;\n", pad, lf));
+                    }
+                }
+                self.flush_hoisted(out);
+
+                if name == "_" {
+                    if self.is_owned_type(&final_ty) {
+                        let tmp = self.fresh_tmp("discard");
+                        let ct = self.c_type(&final_ty);
+                        out.push_str(&format!("{}{} {} = {};\n", pad, ct, tmp, val_c));
+                        if let Some(dc) = self.drop_call_for_type(&final_ty, &format!("&{}", tmp)) {
+                            out.push_str(&format!("{}{}\n", pad, dc));
+                        }
+                    } else {
+                        out.push_str(&format!("{}(void)({});\n", pad, val_c));
+                    }
+                    return Ok(());
+                }
+
+                let ct = self.c_type(&final_ty);
+                let cv = if self.var_c_names.contains_key(name) {
+                    // Shadowing an existing variable in same/inner scope: give unique C name
+                    format!("{}_{}", c_var_name(name), self.fresh_tmp("sh"))
+                } else {
+                    c_var_name(name)
+                };
+                out.push_str(&format!("{}{} {} = {};\n", pad, ct, cv, val_c));
+                out.push_str(&format!("{}(void){};\n", pad, cv));
+                self.var_types.insert(name.clone(), final_ty.clone());
+                self.var_c_names.insert(name.clone(), cv.clone());
+
+                if self.is_owned_type(&final_ty) {
+                    let lf = format!("__ail_live_{}", cv);
+                    out.push_str(&format!("{}bool {} = true;\n", pad, lf));
+                    if let Some(sc) = self.scopes.last_mut() {
+                        sc.push(OwnedLocal {
+                            c_name: cv,
+                            live_flag: lf,
+                            ail_ty: final_ty,
+                        });
+                    }
+                }
+                Ok(())
+            }
+            Stmt::Assign { target, target_expr, op, value, .. } => {
+                let (lhs_c, lhs_ty) = self.emit_lvalue(target, target_expr)?;
+                let (rhs_c, _) = self.emit_expr(value, Some(&lhs_ty))?;
+                let mut reassign_live_flag: Option<String> = None;
+                if op == "=" && self.is_owned_type(&lhs_ty) {
+                    self.mark_moved_if_ident(value, true);
+                    // Transfer ownership if rhs_c is a tracked temporary
+                    let mut rhs_lf = None;
+                    for sc in self.scopes.iter().rev() {
+                        if let Some(loc) = sc.iter().rev().find(|l| l.c_name == rhs_c) {
+                            rhs_lf = Some(loc.live_flag.clone());
+                            break;
+                        }
+                    }
+                    if let Some(lf) = rhs_lf {
+                        self.stmts_buf.push(format!("{}{} = false;\n", pad, lf));
+                    }
+                    // Drop old value if target is an owned local
+                    if let Expr::Ident(nm) = target_expr {
+                        if let Some(cv) = self.var_c_names.get(nm).cloned() {
+                            if let Some(dc) = self.drop_call_for_type(&lhs_ty, &format!("&{}", cv)) {
+                                for sc in self.scopes.iter().rev() {
+                                    if let Some(loc) = sc.iter().rev().find(|l| l.c_name == cv) {
+                                        self.stmts_buf.push(format!(
+                                            "{}if ({}) {{ {} {} = false; }}\n",
+                                            pad, loc.live_flag, dc, loc.live_flag
+                                        ));
+                                        reassign_live_flag = Some(loc.live_flag.clone());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                self.flush_hoisted(out);
+                out.push_str(&format!("{}{} {} {};\n", pad, lhs_c, op, rhs_c));
+                if let Some(lf) = reassign_live_flag {
+                    out.push_str(&format!("{}{} = true;\n", pad, lf));
+                }
+                Ok(())
+            }
+            Stmt::Return { value, .. } => self.emit_return_stmt(value.as_ref(), out),
+            Stmt::If { cond, then_body, else_body } => {
+                let (cc, _) = self.emit_expr(cond, Some("bool"))?;
+                self.flush_hoisted(out);
+                out.push_str(&format!("{}if ({}) {{\n", pad, cc));
+                self.emit_block(then_body, out)?;
+                if !else_body.is_empty() {
+                    out.push_str(&format!("{}}} else {{\n", pad));
+                    self.emit_block(else_body, out)?;
+                }
+                out.push_str(&format!("{}}}\n", pad));
+                Ok(())
+            }
+            Stmt::While { cond, body } => {
+                // Evaluate cond in loop header cleanly (support hoisted temps by using while(1))
+                out.push_str(&format!("{}while (1) {{\n", pad));
+                self.indent += 1;
+                self.scopes.push(Vec::new());
+                let loop_depth = self.scopes.len();
+                self.loop_scope_depths.push(loop_depth);
+
+                let (cc, _) = self.emit_expr(cond, Some("bool"))?;
+                self.flush_hoisted(out);
+                let ipad = self.pad();
+                out.push_str(&format!("{}if (!({})) {{\n", ipad, cc));
+                self.indent += 1;
+                self.emit_drops_from_depth(loop_depth - 1, out);
+                out.push_str(&format!("{}break;\n", self.pad()));
+                self.indent -= 1;
+                out.push_str(&format!("{}}}\n", ipad));
+
+                for st in body {
+                    self.emit_stmt(st, out)?;
+                }
+                self.emit_drops_from_depth(loop_depth - 1, out);
+                self.loop_scope_depths.pop();
+                self.scopes.pop();
+                self.indent -= 1;
+                out.push_str(&format!("{}}}\n", pad));
+                Ok(())
+            }
+            Stmt::For { var, start, end, inclusive, body } => {
+                let (sc, _) = self.emit_expr(start, Some("i64"))?;
+                let (ec, _) = self.emit_expr(end, Some("i64"))?;
+                self.flush_hoisted(out);
+                let end_tmp = self.fresh_tmp("end");
+                let cv = if self.var_c_names.contains_key(var) {
+                    format!("{}_{}", c_var_name(var), self.fresh_tmp("for"))
+                } else {
+                    c_var_name(var)
+                };
+                let cmp = if *inclusive { "<=" } else { "<" };
+                out.push_str(&format!(
+                    "{}for (int64_t {} = {}, {} = {}; {} {} {}; {}++) {{\n",
+                    pad, cv, sc, end_tmp, ec, cv, cmp, end_tmp, cv
+                ));
+                let saved_ty = self.var_types.insert(var.clone(), "i64".to_string());
+                let saved_cv = self.var_c_names.insert(var.clone(), cv.clone());
+                self.indent += 1;
+                out.push_str(&format!("{}(void){};\n", self.pad(), cv));
+                self.scopes.push(Vec::new());
+                let loop_depth = self.scopes.len();
+                self.loop_scope_depths.push(loop_depth);
+                for st in body {
+                    self.emit_stmt(st, out)?;
+                }
+                self.emit_drops_from_depth(loop_depth - 1, out);
+                self.loop_scope_depths.pop();
+                self.scopes.pop();
+                self.indent -= 1;
+                match saved_ty {
+                    Some(v) => { self.var_types.insert(var.clone(), v); }
+                    None => { self.var_types.remove(var); }
+                }
+                match saved_cv {
+                    Some(v) => { self.var_c_names.insert(var.clone(), v); }
+                    None => { self.var_c_names.remove(var); }
+                }
+                out.push_str(&format!("{}}}\n", pad));
+                Ok(())
+            }
+            Stmt::Loop { body } => {
+                out.push_str(&format!("{}while (1) {{\n", pad));
+                self.indent += 1;
+                self.scopes.push(Vec::new());
+                let loop_depth = self.scopes.len();
+                self.loop_scope_depths.push(loop_depth);
+                for st in body {
+                    self.emit_stmt(st, out)?;
+                }
+                self.emit_drops_from_depth(loop_depth - 1, out);
+                self.loop_scope_depths.pop();
+                self.scopes.pop();
+                self.indent -= 1;
+                out.push_str(&format!("{}}}\n", pad));
+                Ok(())
+            }
+            Stmt::Break => {
+                let d = self.loop_scope_depths.last().copied().unwrap_or(1).saturating_sub(1);
+                self.emit_drops_from_depth(d, out);
+                out.push_str(&format!("{}break;\n", pad));
+                Ok(())
+            }
+            Stmt::Continue => {
+                let d = self.loop_scope_depths.last().copied().unwrap_or(1).saturating_sub(1);
+                self.emit_drops_from_depth(d, out);
+                out.push_str(&format!("{}continue;\n", pad));
+                Ok(())
+            }
+            Stmt::Spawn { body } => {
+                // Execute inline sequentially in C11 backend
+                out.push_str(&format!("{}{{\n", pad));
+                self.emit_block(body, out)?;
+                out.push_str(&format!("{}}}\n", pad));
+                Ok(())
+            }
+            Stmt::Expr(e) => {
+                // Statement-position match can emit directly without result temp if void
+                if let Expr::Match { .. } = e {
+                    let (ec, ety) = self.emit_expr(e, Some("void"))?;
+                    self.flush_hoisted(out);
+                    if ety != "void" && !ec.is_empty() {
+                        out.push_str(&format!("{}(void)({});\n", pad, ec));
+                    }
+                    return Ok(());
+                }
+                let (ec, ety) = self.emit_expr(e, None)?;
+                self.flush_hoisted(out);
+                if ety == "void" || ec.is_empty() {
+                    if !ec.is_empty() {
+                        out.push_str(&format!("{}{};\n", pad, ec));
+                    }
+                } else {
+                    out.push_str(&format!("{}(void)({});\n", pad, ec));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn emit_block(&mut self, stmts: &[Stmt], out: &mut String) -> Result<(), String> {
+        let saved_types = self.var_types.clone();
+        let saved_cnames = self.var_c_names.clone();
+        let saved_closures = self.closure_vars.clone();
+        self.indent += 1;
+        self.scopes.push(Vec::new());
+        let depth = self.scopes.len();
+        let mut ended_with_jump = false;
+        for st in stmts {
+            if matches!(st, Stmt::Return { .. } | Stmt::Break | Stmt::Continue) {
+                ended_with_jump = true;
+            }
+            self.emit_stmt(st, out)?;
+        }
+        if !ended_with_jump {
+            self.emit_drops_from_depth(depth - 1, out);
+        }
+        self.scopes.pop();
+        self.indent -= 1;
+        self.var_types = saved_types;
+        self.var_c_names = saved_cnames;
+        self.closure_vars = saved_closures;
+        Ok(())
+    }
+
+    fn emit_return_stmt(&mut self, val: Option<&Expr>, out: &mut String) -> Result<(), String> {
+        let pad = self.pad();
+        let ret_ty = self.cur_fn_ret_ty.clone();
+        if let Some(e) = val {
+            let (ec, _) = self.emit_expr(e, Some(&ret_ty))?;
+            if self.is_owned_type(&ret_ty) {
+                self.mark_moved_if_ident(e, true);
+                let mut transferred_lf = None;
+                for sc in self.scopes.iter().rev() {
+                    if let Some(loc) = sc.iter().rev().find(|l| l.c_name == ec) {
+                        transferred_lf = Some(loc.live_flag.clone());
+                        break;
+                    }
+                }
+                if let Some(lf) = transferred_lf {
+                    self.stmts_buf.push(format!("{}{} = false;\n", pad, lf));
+                }
+            }
+            self.flush_hoisted(out);
+            let ret_c = self.c_type(&ret_ty);
+            let res_var = self.fresh_tmp("ret");
+            out.push_str(&format!("{}{} {} = {};\n", pad, ret_c, res_var, ec));
+
+            // Check @post contracts (unless --release)
+            if !self.opts.release && !self.cur_fn_post_conds.is_empty() {
+                let posts = self.cur_fn_post_conds.clone();
+                let saved_r_ty = self.var_types.insert("result".to_string(), ret_ty.clone());
+                let saved_r_cv = self.var_c_names.insert("result".to_string(), res_var.clone());
+                for (cond, line, _) in &posts {
+                    let (cc, _) = self.emit_expr(cond, Some("bool"))?;
+                    self.flush_hoisted(out);
+                    out.push_str(&format!(
+                        "{}if (!({})) {{ ail_contract_fail(\"post\", {}, {}, {}, {}); }}\n",
+                        pad,
+                        cc,
+                        c_escape_str(&self.cur_fn_name),
+                        c_escape_str(&expr_summary(cond)),
+                        c_escape_str(&self.opts.source_file),
+                        line
+                    ));
+                }
+                match saved_r_ty {
+                    Some(v) => { self.var_types.insert("result".to_string(), v); }
+                    None => { self.var_types.remove("result"); }
+                }
+                match saved_r_cv {
+                    Some(v) => { self.var_c_names.insert("result".to_string(), v); }
+                    None => { self.var_c_names.remove("result"); }
+                }
+            }
+
+            self.emit_drops_from_depth(0, out);
+            out.push_str(&format!("{}return {};\n", pad, res_var));
+        } else {
+            self.emit_drops_from_depth(0, out);
+            out.push_str(&format!("{}return;\n", pad));
+        }
+        Ok(())
+    }
+
+    fn emit_lvalue(&mut self, target: &str, target_expr: &Expr) -> Result<(String, String), String> {
+        match target_expr {
+            Expr::Ident(nm) => {
+                let cv = self.var_c_names.get(nm).cloned().unwrap_or_else(|| c_var_name(nm));
+                let ty = self.var_types.get(nm).cloned().unwrap_or_else(|| "i64".to_string());
+                Ok((cv, ty))
+            }
+            Expr::Field { object, field } => {
+                let (oc, oty) = self.emit_expr(object, None)?;
+                let (is_ref, _, inner) = strip_ref(&oty);
+                let op = if is_ref { "->" } else { "." };
+                let fty = self.lookup_field_type(inner, field).unwrap_or_else(|| "i64".to_string());
+                Ok((format!("{}{}{}", oc, op, c_var_name(field)), fty))
+            }
+            Expr::Index { object, index } => {
+                let (oc, oty) = self.emit_expr(object, None)?;
+                let (ic, _) = self.emit_expr(index, Some("i64"))?;
+                let elem_ty = match oty.as_str() {
+                    "VecF64" => "f64",
+                    "VecStr" => "str",
+                    _ => "i64",
+                };
+                Ok((format!("{}.data[{}]", oc, ic), elem_ty.to_string()))
+            }
+            _ => {
+                let cv = self.var_c_names.get(target).cloned().unwrap_or_else(|| c_var_name(target));
+                let ty = self.var_types.get(target).cloned().unwrap_or_else(|| "i64".to_string());
+                Ok((cv, ty))
+            }
+        }
+    }
+
+    fn lookup_field_type(&self, struct_ty: &str, field: &str) -> Option<String> {
+        let cn = mangle_type_name(struct_ty);
+        if let Some(&idx) = self.mono_struct_map.get(&cn) {
+            for (fnm, fty) in &self.mono_structs[idx].fields {
+                if fnm == field {
+                    return Some(fty.clone());
+                }
+            }
+        }
+        if let Some(sd) = self.struct_defs.get(struct_ty) {
+            for (fnm, fty) in &sd.fields {
+                if fnm == field {
+                    return Some(fty.clone());
+                }
+            }
+        }
+        None
+    }
+
+    // ── Expression Emission ─────────────────────────────────────────────
+
+    fn emit_expr(&mut self, expr: &Expr, expected_ty: Option<&str>) -> Result<(String, String), String> {
+        match expr {
+            Expr::Int(s) => {
+                let ty = match expected_ty {
+                    Some("i32") => "i32",
+                    Some("u64") => "u64",
+                    Some("usize") => "usize",
+                    _ => "i64",
+                };
+                let lit = if ty == "u64" {
+                    format!("UINT64_C({})", s)
+                } else if ty == "i32" {
+                    format!("((int32_t){})", s)
+                } else {
+                    format!("INT64_C({})", s)
+                };
+                Ok((lit, ty.to_string()))
+            }
+            Expr::Float(s) => {
+                let ty = if expected_ty == Some("f32") { "f32" } else { "f64" };
+                let lit = if ty == "f32" { format!("((float){})", s) } else { s.clone() };
+                Ok((lit, ty.to_string()))
+            }
+            Expr::Bool(b) => Ok((if *b { "true" } else { "false" }.to_string(), "bool".to_string())),
+            Expr::Str(s) => Ok((c_escape_str(s), "str".to_string())),
+            Expr::FString(tmpl) => self.emit_fstring(tmpl),
+            Expr::Ident(name) => {
+                if name == "None" {
+                    return self.emit_enum_ctor("Option", "None", &[], expected_ty);
+                }
+                if let Some(cv) = self.var_c_names.get(name).cloned() {
+                    let ty = self.var_types.get(name).cloned().unwrap_or_else(|| "i64".to_string());
+                    return Ok((cv, ty));
+                }
+                if let Some(cd) = self.const_defs.get(name) {
+                    return Ok((format!("__ail_const_{}", name), cd.ty.clone()));
+                }
+                if let Some(en) = self.variant_to_enum.get(name).cloned() {
+                    return self.emit_enum_ctor(&en, name, &[], expected_ty);
+                }
+                if self.fn_defs.contains_key(name) {
+                    return Ok((format!("__ail_fn_{}", name), "fn".to_string()));
+                }
+                Ok((c_var_name(name), "i64".to_string()))
+            }
+            Expr::Path(segs) => {
+                if segs.len() == 2 {
+                    let en = &segs[0];
+                    let vn = &segs[1];
+                    if self.enum_defs.contains_key(en) {
+                        return self.emit_enum_ctor(en, vn, &[], expected_ty);
+                    }
+                    // Static associated function e.g. Type::new
+                    return Ok((format!("__ail_fn_{}__{}", sanitize_ident(en), vn), "fn".to_string()));
+                }
+                let joined = segs.join("__");
+                Ok((joined, "i64".to_string()))
+            }
+            Expr::Unary { op, operand } => {
+                if op == "&" || op == "&mut" {
+                    let (oc, oty) = self.emit_expr(operand, None)?;
+                    let (is_ref, _, _) = strip_ref(&oty);
+                    if is_ref {
+                        return Ok((oc, oty));
+                    }
+                    let rty = if op == "&mut" {
+                        format!("&mut {}", oty)
+                    } else {
+                        format!("&{}", oty)
+                    };
+                    return Ok((format!("(&({}))", oc), rty));
+                }
+                let (oc, oty) = self.emit_expr(operand, expected_ty)?;
+                let cop = match op.as_str() {
+                    "not" => "!",
+                    _ => op.as_str(),
+                };
+                let rty = if cop == "!" { "bool".to_string() } else { oty };
+                Ok((format!("({}({}))", cop, oc), rty))
+            }
+            Expr::Binary { op, left, right } => {
+                let (lc, lty) = self.emit_expr(left, None)?;
+                let (rc, rty) = self.emit_expr(right, Some(&lty))?;
+                if (op == "==" || op == "!=") && (lty == "str" || rty == "str") {
+                    let eq = format!("ail_str_eq({}, {})", lc, rc);
+                    let res = if op == "!=" { format!("(!{})", eq) } else { eq };
+                    return Ok((res, "bool".to_string()));
+                }
+                if (op == "==" || op == "!=") && (lty == "String" || rty == "String") {
+                    let eq = format!("ail_string_eq(&{}, &{})", lc, rc);
+                    let res = if op == "!=" { format!("(!{})", eq) } else { eq };
+                    return Ok((res, "bool".to_string()));
+                }
+                if op == "+" && lty == "str" && rty == "str" {
+                    return Ok((format!("ail_str_concat({}, {})", lc, rc), "str".to_string()));
+                }
+                let cop = match op.as_str() {
+                    "and" => "&&",
+                    "or" => "||",
+                    _ => op.as_str(),
+                };
+                let res_ty = if matches!(cop, "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||") {
+                    "bool".to_string()
+                } else if lty == "f64" || rty == "f64" {
+                    "f64".to_string()
+                } else {
+                    lty
+                };
+                Ok((format!("(({}) {} ({}))", lc, cop, rc), res_ty))
+            }
+            Expr::Field { object, field } => {
+                let (oc, oty) = self.emit_expr(object, None)?;
+                let (is_ref, _, inner) = strip_ref(&oty);
+                let op = if is_ref { "->" } else { "." };
+                let fty = self.lookup_field_type(inner, field).unwrap_or_else(|| "i64".to_string());
+                Ok((format!("({}{}{})", oc, op, c_var_name(field)), fty))
+            }
+            Expr::Index { object, index } => {
+                let (oc, oty) = self.emit_expr(object, None)?;
+                let (ic, _) = self.emit_expr(index, Some("i64"))?;
+                let (_, _, inner) = strip_ref(&oty);
+                match inner {
+                    "VecI64" => Ok((format!("ail_vec_i64_get(&{}, {})", oc, ic), "i64".to_string())),
+                    "VecF64" => Ok((format!("ail_vec_f64_get(&{}, {})", oc, ic), "f64".to_string())),
+                    "VecStr" => Ok((format!("ail_vec_str_get(&{}, {})", oc, ic), "str".to_string())),
+                    _ => Ok((format!("({}[{}])", oc, ic), "i64".to_string())),
+                }
+            }
+            Expr::StructLit { name, fields } => {
+                let target_ty = expected_ty
+                    .filter(|et| et.starts_with(name))
+                    .unwrap_or(name)
+                    .to_string();
+                self.ensure_type_registered(&target_ty);
+                let ct = self.c_type(&target_ty);
+                let tmp = self.fresh_tmp("st");
+                let pad = self.pad();
+                self.stmts_buf.push(format!("{}{} {} = {{0}};\n", pad, ct, tmp));
+                for (fnm, fval) in fields {
+                    let fty = self.lookup_field_type(&target_ty, fnm);
+                    let (vc, vty) = self.emit_expr(fval, fty.as_deref())?;
+                    if self.is_owned_type(&vty) {
+                        self.mark_moved_if_ident(fval, true);
+                        let mut transferred_lf = None;
+                        for sc in self.scopes.iter().rev() {
+                            if let Some(loc) = sc.iter().rev().find(|l| l.c_name == vc) {
+                                transferred_lf = Some(loc.live_flag.clone());
+                                break;
+                            }
+                        }
+                        if let Some(lf) = transferred_lf {
+                            self.stmts_buf.push(format!("{}{} = false;\n", pad, lf));
+                        }
+                    }
+                    self.stmts_buf
+                        .push(format!("{}{}.{} = {};\n", pad, tmp, c_var_name(fnm), vc));
+                }
+                if self.is_owned_type(&target_ty) {
+                    let lf = format!("__ail_live_{}", tmp);
+                    self.stmts_buf.push(format!("{}bool {} = true;\n", pad, lf));
+                    if let Some(sc) = self.scopes.last_mut() {
+                        sc.push(OwnedLocal {
+                            c_name: tmp.clone(),
+                            live_flag: lf,
+                            ail_ty: target_ty.clone(),
+                        });
+                    }
+                }
+                Ok((tmp, target_ty))
+            }
+            Expr::ArrayLit(elems) => {
+                if elems.is_empty() {
+                    let ty = expected_ty.unwrap_or("VecI64");
+                    let init = match ty {
+                        "VecF64" => "ail_vec_f64_new()".to_string(),
+                        "VecStr" => "ail_vec_str_new()".to_string(),
+                        _ => "ail_vec_i64_new()".to_string(),
+                    };
+                    let vty = match ty {
+                        "VecF64" => "VecF64",
+                        "VecStr" => "VecStr",
+                        _ => "VecI64",
+                    };
+                    let tmp = self.register_owned_tmp(vty, init);
+                    return Ok((tmp, vty.to_string()));
+                }
+                let mut lowered = Vec::new();
+                let mut elem_ty = String::new();
+                for el in elems {
+                    let (ec, et) = self.emit_expr(el, None)?;
+                    if elem_ty.is_empty() {
+                        elem_ty = et;
+                    }
+                    lowered.push(ec);
+                }
+                let (vty, init_fn, push_fn) = match elem_ty.as_str() {
+                    "f64" | "f32" => ("VecF64", "ail_vec_f64_new()", "ail_vec_f64_push"),
+                    "str" => ("VecStr", "ail_vec_str_new()", "ail_vec_str_push"),
+                    _ => ("VecI64", "ail_vec_i64_new()", "ail_vec_i64_push"),
+                };
+                let tmp = self.register_owned_tmp(vty, init_fn.to_string());
+                let pad = self.pad();
+                for ec in lowered {
+                    self.stmts_buf.push(format!("{}{}(&{}, {});\n", pad, push_fn, tmp, ec));
+                }
+                Ok((tmp, vty.to_string()))
+            }
+            Expr::IfExpr { cond, then_e, else_e } => {
+                let (cc, _) = self.emit_expr(cond, Some("bool"))?;
+                let res_tmp = self.fresh_tmp("if");
+                let pad = self.pad();
+
+                // Lower both branches into separate buffers so hoisted statements stay inside each branch!
+                let saved_buf = std::mem::take(&mut self.stmts_buf);
+                self.indent += 1;
+                let (tc, tty) = self.emit_expr(then_e, expected_ty)?;
+                let then_buf = std::mem::take(&mut self.stmts_buf);
+                let (ec, ety) = self.emit_expr(else_e, Some(&tty))?;
+                let else_buf = std::mem::take(&mut self.stmts_buf);
+                self.indent -= 1;
+                self.stmts_buf = saved_buf;
+
+                let rty = expected_ty
+                    .filter(|t| *t != "void")
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| if tty != "void" { tty } else { ety });
+                let ct = self.c_type(&rty);
+                self.stmts_buf.push(format!("{}{} {} = {{0}};\n", pad, ct, res_tmp));
+                self.stmts_buf.push(format!("{}if ({}) {{\n", pad, cc));
+                self.stmts_buf.extend(then_buf);
+                self.stmts_buf.push(format!("{}    {} = {};\n", pad, res_tmp, tc));
+                self.stmts_buf.push(format!("{}}} else {{\n", pad));
+                self.stmts_buf.extend(else_buf);
+                self.stmts_buf.push(format!("{}    {} = {};\n", pad, res_tmp, ec));
+                self.stmts_buf.push(format!("{}}}\n", pad));
+                Ok((res_tmp, rty))
+            }
+            Expr::Try(inner) => self.emit_try_expr(inner),
+            Expr::Match { scrutinee, arm_patterns, arm_bodies, .. } => {
+                self.emit_match_expr(scrutinee, arm_patterns, arm_bodies, expected_ty)
+            }
+            Expr::Call { callee, args, .. } => self.emit_call_expr(callee, args, expected_ty),
+            Expr::MethodCall { receiver, method, args } => {
+                self.emit_method_call(receiver, method, args, expected_ty)
+            }
+            Expr::Closure { .. } => {
+                let cid = self.lower_closure(expr, None, None)?;
+                Ok((format!("__ail_closure_{}", cid), format!("__closure_{}", cid)))
+            }
+            Expr::TupleLit(_) | Expr::Launch { .. } => Ok(("0".to_string(), "i64".to_string())),
+        }
+    }
+
+    // ── FString Interpolation ───────────────────────────────────────────
+
+    fn emit_fstring(&mut self, tmpl: &str) -> Result<(String, String), String> {
+        let mut parts: Vec<String> = Vec::new();
+        let mut cur_lit = String::new();
+        let chars: Vec<char> = tmpl.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == '{' {
+                if i + 1 < chars.len() && chars[i + 1] == '{' {
+                    cur_lit.push('{');
+                    i += 2;
+                    continue;
+                }
+                if !cur_lit.is_empty() {
+                    parts.push(c_escape_str(&cur_lit));
+                    cur_lit.clear();
+                }
+                i += 1;
+                let mut depth = 1usize;
+                let mut expr_src = String::new();
+                while i < chars.len() && depth > 0 {
+                    if chars[i] == '{' {
+                        depth += 1;
+                        expr_src.push(chars[i]);
+                    } else if chars[i] == '}' {
+                        depth -= 1;
+                        if depth > 0 {
+                            expr_src.push(chars[i]);
+                        }
+                    } else {
+                        expr_src.push(chars[i]);
+                    }
+                    i += 1;
+                }
+                // Parse interpolated expression via ailc_lexer + ailc_parser
+                let wrapper = format!("fn __f() {{ {}; }}", expr_src.trim());
+                let toks = ailc_lexer::tokenize(&wrapper)
+                    .map_err(|e| format!("f-string lex error in '{}': {}", expr_src, e))?;
+                let sub_prog = ailc_parser::parse(&toks)
+                    .map_err(|e| format!("f-string parse error in '{}': {}", expr_src, e))?;
+                if let Some(Stmt::Expr(sub_e)) = sub_prog.functions.first().and_then(|f| f.body.first()) {
+                    let (ec, ety) = self.emit_expr(sub_e, None)?;
+                    let fmt_expr = match ety.as_str() {
+                        "str" => ec,
+                        "String" => format!("ail_string_as_str(&{})", ec),
+                        "&String" | "&mut String" => format!("ail_string_as_str({})", ec),
+                        "f64" | "f32" => format!("ail_fmt_f64((double)({}))", ec),
+                        "bool" => format!("ail_fmt_bool({})", ec),
+                        _ => format!("ail_fmt_i64((int64_t)({}))", ec),
+                    };
+                    parts.push(fmt_expr);
+                }
+            } else if chars[i] == '}' && i + 1 < chars.len() && chars[i + 1] == '}' {
+                cur_lit.push('}');
+                i += 2;
+            } else {
+                cur_lit.push(chars[i]);
+                i += 1;
+            }
+        }
+        if !cur_lit.is_empty() {
+            parts.push(c_escape_str(&cur_lit));
+        }
+        if parts.is_empty() {
+            return Ok(("\"\"".to_string(), "str".to_string()));
+        }
+        if parts.len() == 1 {
+            return Ok((parts[0].clone(), "str".to_string()));
+        }
+        Ok((
+            format!("ail_str_join_n({}, {})", parts.len(), parts.join(", ")),
+            "str".to_string(),
+        ))
+    }
+
+    // ── Enum Constructors, `?` Propagation, and `match` ─────────────────
+
+    fn emit_enum_ctor(
+        &mut self,
+        enum_name: &str,
+        variant_name: &str,
+        args: &[Expr],
+        expected_ty: Option<&str>,
+    ) -> Result<(String, String), String> {
+        // Resolve concrete enum type (especially for generic Option<T> / Result<T, E>)
+        let concrete_enum_ty = if enum_name == "Option" || enum_name == "Result" {
+            if let Some(et) = expected_ty {
+                if et.starts_with(enum_name) && et.contains('<') {
+                    et.to_string()
+                } else if self.cur_fn_ret_ty.starts_with(enum_name) && self.cur_fn_ret_ty.contains('<') {
+                    self.cur_fn_ret_ty.clone()
+                } else if enum_name == "Option" {
+                    if let Some(a0) = args.first() {
+                        let (_, aty) = self.peek_expr_type(a0);
+                        format!("Option<{}>", aty)
+                    } else {
+                        "Option<i64>".to_string()
+                    }
+                } else {
+                    "Result<i64, str>".to_string()
+                }
+            } else if self.cur_fn_ret_ty.starts_with(enum_name) && self.cur_fn_ret_ty.contains('<') {
+                self.cur_fn_ret_ty.clone()
+            } else if enum_name == "Option" {
+                if let Some(a0) = args.first() {
+                    let (_, aty) = self.peek_expr_type(a0);
+                    format!("Option<{}>", aty)
+                } else {
+                    "Option<i64>".to_string()
+                }
+            } else {
+                "Result<i64, str>".to_string()
+            }
+        } else {
+            enum_name.to_string()
+        };
+
+        self.ensure_type_registered(&concrete_enum_ty);
+        let c_enum = mangle_type_name(&concrete_enum_ty);
+
+        // C-like enum?
+        if let Some(&idx) = self.mono_enum_map.get(&c_enum) {
+            if self.mono_enums[idx].is_c_like {
+                return Ok((format!("{}_{}", c_enum, variant_name), concrete_enum_ty));
+            }
+            let payload_tys: Vec<String> = self.mono_enums[idx]
+                .variants
+                .iter()
+                .find(|(vn, _)| vn == variant_name)
+                .map(|(_, pts)| pts.clone())
+                .unwrap_or_default();
+
+            let tmp = self.fresh_tmp("en");
+            let pad = self.pad();
+            self.stmts_buf.push(format!("{}{} {} = {{0}};\n", pad, c_enum, tmp));
+            self.stmts_buf
+                .push(format!("{}{}.tag = {}_TAG_{};\n", pad, tmp, c_enum, variant_name));
+            for (i, a) in args.iter().enumerate() {
+                let pty = payload_tys.get(i).map(|s| s.as_str());
+                let (ac, aty) = self.emit_expr(a, pty)?;
+                if self.is_owned_type(&aty) {
+                    self.mark_moved_if_ident(a, true);
+                }
+                self.stmts_buf.push(format!(
+                    "{}{}.data.v_{}.f{} = {};\n",
+                    pad, tmp, variant_name, i, ac
+                ));
+            }
+            if self.is_owned_type(&concrete_enum_ty) {
+                let lf = format!("__ail_live_{}", tmp);
+                self.stmts_buf.push(format!("{}bool {} = true;\n", pad, lf));
+                if let Some(sc) = self.scopes.last_mut() {
+                    sc.push(OwnedLocal {
+                        c_name: tmp.clone(),
+                        live_flag: lf,
+                        ail_ty: concrete_enum_ty.clone(),
+                    });
+                }
+            }
+            return Ok((tmp, concrete_enum_ty));
+        }
+
+        Ok((format!("{}_{}", c_enum, variant_name), concrete_enum_ty))
+    }
+
+    fn peek_expr_type(&self, e: &Expr) -> (bool, String) {
+        match e {
+            Expr::Int(_) => (true, "i64".to_string()),
+            Expr::Float(_) => (true, "f64".to_string()),
+            Expr::Bool(_) => (true, "bool".to_string()),
+            Expr::Str(_) | Expr::FString(_) => (true, "str".to_string()),
+            Expr::Ident(n) => {
+                if let Some(t) = self.var_types.get(n) {
+                    (true, t.clone())
+                } else {
+                    (false, "i64".to_string())
+                }
+            }
+            Expr::StructLit { name, .. } => (true, name.clone()),
+            _ => (false, "i64".to_string()),
+        }
+    }
+
+    fn emit_try_expr(&mut self, inner: &Expr) -> Result<(String, String), String> {
+        let (sc, sty) = self.emit_expr(inner, None)?;
+        let tmp = self.fresh_tmp("try");
+        let ct = self.c_type(&sty);
+        let pad = self.pad();
+        self.stmts_buf.push(format!("{}{} {} = {};\n", pad, ct, tmp, sc));
+
+        if let Some((base, args)) = split_generic(&sty) {
+            let ret_c = self.c_type(&self.cur_fn_ret_ty.clone());
+            let c_enum = mangle_type_name(&sty);
+            if base == "Option" && !args.is_empty() {
+                let ok_ty = args[0].clone();
+                let mut err_ret = String::new();
+                err_ret.push_str(&format!("{}if ({}.tag == {}_TAG_None) {{\n", pad, tmp, c_enum));
+                self.indent += 1;
+                self.emit_drops_from_depth(0, &mut err_ret);
+                err_ret.push_str(&format!(
+                    "{}{} __ail_none = {{0}}; __ail_none.tag = {}_TAG_None; return __ail_none;\n",
+                    self.pad(),
+                    ret_c,
+                    mangle_type_name(&self.cur_fn_ret_ty)
+                ));
+                self.indent -= 1;
+                err_ret.push_str(&format!("{}}}\n", pad));
+                self.stmts_buf.push(err_ret);
+                return Ok((format!("{}.data.v_Some.f0", tmp), ok_ty));
+            }
+            if base == "Result" && args.len() >= 2 {
+                let ok_ty = args[0].clone();
+                let mut err_ret = String::new();
+                err_ret.push_str(&format!("{}if ({}.tag == {}_TAG_Err) {{\n", pad, tmp, c_enum));
+                self.indent += 1;
+                err_ret.push_str(&format!(
+                    "{}{} __ail_err = {{0}}; __ail_err.tag = {}_TAG_Err; __ail_err.data.v_Err.f0 = {}.data.v_Err.f0;\n",
+                    self.pad(),
+                    ret_c,
+                    mangle_type_name(&self.cur_fn_ret_ty),
+                    tmp
+                ));
+                self.emit_drops_from_depth(0, &mut err_ret);
+                err_ret.push_str(&format!("{}return __ail_err;\n", self.pad()));
+                self.indent -= 1;
+                err_ret.push_str(&format!("{}}}\n", pad));
+                self.stmts_buf.push(err_ret);
+                return Ok((format!("{}.data.v_Ok.f0", tmp), ok_ty));
+            }
+        }
+        Ok((tmp, sty))
+    }
+
+    fn emit_match_expr(
+        &mut self,
+        scrutinee: &Expr,
+        arm_patterns: &[MatchPattern],
+        arm_bodies: &[Vec<Stmt>],
+        expected_ty: Option<&str>,
+    ) -> Result<(String, String), String> {
+        let (sc, sty) = self.emit_expr(scrutinee, None)?;
+        let scrut_tmp = self.fresh_tmp("m");
+        let scrut_c_ty = self.c_type(&sty);
+        let pad = self.pad();
+        self.stmts_buf
+            .push(format!("{}{} {} = {};\n", pad, scrut_c_ty, scrut_tmp, sc));
+        self.stmts_buf.push(format!("{}(void){};\n", pad, scrut_tmp));
+
+        let (_, _, inner_sty) = strip_ref(&sty);
+        let c_enum = mangle_type_name(inner_sty);
+        let mono_enum = self.mono_enum_map.get(&c_enum).map(|&i| self.mono_enums[i].clone());
+
+        let is_void_match = expected_ty == Some("void");
+        let res_tmp = self.fresh_tmp("mres");
+        let mut inferred_res_ty: Option<String> = if is_void_match {
+            Some("void".to_string())
+        } else {
+            expected_ty.map(|s| s.to_string())
+        };
+
+        let mut arms_code = Vec::new();
+        for (idx, (pat, body)) in arm_patterns.iter().zip(arm_bodies.iter()).enumerate() {
+            let cond = if pat.is_wildcard {
+                None
+            } else if let Some((ref lit_k, ref lit_v)) = pat.literal {
+                if lit_k == "STR" {
+                    Some(format!("ail_str_eq({}, {})", scrut_tmp, c_escape_str(lit_v)))
+                } else {
+                    Some(format!("({} == {})", scrut_tmp, lit_v))
+                }
+            } else if let Some(ref vn) = pat.variant_name {
+                if let Some(ref me) = mono_enum {
+                    if me.is_c_like {
+                        Some(format!("({} == {}_{})", scrut_tmp, me.c_name, vn))
+                    } else {
+                        let mut c_str = format!("({}.tag == {}_TAG_{})", scrut_tmp, me.c_name, vn);
+                        for (fi, nen, nvn) in &pat.nested_enum_pats {
+                            let n_c = mangle_type_name(nen);
+                            c_str.push_str(&format!(
+                                " && ({}.data.v_{}.f{} == {}_{})",
+                                scrut_tmp, vn, fi, n_c, nvn
+                            ));
+                        }
+                        Some(c_str)
+                    }
+                } else {
+                    Some(format!("({} == {}_{})", scrut_tmp, c_enum, vn))
+                }
+            } else {
+                None
+            };
+
+            let mut arm_out = String::new();
+            let saved_types = self.var_types.clone();
+            let saved_cnames = self.var_c_names.clone();
+            let saved_buf = std::mem::take(&mut self.stmts_buf);
+            self.indent += 1;
+            self.scopes.push(Vec::new());
+            let depth = self.scopes.len();
+
+            // Bind pattern variables
+            if pat.is_wildcard && !pat.bindings.is_empty() {
+                let b = &pat.bindings[0];
+                if b != "_" {
+                    let cv = format!("{}_{}", c_var_name(b), idx);
+                    arm_out.push_str(&format!("{}{} {} = {};\n", self.pad(), scrut_c_ty, cv, scrut_tmp));
+                    arm_out.push_str(&format!("{}(void){};\n", self.pad(), cv));
+                    self.var_types.insert(b.clone(), sty.clone());
+                    self.var_c_names.insert(b.clone(), cv);
+                }
+            } else if let (Some(ref vn), Some(ref me)) = (&pat.variant_name, &mono_enum) {
+                if !me.is_c_like {
+                    let pts: Vec<String> = me
+                        .variants
+                        .iter()
+                        .find(|(n, _)| n == vn)
+                        .map(|(_, ps)| ps.clone())
+                        .unwrap_or_default();
+                    for (bi, b) in pat.bindings.iter().enumerate() {
+                        if b == "_" {
+                            continue;
+                        }
+                        let bty = pts.get(bi).cloned().unwrap_or_else(|| "i64".to_string());
+                        let bct = self.c_type(&bty);
+                        let cv = format!("{}_{}_{}", c_var_name(b), idx, bi);
+                        arm_out.push_str(&format!(
+                            "{}{} {} = {}.data.v_{}.f{};\n",
+                            self.pad(),
+                            bct,
+                            cv,
+                            scrut_tmp,
+                            vn,
+                            bi
+                        ));
+                        arm_out.push_str(&format!("{}(void){};\n", self.pad(), cv));
+                        self.var_types.insert(b.clone(), bty);
+                        self.var_c_names.insert(b.clone(), cv);
+                    }
+                }
+            }
+
+            let mut ended_with_jump = false;
+            let n_st = body.len();
+            for (si, st) in body.iter().enumerate() {
+                let is_last = si + 1 == n_st;
+                if is_last && !is_void_match {
+                    if let Stmt::Expr(e) = st {
+                        let (ec, ety) = self.emit_expr(e, inferred_res_ty.as_deref())?;
+                        self.flush_hoisted(&mut arm_out);
+                        if ety != "void" && !ec.is_empty() {
+                            if inferred_res_ty.is_none() {
+                                inferred_res_ty = Some(ety);
+                            }
+                            arm_out.push_str(&format!("{}{} = {};\n", self.pad(), res_tmp, ec));
+                        }
+                        continue;
+                    }
+                }
+                if matches!(st, Stmt::Return { .. } | Stmt::Break | Stmt::Continue) {
+                    ended_with_jump = true;
+                }
+                self.emit_stmt(st, &mut arm_out)?;
+            }
+            if !ended_with_jump {
+                self.emit_drops_from_depth(depth - 1, &mut arm_out);
+            }
+            self.scopes.pop();
+            self.indent -= 1;
+            self.stmts_buf = saved_buf;
+            self.var_types = saved_types;
+            self.var_c_names = saved_cnames;
+
+            arms_code.push((cond, arm_out));
+        }
+
+        let final_ty = inferred_res_ty.unwrap_or_else(|| "void".to_string());
+        if final_ty != "void" {
+            let ct = self.c_type(&final_ty);
+            self.stmts_buf.push(format!("{}{} {} = {{0}};\n", pad, ct, res_tmp));
+        }
+        for (idx, (cond, arm_out)) in arms_code.into_iter().enumerate() {
+            match (idx, cond) {
+                (0, Some(c)) => self.stmts_buf.push(format!("{}if ({}) {{\n", pad, c)),
+                (0, None) => self.stmts_buf.push(format!("{}if (1) {{\n", pad)),
+                (_, Some(c)) => self.stmts_buf.push(format!("{}}} else if ({}) {{\n", pad, c)),
+                (_, None) => self.stmts_buf.push(format!("{}}} else {{\n", pad)),
+            }
+            self.stmts_buf.push(arm_out);
+        }
+        self.stmts_buf.push(format!("{}}}\n", pad));
+
+        if final_ty == "void" {
+            Ok((String::new(), "void".to_string()))
+        } else {
+            Ok((res_tmp, final_ty))
+        }
+    }
+
+    // ── Function Calls & Builtins ───────────────────────────────────────
+
+    fn emit_call_expr(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        expected_ty: Option<&str>,
+    ) -> Result<(String, String), String> {
+        // Path call: `Enum::Variant(args)` or `Type::method(args)`
+        if let Expr::Path(segs) = callee {
+            if segs.len() == 2 {
+                let en = &segs[0];
+                let vn = &segs[1];
+                if self.enum_defs.contains_key(en) {
+                    return self.emit_enum_ctor(en, vn, args, expected_ty);
+                }
+                if let Some(m) = self.method_defs.get(&(en.clone(), vn.clone())).copied() {
+                    return self.emit_user_fn_call(
+                        &format!("__ail_fn_{}__{}", sanitize_ident(en), vn),
+                        m,
+                        args,
+                        Some(en),
+                    );
+                }
+            }
+        }
+
+        let name = match callee {
+            Expr::Ident(n) => n.clone(),
+            _ => {
+                let (cc, _) = self.emit_expr(callee, None)?;
+                let mut acs = Vec::new();
+                for a in args {
+                    acs.push(self.emit_expr(a, None)?.0);
+                }
+                return Ok((format!("{}({})", cc, acs.join(", ")), "i64".to_string()));
+            }
+        };
+
+        // Closure variable call: `f(args)`
+        if let Some(&cid) = self.closure_vars.get(&name) {
+            let cl = self.closures[cid - 1].clone();
+            let env_var = self.var_c_names.get(&name).cloned().unwrap_or_else(|| name.clone());
+            let mut acs = vec![format!("&{}", env_var)];
+            for (i, a) in args.iter().enumerate() {
+                let pt = cl.params.get(i).map(|(_, t)| t.as_str());
+                acs.push(self.emit_expr(a, pt)?.0);
+            }
+            return Ok((format!("{}({})", cl.fn_name, acs.join(", ")), cl.ret_ty));
+        }
+
+        // Prelude enum constructors
+        match name.as_str() {
+            "Some" => return self.emit_enum_ctor("Option", "Some", args, expected_ty),
+            "Ok" => return self.emit_enum_ctor("Result", "Ok", args, expected_ty),
+            "Err" => return self.emit_enum_ctor("Result", "Err", args, expected_ty),
+            _ => {}
+        }
+
+        // Compiler builtins (print/println/assert/grad_scalar)
+        match name.as_str() {
+            "print" | "println" => {
+                let is_ln = name == "println";
+                if args.is_empty() {
+                    return Ok((
+                        if is_ln { "ail_println_str(\"\")" } else { "ail_print_str(\"\")" }.to_string(),
+                        "void".to_string(),
+                    ));
+                }
+                let (ac, aty) = self.emit_expr(&args[0], None)?;
+                let call = match aty.as_str() {
+                    "str" => format!("ail_{}_str({})", name, ac),
+                    "String" => format!("ail_{}_str(ail_string_as_str(&{}))", name, ac),
+                    "&String" | "&mut String" => format!("ail_{}_str(ail_string_as_str({}))", name, ac),
+                    "f64" | "f32" => format!("ail_{}_f64((double)({}))", name, ac),
+                    "bool" => format!("ail_{}_bool({})", name, ac),
+                    _ => format!("ail_{}_i64((int64_t)({}))", name, ac),
+                };
+                return Ok((call, "void".to_string()));
+            }
+            "assert" => {
+                let (cc, _) = self.emit_expr(&args[0], Some("bool"))?;
+                let msg = if args.len() > 1 {
+                    self.emit_expr(&args[1], Some("str"))?.0
+                } else {
+                    c_escape_str("assertion failed")
+                };
+                return Ok((format!("ail_assert({}, {})", cc, msg), "void".to_string()));
+            }
+            "assert_eq" => {
+                let (a, aty) = self.emit_expr(&args[0], None)?;
+                let (b, _) = self.emit_expr(&args[1], Some(&aty))?;
+                let msg = if args.len() > 2 {
+                    self.emit_expr(&args[2], Some("str"))?.0
+                } else {
+                    c_escape_str("assert_eq failed")
+                };
+                let call = if aty == "str" {
+                    format!("ail_assert(ail_str_eq({}, {}), {})", a, b, msg)
+                } else if aty == "bool" {
+                    format!("ail_assert(({}) == ({}), {})", a, b, msg)
+                } else {
+                    format!("ail_assert_eq_i64((int64_t)({}), (int64_t)({}), {})", a, b, msg)
+                };
+                return Ok((call, "void".to_string()));
+            }
+            "assert_near" => {
+                let (a, _) = self.emit_expr(&args[0], Some("f64"))?;
+                let (b, _) = self.emit_expr(&args[1], Some("f64"))?;
+                let (eps, _) = self.emit_expr(&args[2], Some("f64"))?;
+                let msg = if args.len() > 3 {
+                    self.emit_expr(&args[3], Some("str"))?.0
+                } else {
+                    c_escape_str("assert_near failed")
+                };
+                return Ok((format!("ail_assert_near_f64({}, {}, {}, {})", a, b, eps, msg), "void".to_string()));
+            }
+            "panic" => {
+                let (m, _) = self.emit_expr(&args[0], Some("str"))?;
+                return Ok((format!("ail_panic({})", m), "void".to_string()));
+            }
+            "grad_scalar" => {
+                if args.len() >= 2 {
+                    if let Expr::Ident(fn_nm) = &args[0] {
+                        let (x, _) = self.emit_expr(&args[1], Some("f64"))?;
+                        return Ok((format!("ail_grad_scalar(__ail_fn_{}, {})", fn_nm, x), "f64".to_string()));
+                    }
+                }
+            }
+            "jvp_scalar" => {
+                if args.len() >= 3 {
+                    if let Expr::Ident(fn_nm) = &args[0] {
+                        let (x, _) = self.emit_expr(&args[1], Some("f64"))?;
+                        let (v, _) = self.emit_expr(&args[2], Some("f64"))?;
+                        return Ok((format!("ail_jvp_scalar(__ail_fn_{}, {}, {})", fn_nm, x, v), "f64".to_string()));
+                    }
+                }
+            }
+            "hessian_scalar" => {
+                if args.len() >= 2 {
+                    if let Expr::Ident(fn_nm) = &args[0] {
+                        let (x, _) = self.emit_expr(&args[1], Some("f64"))?;
+                        return Ok((format!("ail_hessian_scalar(__ail_fn_{}, {})", fn_nm, x), "f64".to_string()));
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        // User-defined functions (including generic monomorphization & @diff derivatives)
+        if let Some(fd) = self.fn_defs.get(&name).copied() {
+            if !fd.type_params.is_empty() {
+                return self.emit_generic_fn_call(fd, args, expected_ty);
+            }
+            return self.emit_user_fn_call(&format!("__ail_fn_{}", name), fd, args, None);
+        }
+
+        // Check `@diff` synthesized derivative functions `<fn>_grad` or `<fn>_d<k>`
+        if let Some(base) = name.strip_suffix("_grad") {
+            if self.fn_defs.get(base).map_or(false, |f| f.is_diff) {
+                let mut acs = Vec::new();
+                for a in args {
+                    acs.push(self.emit_expr(a, Some("f64"))?.0);
+                }
+                return Ok((format!("__ail_fn_{}_grad({})", base, acs.join(", ")), "f64".to_string()));
+            }
+        }
+        if let Some(pos) = name.rfind("_d") {
+            let base = &name[..pos];
+            let idx_s = &name[pos + 2..];
+            if idx_s.chars().all(|c| c.is_ascii_digit()) && !idx_s.is_empty() {
+                if self.fn_defs.get(base).map_or(false, |f| f.is_diff) {
+                    let mut acs = Vec::new();
+                    for a in args {
+                        acs.push(self.emit_expr(a, Some("f64"))?.0);
+                    }
+                    return Ok((format!("__ail_fn_{}_d{}({})", base, idx_s, acs.join(", ")), "f64".to_string()));
+                }
+            }
+        }
+
+        // Extern "C" functions
+        if let Some(ex) = self.extern_defs.get(&name).copied() {
+            let mut acs = Vec::new();
+            for (i, a) in args.iter().enumerate() {
+                let pt = ex.param_types.get(i).map(|(_, t)| t.as_str());
+                acs.push(self.emit_expr(a, pt)?.0);
+            }
+            return Ok((format!("{}({})", name, acs.join(", ")), ex.return_type.clone()));
+        }
+
+        // Runtime & stdlib builtins
+        self.emit_runtime_builtin(&name, args)
+    }
+
+    fn emit_user_fn_call(
+        &mut self,
+        c_fn_name: &str,
+        fd: &FnDecl,
+        args: &[Expr],
+        self_type: Option<&str>,
+    ) -> Result<(String, String), String> {
+        let mut acs = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            let pt = fd
+                .param_types
+                .get(i)
+                .map(|(_, t)| self.resolve_self_ty(t, self_type));
+            let (ac, aty) = self.emit_expr(a, pt.as_deref())?;
+            let final_ac = if let Some(ref pty) = pt {
+                let (p_ref, _, _) = strip_ref(pty);
+                let (a_ref, _, _) = strip_ref(&aty);
+                if p_ref && !a_ref {
+                    format!("(&({}))", ac)
+                } else {
+                    if !p_ref && self.is_owned_type(pty) && pty != "Tape" {
+                        self.mark_moved_if_ident(a, true);
+                    }
+                    ac
+                }
+            } else {
+                ac
+            };
+            acs.push(final_ac);
+        }
+        let ret_ty = self.resolve_self_ty(&fd.return_type, self_type);
+        let call = format!("{}({})", c_fn_name, acs.join(", "));
+        if self.is_owned_type(&ret_ty) {
+            let tmp = self.register_owned_tmp(&ret_ty, call);
+            Ok((tmp, ret_ty))
+        } else {
+            Ok((call, ret_ty))
+        }
+    }
+
+    fn emit_generic_fn_call(
+        &mut self,
+        fd: &FnDecl,
+        args: &[Expr],
+        expected_ty: Option<&str>,
+    ) -> Result<(String, String), String> {
+        // Infer type params from argument types
+        let mut subst: HashMap<String, String> = HashMap::new();
+        let mut lowered_args = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            let (ac, aty) = self.emit_expr(a, None)?;
+            if let Some((_, pty)) = fd.param_types.get(i) {
+                let (_, _, p_inner) = strip_ref(pty);
+                let (_, _, a_inner) = strip_ref(&aty);
+                if fd.type_params.iter().any(|tp| tp.name == p_inner) {
+                    subst.entry(p_inner.to_string()).or_insert_with(|| a_inner.to_string());
+                }
+            }
+            lowered_args.push((ac, aty));
+        }
+        if let Some(et) = expected_ty {
+            if fd.type_params.iter().any(|tp| tp.name == fd.return_type.trim()) {
+                subst
+                    .entry(fd.return_type.trim().to_string())
+                    .or_insert_with(|| et.to_string());
+            }
+        }
+        for tp in &fd.type_params {
+            subst.entry(tp.name.clone()).or_insert_with(|| "i64".to_string());
+        }
+        let suffix: Vec<String> = fd
+            .type_params
+            .iter()
+            .map(|tp| mangle_type_name(&subst[&tp.name]))
+            .collect();
+        let c_name = format!("__ail_fn_{}__{}", fd.name, suffix.join("__"));
+        if self.mono_fn_seen.insert(c_name.clone()) {
+            self.mono_fns.push((c_name.clone(), fd.clone(), subst.clone()));
+        }
+        let ret_ty = subst_type(&fd.return_type, &subst);
+        let acs: Vec<String> = lowered_args.into_iter().map(|(c, _)| c).collect();
+        let call = format!("{}({})", c_name, acs.join(", "));
+        if self.is_owned_type(&ret_ty) {
+            let tmp = self.register_owned_tmp(&ret_ty, call);
+            Ok((tmp, ret_ty))
+        } else {
+            Ok((call, ret_ty))
+        }
+    }
+
+    fn emit_runtime_builtin(&mut self, name: &str, args: &[Expr]) -> Result<(String, String), String> {
+        let mut lowered = Vec::new();
+        for a in args {
+            lowered.push(self.emit_expr(a, None)?);
+        }
+        let acs: Vec<String> = lowered.iter().map(|(c, _)| c.clone()).collect();
+        let ty0 = lowered.first().map(|(_, t)| t.as_str()).unwrap_or("i64");
+
+        let (call, ret_ty) = match name {
+            "argc" => ("ail_argc()".to_string(), "i64"),
+            "argv" => (format!("ail_argv({})", acs[0]), "str"),
+            "min" => {
+                if ty0 == "f64" {
+                    (format!("ail_min_f64({}, {})", acs[0], acs[1]), "f64")
+                } else {
+                    (format!("ail_min_i64({}, {})", acs[0], acs[1]), "i64")
+                }
+            }
+            "max" => {
+                if ty0 == "f64" {
+                    (format!("ail_max_f64({}, {})", acs[0], acs[1]), "f64")
+                } else {
+                    (format!("ail_max_i64({}, {})", acs[0], acs[1]), "i64")
+                }
+            }
+            "clamp" => {
+                if ty0 == "f64" {
+                    (format!("ail_clamp_f64({}, {}, {})", acs[0], acs[1], acs[2]), "f64")
+                } else {
+                    (format!("ail_clamp_i64({}, {}, {})", acs[0], acs[1], acs[2]), "i64")
+                }
+            }
+            "abs" => {
+                if ty0 == "f64" {
+                    (format!("fabs({})", acs[0]), "f64")
+                } else {
+                    (format!("llabs({})", acs[0]), "i64")
+                }
+            }
+            "sin" | "cos" | "tan" | "exp" | "log" | "sqrt" | "fabs" | "floor" | "ceil" | "tanh" => {
+                (format!("{}((double)({}))", name, acs[0]), "f64")
+            }
+            "pow" | "atan2" | "fmod" => {
+                (format!("{}((double)({}), (double)({}))", name, acs[0], acs[1]), "f64")
+            }
+            "to_f64" | "f64" => (format!("((double)({}))", acs[0]), "f64"),
+            "to_f32" | "f32" => (format!("((float)({}))", acs[0]), "f32"),
+            "to_i64" | "i64" => (format!("((int64_t)({}))", acs[0]), "i64"),
+            "to_i32" | "i32" => (format!("((int32_t)({}))", acs[0]), "i32"),
+            "to_u64" | "u64" => (format!("((uint64_t)({}))", acs[0]), "u64"),
+            "to_usize" | "usize" => (format!("((int64_t)({}))", acs[0]), "usize"),
+
+            // Strings (borrowed `str`)
+            "str_len" => (format!("ail_str_len({})", acs[0]), "i64"),
+            "str_eq" => (format!("ail_str_eq({}, {})", acs[0], acs[1]), "bool"),
+            "str_concat" => (format!("ail_str_concat({}, {})", acs[0], acs[1]), "str"),
+            "str_starts_with" => (format!("ail_str_starts_with({}, {})", acs[0], acs[1]), "bool"),
+            "str_find" => (format!("ail_str_find({}, {})", acs[0], acs[1]), "i64"),
+            "str_slice" => (format!("ail_str_slice({}, {}, {})", acs[0], acs[1], acs[2]), "str"),
+            "str_split_lines" => (format!("ail_str_split_lines({})", acs[0]), "VecStr"),
+            "str_byte_at" => (format!("ail_str_byte_at({}, {})", acs[0], acs[1]), "i64"),
+            "str_is_i64" => (format!("ail_str_is_i64({})", acs[0]), "bool"),
+            "str_parse_i64" => (format!("ail_str_parse_i64({})", acs[0]), "i64"),
+            "str_hash" => (format!("ail_str_hash({})", acs[0]), "i64"),
+
+            // Owned RAII String
+            "string_new" => {
+                if acs.is_empty() {
+                    ("ail_string_new()".to_string(), "String")
+                } else {
+                    (format!("ail_string_from({})", acs[0]), "String")
+                }
+            }
+            "string_from" => (format!("ail_string_from({})", acs[0]), "String"),
+
+            // Owned Collections
+            "vec_i64_new" => ("ail_vec_i64_new()".to_string(), "VecI64"),
+            "vec_f64_new" => ("ail_vec_f64_new()".to_string(), "VecF64"),
+            "vec_str_new" => ("ail_vec_str_new()".to_string(), "VecStr"),
+            "map_i64_new" => ("ail_map_i64_new()".to_string(), "MapI64"),
+            "arena_new" => (format!("ail_arena_new({})", acs[0]), "Arena"),
+
+            // Tensor & Reverse-Mode AD (AilTensor, AilTape)
+            "tape_new" | "ad_tape_new" => ("ail_tape_new()".to_string(), "Tape"),
+            "tape_reset" | "ad_tape_reset" => (format!("ail_tape_reset({})", acs[0]), "void"),
+            "tape_free" | "ad_tape_free" => {
+                self.mark_moved_if_ident(&args[0], true);
+                (format!("ail_tape_free({})", acs[0]), "void")
+            }
+            "ad_var" => {
+                // ail_ad_var clones val internally; keep caller's tensor/temp live for RAII free
+                let val_arg = if lowered[1].1.starts_with('&') {
+                    format!("(*({}))", acs[1])
+                } else {
+                    acs[1].clone()
+                };
+                (format!("ail_ad_var({}, {}, {})", acs[0], val_arg, acs[2]), "i64")
+            }
+            "ad_matmul" => (format!("ail_ad_matmul({}, {}, {})", acs[0], acs[1], acs[2]), "i64"),
+            "ad_add" => (format!("ail_ad_add({}, {}, {})", acs[0], acs[1], acs[2]), "i64"),
+            "ad_sub" => (format!("ail_ad_sub({}, {}, {})", acs[0], acs[1], acs[2]), "i64"),
+            "ad_mul" => (format!("ail_ad_mul({}, {}, {})", acs[0], acs[1], acs[2]), "i64"),
+            "ad_add_bias" => (format!("ail_ad_add_bias({}, {}, {})", acs[0], acs[1], acs[2]), "i64"),
+            "ad_mse" => (format!("ail_ad_mse({}, {}, {})", acs[0], acs[1], acs[2]), "i64"),
+            "ad_sum" => (format!("ail_ad_sum({}, {})", acs[0], acs[1]), "i64"),
+            "ad_tanh" => (format!("ail_ad_tanh({}, {})", acs[0], acs[1]), "i64"),
+            "ad_relu" => (format!("ail_ad_relu({}, {})", acs[0], acs[1]), "i64"),
+            "ad_sigmoid" => (format!("ail_ad_sigmoid({}, {})", acs[0], acs[1]), "i64"),
+            "ad_backward" => (format!("ail_ad_backward({}, {})", acs[0], acs[1]), "void"),
+            "ad_scalar" => (format!("ail_ad_scalar({}, {})", acs[0], acs[1]), "f64"),
+            "ad_value" => (format!("ail_ad_value({}, {})", acs[0], acs[1]), "Tensor"),
+            "ad_grad" => (format!("ail_ad_grad({}, {})", acs[0], acs[1]), "Tensor"),
+            "ad_sgd_step" => (format!("ail_ad_sgd_step({}, {}, {})", acs[0], acs[1], acs[2]), "void"),
+            "ad_zero_grad" => (format!("ail_ad_zero_grad({})", acs[0]), "void"),
+
+            "tensor_zeros" => (format!("ail_tensor_zeros({}, {})", acs[0], acs[1]), "Tensor"),
+            "tensor_ones" => (format!("ail_tensor_ones({}, {})", acs[0], acs[1]), "Tensor"),
+            "tensor_fill" => (format!("ail_tensor_fill({}, {}, (double)({}))", acs[0], acs[1], acs[2]), "Tensor"),
+            "tensor_randn" => (format!("ail_tensor_randn({}, {}, (uint64_t)({}))", acs[0], acs[1], acs[2]), "Tensor"),
+            "tensor_clone" => {
+                let ptr = if lowered[0].1.starts_with('&') { acs[0].clone() } else { format!("&{}", acs[0]) };
+                (format!("ail_tensor_clone({})", ptr), "Tensor")
+            }
+            "tensor_free" => {
+                self.mark_moved_if_ident(&args[0], true);
+                let ptr = if lowered[0].1.starts_with('&') { acs[0].clone() } else { format!("&{}", acs[0]) };
+                (format!("ail_tensor_free({})", ptr), "void")
+            }
+            "tensor_get" => {
+                let ptr = if lowered[0].1.starts_with('&') { acs[0].clone() } else { format!("&{}", acs[0]) };
+                (format!("ail_tensor_get({}, {}, {})", ptr, acs[1], acs[2]), "f64")
+            }
+            "tensor_set" => {
+                let ptr = if lowered[0].1.starts_with('&') { acs[0].clone() } else { format!("&{}", acs[0]) };
+                (format!("ail_tensor_set({}, {}, {}, (double)({}))", ptr, acs[1], acs[2], acs[3]), "void")
+            }
+            "tensor_add" => (format!("ail_tensor_add(&{}, &{})", acs[0], acs[1]), "Tensor"),
+            "tensor_sub" => (format!("ail_tensor_sub(&{}, &{})", acs[0], acs[1]), "Tensor"),
+            "tensor_mul" => (format!("ail_tensor_mul(&{}, &{})", acs[0], acs[1]), "Tensor"),
+            "tensor_matmul" => (format!("ail_tensor_matmul(&{}, &{})", acs[0], acs[1]), "Tensor"),
+            "tensor_transpose" => (format!("ail_tensor_transpose(&{})", acs[0]), "Tensor"),
+            "tensor_relu" => (format!("ail_tensor_relu(&{})", acs[0]), "Tensor"),
+            "tensor_tanh" => (format!("ail_tensor_tanh(&{})", acs[0]), "Tensor"),
+            "tensor_sigmoid" => (format!("ail_tensor_sigmoid(&{})", acs[0]), "Tensor"),
+            "tensor_sum" => (format!("ail_tensor_sum(&{})", acs[0]), "f64"),
+            "tensor_mean" => (format!("ail_tensor_mean(&{})", acs[0]), "f64"),
+            "tensor_print" => (format!("ail_tensor_print(&{})", acs[0]), "void"),
+
+            // Procedural VecI64 / VecF64 / VecStr aliases
+            "vec_i64_len" => (format!("({}).len", acs[0]), "i64"),
+            "vec_i64_get" => (format!("ail_vec_i64_get(&{}, {})", acs[0], acs[1]), "i64"),
+            "vec_i64_set" => (format!("ail_vec_i64_set(&{}, {}, {})", acs[0], acs[1], acs[2]), "void"),
+            "vec_i64_push" => (format!("ail_vec_i64_push(&{}, {})", acs[0], acs[1]), "void"),
+            "vec_i64_pop" => (format!("ail_vec_i64_pop(&{})", acs[0]), "i64"),
+            "vec_i64_free" => {
+                self.mark_moved_if_ident(&args[0], true);
+                (format!("ail_vec_i64_free(&{})", acs[0]), "void")
+            }
+
+            // Legacy fs_read & text counting helpers (02_cli_tool)
+            "fs_read" => (format!("ail_fs_read_to_string({})", acs[0]), "str"),
+            "count_lines" => (format!("ail_count_lines({})", acs[0]), "i64"),
+            "count_words" => (format!("ail_count_words({})", acs[0]), "i64"),
+            "count_bytes" => (format!("ail_count_bytes({})", acs[0]), "i64"),
+
+            // Concurrency primitives
+            "mutex_i64_new" => (format!("ail_mutex_i64_new({})", acs[0]), "MutexI64"),
+            "mutex_i64_add" => (format!("ail_mutex_i64_add({}, {})", acs[0], acs[1]), "i64"),
+            "mutex_i64_get" => (format!("ail_mutex_i64_get({})", acs[0]), "i64"),
+            "mutex_i64_free" => (format!("ail_mutex_i64_free({})", acs[0]), "void"),
+
+            // Python interop & AI-native runtime
+            "py_eval_f64" => (format!("ail_py_eval_f64({})", acs[0]), "f64"),
+            "py_eval_str" => (format!("ail_py_eval_str({})", acs[0]), "str"),
+            "scaled_dot_product_attention" => (format!("ail_scaled_dot_product_attention(&{}, &{}, &{})", acs[0], acs[1], acs[2]), "Tensor"),
+            "lora_forward" => (format!("ail_lora_forward(&{}, &{}, &{}, &{}, (double)({}))", acs[0], acs[1], acs[2], acs[3], acs[4]), "Tensor"),
+            "moe_top1_forward" => (format!("ail_moe_top1_forward(&{}, &{}, &{}, &{})", acs[0], acs[1], acs[2], acs[3]), "Tensor"),
+
+            // Core Stdlib: fs, env, proc, time, json, net
+            "fs_read_to_string" | "fs_read_string" => (format!("ail_fs_read_string({})", acs[0]), "String"),
+            "fs_write_string" => (format!("ail_fs_write_string({}, {})", acs[0], acs[1]), "bool"),
+            "fs_exists" => (format!("ail_fs_exists({})", acs[0]), "bool"),
+            "fs_remove" => (format!("ail_fs_remove({})", acs[0]), "bool"),
+            "fs_list_dir" => (format!("ail_fs_list_dir({})", acs[0]), "VecStr"),
+
+            "env_args" => ("ail_env_args()".to_string(), "VecStr"),
+            "env_get" => (format!("ail_env_get({})", acs[0]), "String"),
+            "env_has" => (format!("ail_env_has({})", acs[0]), "bool"),
+            "env_cwd" => ("ail_env_cwd()".to_string(), "String"),
+
+            "proc_exit" => (format!("ail_proc_exit({})", acs[0]), "void"),
+            "proc_run" => (format!("ail_proc_run({})", acs[0]), "i64"),
+
+            "time_monotonic_ms" => ("ail_time_monotonic_ms()".to_string(), "i64"),
+            "time_unix_ms" => ("ail_time_unix_ms()".to_string(), "i64"),
+            "time_sleep_ms" => (format!("ail_time_sleep_ms({})", acs[0]), "void"),
+
+            "json_is_valid" => (format!("ail_json_is_valid({})", acs[0]), "bool"),
+            "json_escape" => (format!("ail_json_escape({})", acs[0]), "String"),
+            "json_has_key" => (format!("ail_json_has_key({}, {})", acs[0], acs[1]), "bool"),
+            "json_get_str" => (format!("ail_json_get_str({}, {})", acs[0], acs[1]), "String"),
+            "json_get_i64" => (format!("ail_json_get_i64({}, {})", acs[0], acs[1]), "i64"),
+
+            "net_tcp_listen" => (format!("ail_net_tcp_listen({}, {})", acs[0], acs[1]), "i64"),
+            "net_tcp_local_port" => (format!("ail_net_tcp_local_port({})", acs[0]), "i64"),
+            "net_tcp_accept" => (format!("ail_net_tcp_accept({}, {})", acs[0], acs[1]), "i64"),
+            "net_tcp_connect" => (format!("ail_net_tcp_connect({}, {}, {})", acs[0], acs[1], acs[2]), "i64"),
+            "net_tcp_send" => (format!("ail_net_tcp_send({}, {})", acs[0], acs[1]), "i64"),
+            "net_tcp_recv" => (format!("ail_net_tcp_recv({}, {}, {})", acs[0], acs[1], acs[2]), "String"),
+            "net_tcp_close" => (format!("ail_net_tcp_close({})", acs[0]), "void"),
+
+            _ => (format!("{}({})", name, acs.join(", ")), "i64"),
+        };
+
+        if self.is_owned_type(ret_ty) {
+            let tmp = self.register_owned_tmp(ret_ty, call);
+            Ok((tmp, ret_ty.to_string()))
+        } else {
+            Ok((call, ret_ty.to_string()))
+        }
+    }
+
+    // ── Method Calls & HOF Combinators ──────────────────────────────────
+
+    fn emit_method_call(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        args: &[Expr],
+        expected_ty: Option<&str>,
+    ) -> Result<(String, String), String> {
+        let (rc, rty) = self.emit_expr(receiver, None)?;
+        let (is_ref, _, inner) = strip_ref(&rty);
+        let rptr = if is_ref { rc.clone() } else { format!("&{}", rc) };
+
+        // HOF combinators on VecI64 / VecF64: .map(), .filter(), .fold()
+        if (inner == "VecI64" || inner == "VecF64") && matches!(method, "map" | "filter" | "fold") {
+            return self.emit_vec_hof(&rc, is_ref, inner, method, args);
+        }
+
+        // Builtin methods on String
+        if inner == "String" {
+            let (call, ret) = match method {
+                "len" => (format!("ail_string_len({})", rptr), "i64"),
+                "is_empty" => (format!("ail_string_is_empty({})", rptr), "bool"),
+                "as_str" => (format!("ail_string_as_str({})", rptr), "str"),
+                "clear" => (format!("ail_string_clear({})", rptr), "void"),
+                "clone" => (format!("ail_string_clone({})", rptr), "String"),
+                "push_str" => {
+                    let (a0, at0) = self.emit_expr(&args[0], Some("str"))?;
+                    let s = if at0 == "String" { format!("ail_string_as_str(&{})", a0) } else { a0 };
+                    (format!("ail_string_push_str({}, {})", rptr, s), "void")
+                }
+                "eq" => {
+                    let (a0, at0) = self.emit_expr(&args[0], None)?;
+                    if at0 == "str" {
+                        (format!("ail_str_eq(ail_string_as_str({}), {})", rptr, a0), "bool")
+                    } else {
+                        let (a_ref, _, _) = strip_ref(&at0);
+                        let aptr = if a_ref { a0 } else { format!("&{}", a0) };
+                        (format!("ail_string_eq({}, {})", rptr, aptr), "bool")
+                    }
+                }
+                _ => (format!("0 /* unknown String.{} */", method), "i64"),
+            };
+            if self.is_owned_type(ret) {
+                let tmp = self.register_owned_tmp(ret, call);
+                return Ok((tmp, ret.to_string()));
+            }
+            return Ok((call, ret.to_string()));
+        }
+
+        // Builtin methods on VecI64 / VecF64 / VecStr
+        if matches!(inner, "VecI64" | "VecF64" | "VecStr") {
+            let (prefix, elem_ty) = match inner {
+                "VecI64" => ("ail_vec_i64", "i64"),
+                "VecF64" => ("ail_vec_f64", "f64"),
+                _ => ("ail_vec_str", "str"),
+            };
+            let acc = if is_ref { "->" } else { "." };
+            let (call, ret) = match method {
+                "len" => (format!("{}{}len", rc, acc), "i64"),
+                "is_empty" => (format!("({}{}len == 0)", rc, acc), "bool"),
+                "push" => {
+                    let (a0, _) = self.emit_expr(&args[0], Some(elem_ty))?;
+                    (format!("{}_push({}, {})", prefix, rptr, a0), "void")
+                }
+                "pop" => (format!("{}_pop({})", prefix, rptr), elem_ty),
+                "get" => {
+                    let (a0, _) = self.emit_expr(&args[0], Some("i64"))?;
+                    (format!("{}_get({}, {})", prefix, rptr, a0), elem_ty)
+                }
+                "set" => {
+                    let (a0, _) = self.emit_expr(&args[0], Some("i64"))?;
+                    let (a1, _) = self.emit_expr(&args[1], Some(elem_ty))?;
+                    (format!("{}_set({}, {}, {})", prefix, rptr, a0, a1), "void")
+                }
+                "clear" => (format!("{}_clear({})", prefix, rptr), "void"),
+                "sum" => (format!("{}_sum({})", prefix, rptr), elem_ty),
+                "min" => (format!("{}_min({})", prefix, rptr), elem_ty),
+                "max" => (format!("{}_max({})", prefix, rptr), elem_ty),
+                "contains" => {
+                    let (a0, _) = self.emit_expr(&args[0], Some(elem_ty))?;
+                    (format!("{}_contains({}, {})", prefix, rptr, a0), "bool")
+                }
+                _ => (format!("0 /* unknown {}.{} */", inner, method), "i64"),
+            };
+            return Ok((call, ret.to_string()));
+        }
+
+        // Builtin methods on MapI64
+        if inner == "MapI64" {
+            let (call, ret) = match method {
+                "len" => (format!("ail_map_i64_len({})", rptr), "i64"),
+                "is_empty" => (format!("(ail_map_i64_len({}) == 0)", rptr), "bool"),
+                "set" => {
+                    let (k, _) = self.emit_expr(&args[0], Some("str"))?;
+                    let (v, _) = self.emit_expr(&args[1], Some("i64"))?;
+                    (format!("ail_map_i64_set({}, {}, {})", rptr, k, v), "void")
+                }
+                "get" => {
+                    let (k, _) = self.emit_expr(&args[0], Some("str"))?;
+                    (format!("ail_map_i64_get({}, {})", rptr, k), "i64")
+                }
+                "has" => {
+                    let (k, _) = self.emit_expr(&args[0], Some("str"))?;
+                    (format!("ail_map_i64_has({}, {})", rptr, k), "bool")
+                }
+                "del" => {
+                    let (k, _) = self.emit_expr(&args[0], Some("str"))?;
+                    (format!("ail_map_i64_del({}, {})", rptr, k), "bool")
+                }
+                "clear" => (format!("ail_map_i64_clear({})", rptr), "void"),
+                "keys" => (format!("ail_map_i64_keys({})", rptr), "VecStr"),
+                _ => (format!("0 /* unknown MapI64.{} */", method), "i64"),
+            };
+            if self.is_owned_type(ret) {
+                let tmp = self.register_owned_tmp(ret, call);
+                return Ok((tmp, ret.to_string()));
+            }
+            return Ok((call, ret.to_string()));
+        }
+
+        // Builtin methods on `str`
+        if inner == "str" {
+            let (call, ret) = match method {
+                "len" => (format!("ail_str_len({})", rc), "i64"),
+                "is_empty" => (format!("(ail_str_len({}) == 0)", rc), "bool"),
+                "eq" => {
+                    let (a0, _) = self.emit_expr(&args[0], Some("str"))?;
+                    (format!("ail_str_eq({}, {})", rc, a0), "bool")
+                }
+                "starts_with" => {
+                    let (a0, _) = self.emit_expr(&args[0], Some("str"))?;
+                    (format!("ail_str_starts_with({}, {})", rc, a0), "bool")
+                }
+                "find" => {
+                    let (a0, _) = self.emit_expr(&args[0], Some("str"))?;
+                    (format!("ail_str_find({}, {})", rc, a0), "i64")
+                }
+                "slice" => {
+                    let (a0, _) = self.emit_expr(&args[0], Some("i64"))?;
+                    let (a1, _) = self.emit_expr(&args[1], Some("i64"))?;
+                    (format!("ail_str_slice({}, {}, {})", rc, a0, a1), "str")
+                }
+                _ => (format!("0 /* unknown str.{} */", method), "i64"),
+            };
+            return Ok((call, ret.to_string()));
+        }
+
+        // Option<T> / Result<T, E> methods
+        if let Some((base, targs)) = split_generic(inner) {
+            let c_enum = mangle_type_name(inner);
+            let acc = if is_ref { "->" } else { "." };
+            if base == "Option" && !targs.is_empty() {
+                match method {
+                    "is_some" => return Ok((format!("({}{}tag == {}_TAG_Some)", rc, acc, c_enum), "bool".to_string())),
+                    "is_none" => return Ok((format!("({}{}tag == {}_TAG_None)", rc, acc, c_enum), "bool".to_string())),
+                    "unwrap" => {
+                        return Ok((
+                            format!(
+                                "({}{}tag == {}_TAG_Some ? {}{}data.v_Some.f0 : (ail_panic(\"unwrap on None\"), {}{}data.v_Some.f0))",
+                                rc, acc, c_enum, rc, acc, rc, acc
+                            ),
+                            targs[0].clone(),
+                        ));
+                    }
+                    "unwrap_or" => {
+                        let (d, _) = self.emit_expr(&args[0], Some(&targs[0]))?;
+                        return Ok((
+                            format!("({}{}tag == {}_TAG_Some ? {}{}data.v_Some.f0 : ({}))", rc, acc, c_enum, rc, acc, d),
+                            targs[0].clone(),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            if base == "Result" && targs.len() >= 2 {
+                match method {
+                    "is_ok" => return Ok((format!("({}{}tag == {}_TAG_Ok)", rc, acc, c_enum), "bool".to_string())),
+                    "is_err" => return Ok((format!("({}{}tag == {}_TAG_Err)", rc, acc, c_enum), "bool".to_string())),
+                    "unwrap" => {
+                        return Ok((
+                            format!(
+                                "({}{}tag == {}_TAG_Ok ? {}{}data.v_Ok.f0 : (ail_panic(\"unwrap on Err\"), {}{}data.v_Ok.f0))",
+                                rc, acc, c_enum, rc, acc, rc, acc
+                            ),
+                            targs[0].clone(),
+                        ));
+                    }
+                    "unwrap_or" => {
+                        let (d, _) = self.emit_expr(&args[0], Some(&targs[0]))?;
+                        return Ok((
+                            format!("({}{}tag == {}_TAG_Ok ? {}{}data.v_Ok.f0 : ({}))", rc, acc, c_enum, rc, acc, d),
+                            targs[0].clone(),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // User-defined impl method
+        if let Some(m) = self.method_defs.get(&(inner.to_string(), method.to_string())).copied() {
+            let mut acs = Vec::new();
+            let self_wants_ref = m
+                .param_types
+                .first()
+                .map_or(false, |(_, pt)| pt.starts_with('&'));
+            if self_wants_ref && !is_ref {
+                acs.push(format!("(&({}))", rc));
+            } else if !self_wants_ref && is_ref {
+                acs.push(format!("(*({}))", rc));
+            } else {
+                acs.push(rc);
+            }
+            for (i, a) in args.iter().enumerate() {
+                let pt = m
+                    .param_types
+                    .get(i + 1)
+                    .map(|(_, t)| self.resolve_self_ty(t, Some(inner)));
+                let (ac, aty) = self.emit_expr(a, pt.as_deref())?;
+                let final_ac = if let Some(ref pty) = pt {
+                    let (p_ref, _, _) = strip_ref(pty);
+                    let (a_ref, _, _) = strip_ref(&aty);
+                    if p_ref && !a_ref {
+                        format!("(&({}))", ac)
+                    } else {
+                        ac
+                    }
+                } else {
+                    ac
+                };
+                acs.push(final_ac);
+            }
+            let ret_ty = self.resolve_self_ty(&m.return_type, Some(inner));
+            let call = format!(
+                "__ail_fn_{}__{}({})",
+                sanitize_ident(inner),
+                method,
+                acs.join(", ")
+            );
+            if self.is_owned_type(&ret_ty) {
+                let tmp = self.register_owned_tmp(&ret_ty, call);
+                return Ok((tmp, ret_ty));
+            }
+            return Ok((call, ret_ty));
+        }
+
+        let _ = expected_ty;
+        Ok(("0".to_string(), "i64".to_string()))
+    }
+
+    fn emit_vec_hof(
+        &mut self,
+        rc: &str,
+        is_ref: bool,
+        vec_ty: &str,
+        method: &str,
+        args: &[Expr],
+    ) -> Result<(String, String), String> {
+        let elem_ty = if vec_ty == "VecF64" { "f64" } else { "i64" };
+        let acc = if is_ref { "->" } else { "." };
+        let pad = self.pad();
+        let idx_v = self.fresh_tmp("i");
+
+        match method {
+            "map" => {
+                let cl_expr = &args[0];
+                let cid = self.lower_closure(cl_expr, Some(vec![elem_ty.to_string()]), Some(elem_ty.to_string()))?;
+                let cl = self.closures[cid - 1].clone();
+                let env_v = self.fresh_tmp("envvar");
+                self.stmts_buf.push(format!("{}{} {} = {{0}};\n", pad, cl.env_struct, env_v));
+                for (cn, _) in &cl.captures {
+                    let cv = self.var_c_names.get(cn).cloned().unwrap_or_else(|| c_var_name(cn));
+                    self.stmts_buf.push(format!("{}{}.{} = {};\n", pad, env_v, c_var_name(cn), cv));
+                }
+                let (init_fn, push_fn) = if vec_ty == "VecF64" {
+                    ("ail_vec_f64_new()", "ail_vec_f64_push")
+                } else {
+                    ("ail_vec_i64_new()", "ail_vec_i64_push")
+                };
+                let out_v = self.register_owned_tmp(vec_ty, init_fn.to_string());
+                self.stmts_buf.push(format!(
+                    "{}for (int64_t {} = 0; {} < {}{}len; {}++) {{\n",
+                    pad, idx_v, idx_v, rc, acc, idx_v
+                ));
+                self.stmts_buf.push(format!(
+                    "{}    {}(&{}, {}(&{}, {}{}data[{}]));\n",
+                    pad, push_fn, out_v, cl.fn_name, env_v, rc, acc, idx_v
+                ));
+                self.stmts_buf.push(format!("{}}}\n", pad));
+                Ok((out_v, vec_ty.to_string()))
+            }
+            "filter" => {
+                let cl_expr = &args[0];
+                let cid = self.lower_closure(cl_expr, Some(vec![elem_ty.to_string()]), Some("bool".to_string()))?;
+                let cl = self.closures[cid - 1].clone();
+                let env_v = self.fresh_tmp("envvar");
+                self.stmts_buf.push(format!("{}{} {} = {{0}};\n", pad, cl.env_struct, env_v));
+                for (cn, _) in &cl.captures {
+                    let cv = self.var_c_names.get(cn).cloned().unwrap_or_else(|| c_var_name(cn));
+                    self.stmts_buf.push(format!("{}{}.{} = {};\n", pad, env_v, c_var_name(cn), cv));
+                }
+                let (init_fn, push_fn) = if vec_ty == "VecF64" {
+                    ("ail_vec_f64_new()", "ail_vec_f64_push")
+                } else {
+                    ("ail_vec_i64_new()", "ail_vec_i64_push")
+                };
+                let out_v = self.register_owned_tmp(vec_ty, init_fn.to_string());
+                self.stmts_buf.push(format!(
+                    "{}for (int64_t {} = 0; {} < {}{}len; {}++) {{\n",
+                    pad, idx_v, idx_v, rc, acc, idx_v
+                ));
+                self.stmts_buf.push(format!(
+                    "{}    if ({}(&{}, {}{}data[{}])) {{ {}(&{}, {}{}data[{}]); }}\n",
+                    pad, cl.fn_name, env_v, rc, acc, idx_v, push_fn, out_v, rc, acc, idx_v
+                ));
+                self.stmts_buf.push(format!("{}}}\n", pad));
+                Ok((out_v, vec_ty.to_string()))
+            }
+            "fold" => {
+                let (init_c, acc_ty) = self.emit_expr(&args[0], Some(elem_ty))?;
+                let cl_expr = &args[1];
+                let cid = self.lower_closure(
+                    cl_expr,
+                    Some(vec![acc_ty.clone(), elem_ty.to_string()]),
+                    Some(acc_ty.clone()),
+                )?;
+                let cl = self.closures[cid - 1].clone();
+                let env_v = self.fresh_tmp("envvar");
+                self.stmts_buf.push(format!("{}{} {} = {{0}};\n", pad, cl.env_struct, env_v));
+                for (cn, _) in &cl.captures {
+                    let cv = self.var_c_names.get(cn).cloned().unwrap_or_else(|| c_var_name(cn));
+                    self.stmts_buf.push(format!("{}{}.{} = {};\n", pad, env_v, c_var_name(cn), cv));
+                }
+                let acc_v = self.fresh_tmp("acc");
+                let acc_ct = self.c_type(&acc_ty);
+                self.stmts_buf.push(format!("{}{} {} = {};\n", pad, acc_ct, acc_v, init_c));
+                self.stmts_buf.push(format!(
+                    "{}for (int64_t {} = 0; {} < {}{}len; {}++) {{\n",
+                    pad, idx_v, idx_v, rc, acc, idx_v
+                ));
+                self.stmts_buf.push(format!(
+                    "{}    {} = {}(&{}, {}, {}{}data[{}]);\n",
+                    pad, acc_v, cl.fn_name, env_v, acc_v, rc, acc, idx_v
+                ));
+                self.stmts_buf.push(format!("{}}}\n", pad));
+                Ok((acc_v, acc_ty))
+            }
+            _ => Ok(("0".to_string(), "i64".to_string())),
+        }
+    }
+
+    // ── Closure Hoisting (Zero Dead Duplicates) ─────────────────────────
+
+    fn lower_closure(
+        &mut self,
+        expr: &Expr,
+        hint_param_tys: Option<Vec<String>>,
+        hint_ret_ty: Option<String>,
+    ) -> Result<usize, String> {
+        let (params, param_types, return_type, body) = match expr {
+            Expr::Closure { params, param_types, return_type, body, .. } => {
+                (params.clone(), param_types.clone(), return_type.clone(), body.clone())
+            }
+            Expr::Ident(v) => {
+                if let Some(&cid) = self.closure_vars.get(v) {
+                    return Ok(cid);
+                }
+                return Err(format!("Expected closure expression, got '{}'", v));
+            }
+            _ => return Err("Expected closure expression".to_string()),
+        };
+
+        let cid = self.next_closure_id;
+        self.next_closure_id += 1;
+
+        // Collect free variables captured from enclosing scope
+        let mut bound: HashSet<String> = params.iter().cloned().collect();
+        let mut free: Vec<String> = Vec::new();
+        collect_free_vars_stmts(&body, &mut bound, &mut free);
+        let mut captures: Vec<(String, String)> = Vec::new();
+        for fv in free {
+            if let Some(ty) = self.var_types.get(&fv) {
+                if !ty.starts_with("__closure_") {
+                    captures.push((fv, ty.clone()));
+                }
+            }
+        }
+
+        let mut resolved_params = Vec::new();
+        for (i, (pn, pt)) in param_types.iter().enumerate() {
+            let pty = if !pt.is_empty() {
+                pt.clone()
+            } else if let Some(ref hints) = hint_param_tys {
+                hints.get(i).cloned().unwrap_or_else(|| "i64".to_string())
+            } else {
+                "i64".to_string()
+            };
+            resolved_params.push((pn.clone(), pty));
+        }
+
+        let ret_ty = return_type
+            .clone()
+            .or(hint_ret_ty)
+            .unwrap_or_else(|| "i64".to_string());
+
+        // Save outer function state and lower closure body cleanly
+        let saved_fn_name = std::mem::replace(&mut self.cur_fn_name, format!("__ail_closure_{}", cid));
+        let saved_ret_ty = std::mem::replace(&mut self.cur_fn_ret_ty, ret_ty.clone());
+        let saved_posts = std::mem::take(&mut self.cur_fn_post_conds);
+        let saved_types = std::mem::take(&mut self.var_types);
+        let saved_cnames = std::mem::take(&mut self.var_c_names);
+        let saved_closures = std::mem::take(&mut self.closure_vars);
+        let saved_scopes = std::mem::take(&mut self.scopes);
+        let saved_loops = std::mem::take(&mut self.loop_scope_depths);
+        let saved_buf = std::mem::take(&mut self.stmts_buf);
+        let saved_indent = self.indent;
+
+        self.indent = 1;
+        self.scopes.push(Vec::new());
+        for (cn, cty) in &captures {
+            self.var_types.insert(cn.clone(), cty.clone());
+            self.var_c_names.insert(cn.clone(), c_var_name(cn));
+        }
+        for (pn, pty) in &resolved_params {
+            self.var_types.insert(pn.clone(), pty.clone());
+            self.var_c_names.insert(pn.clone(), c_var_name(pn));
+        }
+
+        let mut body_code = String::new();
+        let n_st = body.len();
+        let is_void = ret_ty == "void";
+        for (si, st) in body.iter().enumerate() {
+            if si + 1 == n_st && !is_void {
+                if let Stmt::Expr(e) = st {
+                    self.emit_return_stmt(Some(e), &mut body_code)?;
+                    continue;
+                }
+            }
+            self.emit_stmt(st, &mut body_code)?;
+        }
+
+        // Restore outer function state
+        self.cur_fn_name = saved_fn_name;
+        self.cur_fn_ret_ty = saved_ret_ty;
+        self.cur_fn_post_conds = saved_posts;
+        self.var_types = saved_types;
+        self.var_c_names = saved_cnames;
+        self.closure_vars = saved_closures;
+        self.scopes = saved_scopes;
+        self.loop_scope_depths = saved_loops;
+        self.stmts_buf = saved_buf;
+        self.indent = saved_indent;
+
+        // Reserve slot so `cid - 1` always indexes this closure even if nested closures ran inside
+        while self.closures.len() < cid {
+            self.closures.push(ClosureInfo {
+                env_struct: String::new(),
+                fn_name: String::new(),
+                captures: Vec::new(),
+                params: Vec::new(),
+                ret_ty: String::new(),
+                body_code: String::new(),
+            });
+        }
+        self.closures[cid - 1] = ClosureInfo {
+            env_struct: format!("__ail_env_{}", cid),
+            fn_name: format!("__ail_closure_{}", cid),
+            captures,
+            params: resolved_params,
+            ret_ty,
+            body_code,
+        };
+        Ok(cid)
+    }
+
+    // ── @diff Forward-Mode Dual-Number AD ───────────────────────────────
+
+    fn emit_diff_derivatives(&mut self, f: &FnDecl) -> Result<(Vec<String>, Vec<String>), String> {
+        let mut protos = Vec::new();
+        let mut bodies = Vec::new();
+        let n = f.param_types.len();
+        let params_sig: Vec<String> = f
+            .param_types
+            .iter()
+            .map(|(pn, _)| format!("double {}", c_var_name(pn)))
+            .collect();
+
+        for target_idx in 0..n {
+            let mut fn_names = vec![format!("__ail_fn_{}_d{}", f.name, target_idx)];
+            if n == 1 && target_idx == 0 {
+                fn_names.push(format!("__ail_fn_{}_grad", f.name));
+            }
+            for c_nm in fn_names {
+                let proto = format!("double {}({})", c_nm, params_sig.join(", "));
+                let mut b = String::new();
+                b.push_str(&proto);
+                b.push_str(" {\n");
+                for (i, (pn, _)) in f.param_types.iter().enumerate() {
+                    let seed = if i == target_idx { "1.0" } else { "0.0" };
+                    b.push_str(&format!(
+                        "    __ail_dual __d_{} = {{ {}, {} }};\n",
+                        c_var_name(pn),
+                        c_var_name(pn),
+                        seed
+                    ));
+                    b.push_str(&format!("    (void)__d_{};\n", c_var_name(pn)));
+                }
+                for st in &f.body {
+                    emit_dual_stmt(st, &mut b, 1);
+                }
+                b.push_str("    return 0.0;\n");
+                b.push_str("}\n");
+                protos.push(proto);
+                bodies.push(b);
+            }
+        }
+        Ok((protos, bodies))
+    }
+}
+
+// ── Free-Variable Analysis & Dual-Number Lowering Helpers ───────────────
+
+fn collect_free_vars_stmts(stmts: &[Stmt], bound: &mut HashSet<String>, free: &mut Vec<String>) {
+    for s in stmts {
+        match s {
+            Stmt::Let { name, value, .. } => {
+                collect_free_vars_expr(value, bound, free);
+                bound.insert(name.clone());
+            }
+            Stmt::Assign { target, value, .. } => {
+                if !bound.contains(target) && !free.contains(target) {
+                    free.push(target.clone());
+                }
+                collect_free_vars_expr(value, bound, free);
+            }
+            Stmt::Return { value: Some(v), .. } | Stmt::Expr(v) => {
+                collect_free_vars_expr(v, bound, free);
+            }
+            Stmt::If { cond, then_body, else_body } => {
+                collect_free_vars_expr(cond, bound, free);
+                let mut b1 = bound.clone();
+                collect_free_vars_stmts(then_body, &mut b1, free);
+                let mut b2 = bound.clone();
+                collect_free_vars_stmts(else_body, &mut b2, free);
+            }
+            Stmt::While { cond, body } => {
+                collect_free_vars_expr(cond, bound, free);
+                let mut b1 = bound.clone();
+                collect_free_vars_stmts(body, &mut b1, free);
+            }
+            Stmt::For { var, start, end, body, .. } => {
+                collect_free_vars_expr(start, bound, free);
+                collect_free_vars_expr(end, bound, free);
+                let mut b1 = bound.clone();
+                b1.insert(var.clone());
+                collect_free_vars_stmts(body, &mut b1, free);
+            }
+            Stmt::Loop { body } | Stmt::Spawn { body } => {
+                let mut b1 = bound.clone();
+                collect_free_vars_stmts(body, &mut b1, free);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_free_vars_expr(e: &Expr, bound: &HashSet<String>, free: &mut Vec<String>) {
+    match e {
+        Expr::Ident(n) => {
+            if !bound.contains(n) && !free.contains(n) {
+                free.push(n.clone());
+            }
+        }
+        Expr::Unary { operand, .. } | Expr::Try(operand) => collect_free_vars_expr(operand, bound, free),
+        Expr::Binary { left, right, .. } => {
+            collect_free_vars_expr(left, bound, free);
+            collect_free_vars_expr(right, bound, free);
+        }
+        Expr::Call { callee, args, .. } => {
+            collect_free_vars_expr(callee, bound, free);
+            for a in args {
+                collect_free_vars_expr(a, bound, free);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_free_vars_expr(receiver, bound, free);
+            for a in args {
+                collect_free_vars_expr(a, bound, free);
+            }
+        }
+        Expr::Field { object, .. } => collect_free_vars_expr(object, bound, free),
+        Expr::Index { object, index } => {
+            collect_free_vars_expr(object, bound, free);
+            collect_free_vars_expr(index, bound, free);
+        }
+        Expr::IfExpr { cond, then_e, else_e } => {
+            collect_free_vars_expr(cond, bound, free);
+            collect_free_vars_expr(then_e, bound, free);
+            collect_free_vars_expr(else_e, bound, free);
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_free_vars_expr(v, bound, free);
+            }
+        }
+        Expr::ArrayLit(es) | Expr::TupleLit(es) => {
+            for x in es {
+                collect_free_vars_expr(x, bound, free);
+            }
+        }
+        Expr::Closure { params, body, .. } => {
+            let mut b1 = bound.clone();
+            for p in params {
+                b1.insert(p.clone());
+            }
+            collect_free_vars_stmts(body, &mut b1, free);
+        }
+        _ => {}
+    }
+}
+
+fn expr_summary(e: &Expr) -> String {
+    match e {
+        Expr::Int(s) | Expr::Float(s) | Expr::Ident(s) => s.clone(),
+        Expr::Bool(b) => b.to_string(),
+        Expr::Binary { op, left, right } => {
+            format!("{} {} {}", expr_summary(left), op, expr_summary(right))
+        }
+        Expr::Unary { op, operand } => format!("{}{}", op, expr_summary(operand)),
+        _ => "contract".to_string(),
+    }
+}
+
+const DUAL_RUNTIME_C: &str = r#"typedef struct { double val; double der; } __ail_dual;
+static inline double __ail_grad_scalar_fd(double (*f)(double), double x) { double h = 1e-6; return (f(x + h) - f(x - h)) / (2.0 * h); }
+static inline __ail_dual __d_const(double v) { __ail_dual r = { v, 0.0 }; return r; }
+static inline __ail_dual __d_add(__ail_dual a, __ail_dual b) { __ail_dual r = { a.val + b.val, a.der + b.der }; return r; }
+static inline __ail_dual __d_sub(__ail_dual a, __ail_dual b) { __ail_dual r = { a.val - b.val, a.der - b.der }; return r; }
+static inline __ail_dual __d_neg(__ail_dual a) { __ail_dual r = { -a.val, -a.der }; return r; }
+static inline __ail_dual __d_mul(__ail_dual a, __ail_dual b) { __ail_dual r = { a.val * b.val, a.der * b.val + a.val * b.der }; return r; }
+static inline __ail_dual __d_div(__ail_dual a, __ail_dual b) { __ail_dual r = { a.val / b.val, (a.der * b.val - a.val * b.der) / (b.val * b.val) }; return r; }
+static inline __ail_dual __d_sin(__ail_dual a) { __ail_dual r = { sin(a.val), cos(a.val) * a.der }; return r; }
+static inline __ail_dual __d_cos(__ail_dual a) { __ail_dual r = { cos(a.val), -sin(a.val) * a.der }; return r; }
+static inline __ail_dual __d_exp(__ail_dual a) { double e = exp(a.val); __ail_dual r = { e, e * a.der }; return r; }
+static inline __ail_dual __d_log(__ail_dual a) { __ail_dual r = { log(a.val), a.der / a.val }; return r; }
+static inline __ail_dual __d_sqrt(__ail_dual a) { double s = sqrt(a.val); __ail_dual r = { s, a.der / (2.0 * s) }; return r; }
+static inline __ail_dual __d_tanh(__ail_dual a) { double t = tanh(a.val); __ail_dual r = { t, (1.0 - t * t) * a.der }; return r; }
+static inline __ail_dual __d_abs(__ail_dual a) { __ail_dual r = { fabs(a.val), (a.val >= 0.0 ? a.der : -a.der) }; return r; }
+static inline __ail_dual __d_pow(__ail_dual a, __ail_dual b) {
+    double v = pow(a.val, b.val);
+    double d = (b.der == 0.0)
+        ? (b.val * pow(a.val, b.val - 1.0) * a.der)
+        : (v * (b.der * log(a.val) + b.val * a.der / a.val));
+    __ail_dual r = { v, d };
+    return r;
+}
+"#;
+
+fn emit_dual_expr(e: &Expr) -> String {
+    match e {
+        Expr::Float(s) => format!("__d_const({})", s),
+        Expr::Int(s) => format!("__d_const((double){})", s),
+        Expr::Ident(n) => format!("__d_{}", c_var_name(n)),
+        Expr::Unary { op, operand } if op == "-" => format!("__d_neg({})", emit_dual_expr(operand)),
+        Expr::Binary { op, left, right } => {
+            let l = emit_dual_expr(left);
+            let r = emit_dual_expr(right);
+            match op.as_str() {
+                "+" => format!("__d_add({}, {})", l, r),
+                "-" => format!("__d_sub({}, {})", l, r),
+                "*" => format!("__d_mul({}, {})", l, r),
+                "/" => format!("__d_div({}, {})", l, r),
+                _ => format!("__d_const((({}) {} ({})) ? 1.0 : 0.0)", format!("({}).val", l), op, format!("({}).val", r)),
+            }
+        }
+        Expr::Call { callee, args, .. } => {
+            if let Expr::Ident(fn_nm) = callee.as_ref() {
+                match fn_nm.as_str() {
+                    "sin" => return format!("__d_sin({})", emit_dual_expr(&args[0])),
+                    "cos" => return format!("__d_cos({})", emit_dual_expr(&args[0])),
+                    "exp" => return format!("__d_exp({})", emit_dual_expr(&args[0])),
+                    "log" => return format!("__d_log({})", emit_dual_expr(&args[0])),
+                    "sqrt" => return format!("__d_sqrt({})", emit_dual_expr(&args[0])),
+                    "tanh" => return format!("__d_tanh({})", emit_dual_expr(&args[0])),
+                    "abs" | "fabs" => return format!("__d_abs({})", emit_dual_expr(&args[0])),
+                    "pow" => return format!("__d_pow({}, {})", emit_dual_expr(&args[0]), emit_dual_expr(&args[1])),
+                    _ => {}
+                }
+            }
+            "__d_const(0.0)".to_string()
+        }
+        Expr::IfExpr { cond, then_e, else_e } => {
+            format!(
+                "(({}) ? ({}) : ({}))",
+                emit_dual_cond(cond),
+                emit_dual_expr(then_e),
+                emit_dual_expr(else_e)
+            )
+        }
+        _ => "__d_const(0.0)".to_string(),
+    }
+}
+
+fn emit_dual_cond(e: &Expr) -> String {
+    match e {
+        Expr::Binary { op, left, right } => {
+            if matches!(op.as_str(), "&&" | "||" | "and" | "or") {
+                let cop = if op == "and" { "&&" } else if op == "or" { "||" } else { op.as_str() };
+                format!("(({}) {} ({}))", emit_dual_cond(left), cop, emit_dual_cond(right))
+            } else {
+                format!("(({}).val {} ({}).val)", emit_dual_expr(left), op, emit_dual_expr(right))
+            }
+        }
+        _ => format!("(({}).val != 0.0)", emit_dual_expr(e)),
+    }
+}
+
+fn emit_dual_stmt(st: &Stmt, out: &mut String, indent: usize) {
+    let pad = "    ".repeat(indent);
+    match st {
+        Stmt::Let { name, value, .. } => {
+            let cv = c_var_name(name);
+            out.push_str(&format!("{}__ail_dual __d_{} = {};\n", pad, cv, emit_dual_expr(value)));
+            out.push_str(&format!("{}(void)__d_{};\n", pad, cv));
+        }
+        Stmt::Assign { target, op, value, .. } => {
+            let cv = c_var_name(target);
+            let rhs = emit_dual_expr(value);
+            let expr = match op.as_str() {
+                "+=" => format!("__d_add(__d_{}, {})", cv, rhs),
+                "-=" => format!("__d_sub(__d_{}, {})", cv, rhs),
+                "*=" => format!("__d_mul(__d_{}, {})", cv, rhs),
+                "/=" => format!("__d_div(__d_{}, {})", cv, rhs),
+                _ => rhs,
+            };
+            out.push_str(&format!("{}__d_{} = {};\n", pad, cv, expr));
+        }
+        Stmt::Return { value: Some(v), .. } | Stmt::Expr(v) => {
+            out.push_str(&format!("{}return ({}).der;\n", pad, emit_dual_expr(v)));
+        }
+        Stmt::If { cond, then_body, else_body } => {
+            out.push_str(&format!("{}if ({}) {{\n", pad, emit_dual_cond(cond)));
+            for s in then_body {
+                emit_dual_stmt(s, out, indent + 1);
+            }
+            if !else_body.is_empty() {
+                out.push_str(&format!("{}}} else {{\n", pad));
+                for s in else_body {
+                    emit_dual_stmt(s, out, indent + 1);
+                }
+            }
+            out.push_str(&format!("{}}}\n", pad));
+        }
+        Stmt::For { var, start, end, inclusive, body } => {
+            let cv = c_var_name(var);
+            let cmp = if *inclusive { "<=" } else { "<" };
+            out.push_str(&format!(
+                "{}for (int64_t __fi_{} = (int64_t)({}).val; __fi_{} {} (int64_t)({}).val; __fi_{}++) {{\n",
+                pad,
+                cv,
+                emit_dual_expr(start),
+                cv,
+                cmp,
+                emit_dual_expr(end),
+                cv
+            ));
+            out.push_str(&format!("{}    __ail_dual __d_{} = __d_const((double)__fi_{}); (void)__d_{};\n", pad, cv, cv, cv));
+            for s in body {
+                emit_dual_stmt(s, out, indent + 1);
+            }
+            out.push_str(&format!("{}}}\n", pad));
+        }
+        _ => {}
+    }
+}

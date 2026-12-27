@@ -1,0 +1,171 @@
+{
+  "version": "3.1.0",
+  "methodology": "non-tautological native-format machine-actionable criteria (6 objective checks per compiler)",
+  "llm_token_cost_verification": "UNVERIFIED \u2014 no live LLM API key available in sandbox; no synthetic token counts claimed.",
+  "compilers": [
+    {
+      "compiler": "AIL v3.1.0",
+      "native_format": "ail check --json",
+      "check_ms": 91.16,
+      "criteria": {
+        "structured_json": true,
+        "error_code_or_category": true,
+        "exact_line_col_span": true,
+        "expected_vs_actual": true,
+        "repair_hint": true,
+        "machine_applicable_fix": false
+      },
+      "score": 5,
+      "raw_sample": "Type mismatch in let binding 'x': expected i64, found str"
+    },
+    {
+      "compiler": "Rust 1.63",
+      "native_format": "rustc --error-format=json",
+      "check_ms": 55.13,
+      "criteria": {
+        "structured_json": true,
+        "error_code_or_category": true,
+        "exact_line_col_span": true,
+        "expected_vs_actual": true,
+        "repair_hint": false,
+        "machine_applicable_fix": false
+      },
+      "score": 4,
+      "raw_sample": "mismatched types"
+    },
+    {
+      "compiler": "GCC 12.2",
+      "native_format": "gcc -fdiagnostics-format=json",
+      "check_ms": 9.17,
+      "criteria": {
+        "structured_json": true,
+        "error_code_or_category": true,
+        "exact_line_col_span": true,
+        "expected_vs_actual": true,
+        "repair_hint": false,
+        "machine_applicable_fix": false
+      },
+      "score": 4,
+      "raw_sample": "initialization of \u2018int64_t\u2019 {aka \u2018long int\u2019} from \u2018char *\u2019 makes integer from pointer without a cast"
+    },
+    {
+      "compiler": "Clang 14.0",
+      "native_format": "stderr text (caret + [-W...])",
+      "check_ms": 49.62,
+      "criteria": {
+        "structured_json": false,
+        "error_code_or_category": true,
+        "exact_line_col_span": true,
+        "expected_vs_actual": true,
+        "repair_hint": false,
+        "machine_applicable_fix": false
+      },
+      "score": 3,
+      "raw_sample": "/tmp/agent_v31__7494b7c/err.c:3:13: error: incompatible pointer to integer conversion initializing 'int64_t' (aka 'long') with an expression of type 'char[6]' [-Werror,-Wint-conversion]"
+    },
+    {
+      "compiler": "Python 3.11",
+      "native_format": "stderr traceback",
+      "check_ms": 11.83,
+      "criteria": {
+        "structured_json": false,
+        "error_code_or_category": true,
+        "exact_line_col_span": true,
+        "expected_vs_actual": true,
+        "repair_hint": false,
+        "machine_applicable_fix": false
+      },
+      "score": 3,
+      "raw_sample": "TypeError: unsupported operand type(s) for +: 'int' and 'str'"
+    },
+    {
+      "compiler": "Node.js 18",
+      "native_format": "stderr stack trace",
+      "check_ms": 146.05,
+      "criteria": {
+        "structured_json": false,
+        "error_code_or_category": true,
+        "exact_line_col_span": true,
+        "expected_vs_actual": true,
+        "repair_hint": false,
+        "machine_applicable_fix": false
+      },
+      "score": 3,
+      "raw_sample": "TypeError: Cannot read properties of null (reading 'length')"
+    }
+  ],
+  "ail_fix_cases": [
+    {
+      "name": "1_immutable_assign_E0403",
+      "fixed_ok": true,
+      "fixes_applied": [
+        {
+          "code": "E0403",
+          "action": "Added `mut` to binding `x`"
+        }
+      ],
+      "idempotent": true,
+      "diff": "--- a/1_immutable_assign_E0403.ail\n+++ b/1_immutable_assign_E0403.ail\n@@ -1,5 +1,5 @@\n fn main() -> i64 {\n-    let x = 10;\n+    let mut x = 10;\n     x = 20;\n     return x;\n }\n"
+    },
+    {
+      "name": "2_immutable_mut_borrow_E0403",
+      "fixed_ok": true,
+      "fixes_applied": [
+        {
+          "code": "E0403",
+          "action": "Added `mut` to binding `x`"
+        }
+      ],
+      "idempotent": true,
+      "diff": "--- a/2_immutable_mut_borrow_E0403.ail\n+++ b/2_immutable_mut_borrow_E0403.ail\n@@ -1,5 +1,5 @@\n fn main() -> i64 {\n-    let x = 10;\n+    let mut x = 10;\n     let r = &mut x;\n     return 0;\n }\n"
+    },
+    {
+      "name": "3_use_after_move_E0401",
+      "fixed_ok": true,
+      "fixes_applied": [
+        {
+          "code": "E0401",
+          "action": "Inserted `.clone()` on move of `a`"
+        }
+      ],
+      "idempotent": true,
+      "diff": "--- a/3_use_after_move_E0401.ail\n+++ b/3_use_after_move_E0401.ail\n@@ -1,6 +1,6 @@\n struct BoxVal { v: i64 }\n fn main() -> i64 {\n     let a = BoxVal { v: 1 };\n-    let b = a;\n+    let b = a.clone();\n     return a.v;\n }\n"
+    },
+    {
+      "name": "4_missing_stdlib_import_core_E0202",
+      "fixed_ok": true,
+      "fixes_applied": [
+        {
+          "code": "E0202",
+          "action": "Added missing import `use std::core;` for `clamp_i64`"
+        }
+      ],
+      "idempotent": true,
+      "diff": "--- a/4_missing_stdlib_import_core_E0202.ail\n+++ b/4_missing_stdlib_import_core_E0202.ail\n@@ -1,3 +1,4 @@\n+use std::core;\n fn main() -> i64 {\n     return clamp_i64(42, 0, 10);\n }\n"
+    },
+    {
+      "name": "5_missing_stdlib_import_math_E0202",
+      "fixed_ok": true,
+      "fixes_applied": [
+        {
+          "code": "E0202",
+          "action": "Added missing import `use std::math;` for `relu_f64`"
+        }
+      ],
+      "idempotent": true,
+      "diff": "--- a/5_missing_stdlib_import_math_E0202.ail\n+++ b/5_missing_stdlib_import_math_E0202.ail\n@@ -1,3 +1,4 @@\n+use std::math;\n fn main() -> i64 {\n     let y = relu_f64(-3.0);\n     return (y as i64);\n"
+    },
+    {
+      "name": "6_missing_semicolon_E0002",
+      "fixed_ok": true,
+      "fixes_applied": [
+        {
+          "code": "E0002",
+          "action": "Inserted missing `;` on line 2"
+        }
+      ],
+      "idempotent": true,
+      "diff": "--- a/6_missing_semicolon_E0002.ail\n+++ b/6_missing_semicolon_E0002.ail\n@@ -1,4 +1,4 @@\n fn main() -> i64 {\n-    let x = 10\n+    let x = 10;\n     return x;\n }\n"
+    }
+  ]
+}

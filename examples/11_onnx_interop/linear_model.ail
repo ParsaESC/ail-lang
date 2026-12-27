@@ -1,0 +1,18 @@
+/// AIL native linear inference: y = x @ W + b (W=[2,2], b=[1,2]).
+pub extern "C" fn ail_linear_forward(x0: f64, x1: f64) -> f64 {
+    let mut x: Tensor<f64, [1, 2]> = tensor_zeros(1, 2);
+    tensor_set(x, 0, 0, x0);
+    tensor_set(x, 0, 1, x1);
+
+    let mut w: Tensor<f64, [2, 2]> = tensor_zeros(2, 2);
+    tensor_set(w, 0, 0, 0.5);  tensor_set(w, 0, 1, -0.25);
+    tensor_set(w, 1, 0, 1.5);  tensor_set(w, 1, 1, 2.0);
+
+    let y: Tensor<f64, [1, 2]> = x @ w;
+    let out0 = tensor_get(y, 0, 0) + 0.1;
+    let out1 = tensor_get(y, 0, 1) + 0.2;
+    tensor_free(x);
+    tensor_free(w);
+    tensor_free(y);
+    return out0 + out1;
+}

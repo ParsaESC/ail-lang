@@ -1,0 +1,60 @@
+/// AIL v2.0.0 AI-Native Stack Example:
+/// Demonstrates Scaled Dot-Product Attention, LoRA, MoE Top-1, Safetensors I/O,
+/// GGUF header serialization, first-class calculus (grad/jvp/hessian), and MIR kernel fusion.
+
+fn cubic(x: f64) -> f64 {
+    return x * x * x;
+}
+
+fn main() -> i64 {
+    // 1. First-class calculus: d/dx(x^3) at x=2 is 12; d2/dx2(x^3) at x=2 is 12
+    let g = grad_scalar(cubic, 2.0);
+    let j = jvp_scalar(cubic, 2.0, 3.0);
+    let h = hessian_scalar(cubic, 2.0);
+    assert_near(g, 12.0, 1e-4);
+    assert_near(j, 36.0, 1e-4);
+    assert_near(h, 12.0, 1e-2);
+
+    // 2. Scaled Dot-Product Attention (seq=4, dim=8)
+    let q = tensor_randn(4, 8, 11);
+    let k = tensor_randn(4, 8, 22);
+    let v = tensor_randn(4, 8, 33);
+    let attn = scaled_dot_product_attention(q, k, v);
+    assert(tensor_sum(attn) != 0.0, "attention output non-zero");
+
+    // 3. LoRA adapter forward: y = x@W + alpha*(x@A@B)
+    let x = tensor_randn(4, 8, 44);
+    let w = tensor_randn(8, 8, 55);
+    let a = tensor_randn(8, 2, 66);
+    let b = tensor_randn(2, 8, 77);
+    let lora_y = lora_forward(x, w, a, b, 0.5);
+    assert(tensor_sum(lora_y) != 0.0, "lora output non-zero");
+
+    // 4. Top-1 Mixture-of-Experts routing
+    let x_moe = tensor_randn(4, 8, 44);
+    let gate = tensor_randn(8, 2, 88);
+    let e0 = tensor_randn(8, 8, 99);
+    let e1 = tensor_randn(8, 8, 101);
+    let moe_y = moe_top1_forward(x_moe, gate, e0, e1);
+    assert(tensor_sum(moe_y) != 0.0, "moe output non-zero");
+
+    // 5. MIR TensorFusionPass: tensor_add(tensor_mul(a, b), c) -> fused single-pass kernel
+    let t1 = tensor_fill(2, 2, 2.0);
+    let t2 = tensor_fill(2, 2, 3.0);
+    let t3 = tensor_fill(2, 2, 1.0);
+    let fused = tensor_add(tensor_mul(t1, t2), t3);
+    assert_near(tensor_sum(fused), 28.0, 1e-6);
+
+    // 6. Native Safetensors round-trip & GGUF magic header
+    let w_save = tensor_fill(2, 2, 2.0);
+    let saved = safetensors_save("/tmp/ail_v2_test.safetensors", "weight", w_save);
+    assert(saved, "safetensors save ok");
+    let loaded = safetensors_load("/tmp/ail_v2_test.safetensors");
+    assert_near(tensor_sum(loaded), 8.0, 1e-6);
+
+    assert(gguf_save_header("/tmp/ail_v2_test.gguf", "llama", 32), "gguf save ok");
+    assert(gguf_verify_magic("/tmp/ail_v2_test.gguf"), "gguf magic valid");
+
+    println("AIL v2.0.0 AI-native stack verified!");
+    return 0;
+}

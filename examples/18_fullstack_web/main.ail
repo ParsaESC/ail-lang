@@ -1,0 +1,24 @@
+/// Example 18: Fullstack Web + WASM SPA (v3.1.0)
+use std::core;
+use std::net;
+use std::serde;
+
+pub struct ApiEndpoint { method_id: i64, status: i64, payload_bytes: i64 }
+pub struct ClientState { route_id: i64, hydrated: bool }
+
+pub fn handle_api(ep: &ApiEndpoint) -> HttpResponseMeta {
+    return http_meta_new(ep.status, ep.payload_bytes, true);
+}
+pub fn hydrate_client(route: i64) -> ClientState { return ClientState { route_id: route, hydrated: true }; }
+
+fn main() -> i64 {
+    let ep = ApiEndpoint { method_id: 1, status: 200, payload_bytes: 512 };
+    let resp = handle_api(&ep);
+    let st = hydrate_client(3);
+    let hdr = serde_header_new(1, 1, ep.payload_bytes);
+    assert(http_is_success(&resp), "HTTP 200 OK");
+    assert(serde_is_json(&hdr), "JSON payload");
+    assert(st.hydrated, "SPA hydrated");
+    println("Example 18 (Fullstack Web): API router, JSON framing & SPA hydration verified");
+    return 0;
+}

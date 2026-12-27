@@ -1,0 +1,27 @@
+[
+  {
+    "case": "immut",
+    "returncode": 1,
+    "raw_output": "{\n  \"schema_version\": \"2.0.0\",\n  \"ok\": false,\n  \"error_count\": 1,\n  \"diagnostics\": [\n    {\n      \"schema_version\": \"2.0.0\",\n      \"code\": \"E0403\",\n      \"severity\": \"error\",\n      \"message\": \"Cannot assign to immutable variable 'x'\",\n      \"span\": {\n        \"file\": \"/tmp/ail_agent_v3_rayl62v1/d_ail_immut.ail\",\n        \"line\": 1,\n        \"col\": 31,\n        \"end_line\": 1,\n        \"end_col\": 32\n      },\n      \"root_cause\": \"Cannot assign to immutable variable 'x'\",\n      \"expected\": null,\n      \"actual\": null,\n      \"hint\": \"Declare with `let mut x` to allow mutation\",\n      \"repair_hint\": \"Declare with `let mut x` to allow mutation\",\n      \"suggested_fixes\": []\n    }\n  ],\n  \"file\": \"/tmp/ail_agent_v3_rayl62v1/d_ail_immut.ail\",\n  \"check_ms\": 0.278\n}"
+  },
+  {
+    "case": "semi",
+    "returncode": 1,
+    "raw_output": "{\n  \"schema_version\": \"2.0.0\",\n  \"ok\": false,\n  \"error_count\": 1,\n  \"diagnostics\": [\n    {\n      \"schema_version\": \"2.0.0\",\n      \"code\": \"E0002\",\n      \"severity\": \"error\",\n      \"message\": \"Expected SEMI, found RETURN ('return')\",\n      \"span\": {\n        \"file\": \"/tmp/ail_agent_v3_rayl62v1/d_ail_semi.ail\",\n        \"line\": 2,\n        \"col\": 2,\n        \"end_line\": 2,\n        \"end_col\": 8\n      },\n      \"root_cause\": \"Expected SEMI, found RETURN ('return')\",\n      \"expected\": null,\n      \"actual\": null,\n      \"hint\": null,\n      \"repair_hint\": \"The parser encountered an unexpected token that violates AIL's unambiguous grammar.\",\n      \"suggested_fixes\": []\n    }\n  ],\n  \"file\": \"/tmp/ail_agent_v3_rayl62v1/d_ail_semi.ail\",\n  \"check_ms\": 0.196\n}"
+  },
+  {
+    "case": "type",
+    "returncode": 1,
+    "raw_output": "{\n  \"schema_version\": \"2.0.0\",\n  \"ok\": false,\n  \"error_count\": 1,\n  \"diagnostics\": [\n    {\n      \"schema_version\": \"2.0.0\",\n      \"code\": \"E0201\",\n      \"severity\": \"error\",\n      \"message\": \"Type mismatch in let binding 'x': expected i64, found str\",\n      \"span\": {\n        \"file\": \"/tmp/ail_agent_v3_rayl62v1/d_ail_type.ail\",\n        \"line\": 1,\n        \"col\": 20,\n        \"end_line\": 1,\n        \"end_col\": 23\n      },\n      \"root_cause\": \"Type mismatch in let binding 'x': expected i64, found str\",\n      \"expected\": null,\n      \"actual\": null,\n      \"hint\": null,\n      \"repair_hint\": \"An expression's inferred type does not match the expected type (AIL forbids silent implicit coercions).\",\n      \"suggested_fixes\": []\n    }\n  ],\n  \"file\": \"/tmp/ail_agent_v3_rayl62v1/d_ail_type.ail\",\n  \"check_m"
+  },
+  {
+    "case": "undef",
+    "returncode": 1,
+    "raw_output": "{\n  \"schema_version\": \"2.0.0\",\n  \"ok\": false,\n  \"error_count\": 1,\n  \"diagnostics\": [\n    {\n      \"schema_version\": \"2.0.0\",\n      \"code\": \"E0202\",\n      \"severity\": \"error\",\n      \"message\": \"Undefined identifier 'nope'\",\n      \"span\": {\n        \"file\": \"/tmp/ail_agent_v3_rayl62v1/d_ail_undef.ail\",\n        \"line\": 1,\n        \"col\": 27,\n        \"end_line\": 1,\n        \"end_col\": 31\n      },\n      \"root_cause\": \"Undefined identifier 'nope'\",\n      \"expected\": null,\n      \"actual\": null,\n      \"hint\": null,\n      \"repair_hint\": \"A variable, struct, or function was referenced without being declared or imported.\",\n      \"suggested_fixes\": []\n    }\n  ],\n  \"file\": \"/tmp/ail_agent_v3_rayl62v1/d_ail_undef.ail\",\n  \"check_ms\": 0.221\n}"
+  },
+  {
+    "case": "arity",
+    "returncode": 1,
+    "raw_output": "{\n  \"schema_version\": \"2.0.0\",\n  \"ok\": false,\n  \"error_count\": 1,\n  \"diagnostics\": [\n    {\n      \"schema_version\": \"2.0.0\",\n      \"code\": \"E0203\",\n      \"severity\": \"error\",\n      \"message\": \"Function 'f' expects 2 args, got 1\",\n      \"span\": {\n        \"file\": \"/tmp/ail_agent_v3_rayl62v1/d_ail_arity.ail\",\n        \"line\": 2,\n        \"col\": 27,\n        \"end_line\": 2,\n        \"end_col\": 28\n      },\n      \"root_cause\": \"Function 'f' expects 2 args, got 1\",\n      \"expected\": null,\n      \"actual\": null,\n      \"hint\": null,\n      \"repair_hint\": \"A function call passed a different number of arguments than the function signature requires.\",\n      \"suggested_fixes\": []\n    }\n  ],\n  \"file\": \"/tmp/ail_agent_v3_rayl62v1/d_ail_arity.ail\",\n  \"check_ms\": 0.317\n}"
+  }
+]

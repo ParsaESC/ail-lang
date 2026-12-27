@@ -1,0 +1,5 @@
+[package]
+name = "ail_ml"
+version = "3.1.0"
+edition = "2026"
+description = "Pure-AIL Deep Learning & Training Framework (Autodiff, Layers, Optimizers, DataLoader, KV Cache)"

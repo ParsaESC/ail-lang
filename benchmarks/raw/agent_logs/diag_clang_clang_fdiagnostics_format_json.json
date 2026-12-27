@@ -1,0 +1,27 @@
+[
+  {
+    "case": "const",
+    "returncode": 1,
+    "raw_output": "error: invalid value 'json' in '-fdiagnostics-format json'"
+  },
+  {
+    "case": "semi",
+    "returncode": 1,
+    "raw_output": "error: invalid value 'json' in '-fdiagnostics-format json'"
+  },
+  {
+    "case": "type",
+    "returncode": 1,
+    "raw_output": "error: invalid value 'json' in '-fdiagnostics-format json'"
+  },
+  {
+    "case": "undef",
+    "returncode": 1,
+    "raw_output": "error: invalid value 'json' in '-fdiagnostics-format json'"
+  },
+  {
+    "case": "arity",
+    "returncode": 1,
+    "raw_output": "error: invalid value 'json' in '-fdiagnostics-format json'"
+  }
+]

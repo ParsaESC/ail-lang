@@ -1,0 +1,84 @@
+use std::nn;
+use std::autodiff;
+
+fn main() -> i64 {
+    // XOR dataset: X [4, 2], Y [4, 1]
+    let mut x_data: Tensor<f64, [4, 2]> = tensor_zeros(4, 2);
+    tensor_set(x_data, 0, 0, 0.0); tensor_set(x_data, 0, 1, 0.0);
+    tensor_set(x_data, 1, 0, 0.0); tensor_set(x_data, 1, 1, 1.0);
+    tensor_set(x_data, 2, 0, 1.0); tensor_set(x_data, 2, 1, 0.0);
+    tensor_set(x_data, 3, 0, 1.0); tensor_set(x_data, 3, 1, 1.0);
+
+    let mut y_data: Tensor<f64, [4, 1]> = tensor_zeros(4, 1);
+    tensor_set(y_data, 0, 0, 0.0);
+    tensor_set(y_data, 1, 0, 1.0);
+    tensor_set(y_data, 2, 0, 1.0);
+    tensor_set(y_data, 3, 0, 0.0);
+
+    let mut w1: Tensor<f64, [2, 8]> = tensor_randn(2, 8, 1337);
+    let mut b1: Tensor<f64, [1, 8]> = tensor_zeros(1, 8);
+    let mut w2: Tensor<f64, [8, 1]> = tensor_randn(8, 1, 4242);
+    let mut b2: Tensor<f64, [1, 1]> = tensor_zeros(1, 1);
+
+    let tape = new_tape();
+    let lr = 0.5;
+    let mut last_loss = 1.0;
+
+    for epoch in 0..800 {
+        tape_reset(tape);
+        let vx = ad_var(tape, tensor_clone(x_data), false);
+        let vy = ad_var(tape, tensor_clone(y_data), false);
+        let vw1 = ad_var(tape, tensor_clone(w1), true);
+        let vb1 = ad_var(tape, tensor_clone(b1), true);
+        let vw2 = ad_var(tape, tensor_clone(w2), true);
+        let vb2 = ad_var(tape, tensor_clone(b2), true);
+
+        let h = linear_tanh(tape, vx, vw1, vb1);
+        let pred = linear_sigmoid(tape, h, vw2, vb2);
+        let loss = ad_mse(tape, pred, vy);
+
+        ad_backward(tape, loss);
+        ad_sgd_step(tape, vw1, lr);
+        ad_sgd_step(tape, vb1, lr);
+        ad_sgd_step(tape, vw2, lr);
+        ad_sgd_step(tape, vb2, lr);
+
+        last_loss = ad_scalar(tape, loss);
+        tensor_free(w1); w1 = ad_value(tape, vw1);
+        tensor_free(b1); b1 = ad_value(tape, vb1);
+        tensor_free(w2); w2 = ad_value(tape, vw2);
+        tensor_free(b2); b2 = ad_value(tape, vb2);
+
+        if epoch == 0 {
+            print("epoch 0 loss: ");
+            println(last_loss);
+        }
+    }
+
+    print("final loss: ");
+    println(last_loss);
+    assert(last_loss < 0.01, "MLP should converge on XOR to loss < 0.01");
+
+    // Verify predictions
+    tape_reset(tape);
+    let vx = ad_var(tape, tensor_clone(x_data), false);
+    let vw1 = ad_var(tape, tensor_clone(w1), false);
+    let vb1 = ad_var(tape, tensor_clone(b1), false);
+    let vw2 = ad_var(tape, tensor_clone(w2), false);
+    let vb2 = ad_var(tape, tensor_clone(b2), false);
+    let h = linear_tanh(tape, vx, vw1, vb1);
+    let pred = linear_sigmoid(tape, h, vw2, vb2);
+    let preds = ad_value(tape, pred);
+    tensor_print(preds);
+
+    assert(tensor_get(preds, 0, 0) < 0.15, "XOR(0,0) ~ 0");
+    assert(tensor_get(preds, 1, 0) > 0.85, "XOR(0,1) ~ 1");
+    assert(tensor_get(preds, 2, 0) > 0.85, "XOR(1,0) ~ 1");
+    assert(tensor_get(preds, 3, 0) < 0.15, "XOR(1,1) ~ 0");
+
+    tensor_free(preds);
+    tensor_free(x_data); tensor_free(y_data);
+    tensor_free(w1); tensor_free(b1); tensor_free(w2); tensor_free(b2);
+    tape_free(tape);
+    return 0;
+}

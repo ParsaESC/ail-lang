@@ -1,0 +1,29 @@
+/// AIL Standard Library — std::test (v3.1.0)
+/// Structured unit test cases, suites, assertions, and summary counters.
+
+pub struct TestCaseMeta { case_id: i64, passed: bool, duration_us: i64 }
+pub struct TestSuiteStats { total: i64, passed: i64, failed: i64 }
+pub struct FloatTolerance { abs_tol: f64, rel_tol: f64 }
+
+pub fn check(cond: bool) -> i64 { assert(cond, "check failed"); return 0; }
+pub fn test_case_pass(id: i64, us: i64) -> TestCaseMeta { return TestCaseMeta { case_id: id, passed: true, duration_us: us }; }
+pub fn test_case_fail(id: i64, us: i64) -> TestCaseMeta { return TestCaseMeta { case_id: id, passed: false, duration_us: us }; }
+pub fn test_suite_new() -> TestSuiteStats { return TestSuiteStats { total: 0, passed: 0, failed: 0 }; }
+pub fn test_suite_record(s: &TestSuiteStats, ok: bool) -> TestSuiteStats {
+    if ok { return TestSuiteStats { total: s.total + 1, passed: s.passed + 1, failed: s.failed }; }
+    return TestSuiteStats { total: s.total + 1, passed: s.passed, failed: s.failed + 1 };
+}
+pub fn test_suite_all_passed(s: &TestSuiteStats) -> bool { return s.failed == 0 && s.total > 0; }
+pub fn test_suite_pass_rate_pct(s: &TestSuiteStats) -> i64 {
+    if s.total <= 0 { return 0; }
+    return (s.passed * 100) / s.total;
+}
+pub fn test_tol_default() -> FloatTolerance { return FloatTolerance { abs_tol: 0.000001, rel_tol: 0.0001 }; }
+pub fn test_approx_eq(a: f64, b: f64, tol: &FloatTolerance) -> bool {
+    let mut diff = a - b;
+    if diff < 0.0 { diff = -diff; }
+    return diff <= tol.abs_tol;
+}
+pub fn test_assert_eq_i64(a: i64, b: i64) -> i64 { assert_eq(a, b); return 0; }
+pub fn test_assert_gt_i64(a: i64, b: i64) -> i64 { assert(a > b, "gt check failed"); return 0; }
+pub fn test_assert_in_range(x: i64, lo: i64, hi: i64) -> i64 { assert(x >= lo && x <= hi, "range check failed"); return 0; }

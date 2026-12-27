@@ -1,0 +1,74 @@
+/// ail_testing v3.2.0 — Pure-AIL Unit Test Runner, PRNG Property-Based Generator & Assertions
+/// Classification: minimal-working (deterministic SplitMix/LCG PRNG + suite runner + summary reporting)
+
+use std::io;
+use std::test;
+
+pub struct TestRunner {
+    passed: i64,
+    failed: i64,
+    skipped: i64,
+}
+
+pub struct Prng {
+    state: i64,
+}
+
+pub fn prng_next(rng: &mut Prng) -> i64 {
+    // Portable 63-bit LCG (positive range)
+    rng.state = ((rng.state * 1103515245) + 12345) & 0x7FFFFFFF;
+    return rng.state;
+}
+
+pub fn prng_range(rng: &mut Prng, lo: i64, hi: i64) -> i64 {
+    if hi <= lo {
+        return lo;
+    }
+    let span = hi - lo;
+    return lo + (prng_next(rng) % span);
+}
+
+pub fn runner_record(r: &mut TestRunner, ok: bool) {
+    if ok {
+        r.passed += 1;
+    } else {
+        r.failed += 1;
+    }
+}
+
+pub fn runner_skip(r: &mut TestRunner) {
+    r.skipped += 1;
+}
+
+pub fn runner_exit_code(r: &TestRunner) -> i64 {
+    if r.failed > 0 {
+        return 1;
+    }
+    return 0;
+}
+
+fn main() -> i64 {
+    let mut runner = TestRunner { passed: 0, failed: 0, skipped: 0 };
+    let mut rng = Prng { state: 42 };
+
+    // Property test: addition commutativity across 100 generated pairs
+    let mut prop_ok = true;
+    for i in 0..100 {
+        let a = prng_range(&mut rng, -1000, 1000);
+        let b = prng_range(&mut rng, -1000, 1000);
+        if (a + b) != (b + a) {
+            prop_ok = false;
+        }
+    }
+    runner_record(&mut runner, prop_ok);
+    runner_record(&mut runner, prng_range(&mut rng, 10, 20) >= 10);
+    runner_skip(&mut runner);
+
+    assert_eq(runner.passed, 2);
+    assert_eq(runner.failed, 0);
+    assert_eq(runner.skipped, 1);
+    assert_eq(runner_exit_code(&runner), 0);
+
+    println("ail_testing: unit runner and 100-trial property checks passed");
+    return 0;
+}

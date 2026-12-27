@@ -1,0 +1,27 @@
+[
+  {
+    "case": "syntax",
+    "returncode": 1,
+    "raw_output": "File \"/tmp/ail_agent_v3_rayl62v1/d_py_syntax.py\", line 2\n    x = (1 + 2\n        ^\nSyntaxError: '(' was never closed"
+  },
+  {
+    "case": "indent",
+    "returncode": 1,
+    "raw_output": "File \"/tmp/ail_agent_v3_rayl62v1/d_py_indent.py\", line 2\n    x = 1\n    ^\nIndentationError: expected an indented block after function definition on line 1"
+  },
+  {
+    "case": "name",
+    "returncode": 1,
+    "raw_output": "Traceback (most recent call last):\n  File \"/tmp/ail_agent_v3_rayl62v1/d_py_name.py\", line 1, in <module>\n    print(nope)\n          ^^^^\nNameError: name 'nope' is not defined. Did you mean: 'None'?"
+  },
+  {
+    "case": "type",
+    "returncode": 1,
+    "raw_output": "Traceback (most recent call last):\n  File \"/tmp/ail_agent_v3_rayl62v1/d_py_type.py\", line 1, in <module>\n    print(1 + \"a\")\n          ~~^~~~~\nTypeError: unsupported operand type(s) for +: 'int' and 'str'"
+  },
+  {
+    "case": "arity",
+    "returncode": 1,
+    "raw_output": "Traceback (most recent call last):\n  File \"/tmp/ail_agent_v3_rayl62v1/d_py_arity.py\", line 2, in <module>\n    f(1)\nTypeError: f() missing 1 required positional argument: 'b'"
+  }
+]

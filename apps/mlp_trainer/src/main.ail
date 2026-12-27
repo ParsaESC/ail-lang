@@ -1,0 +1,153 @@
+// AIL v4.15.0 Dogfood App 3: Small Neural MLP Trainer with Reverse-Mode Tensor AD
+// Uses: ad_tape_new, ad_var, ad_matmul, ad_add, ad_tanh, ad_mse, ad_backward, ad_grad, ad_sgd_step
+
+fn eval_mlp_loss(x: &Tensor, y: &Tensor, w1: &Tensor, b1: &Tensor, w2: &Tensor, b2: &Tensor) -> f64 {
+    let tape = ad_tape_new();
+    let vx = ad_var(tape, x, false);
+    let vy = ad_var(tape, y, false);
+    let vw1 = ad_var(tape, w1, false);
+    let vb1 = ad_var(tape, b1, false);
+    let vw2 = ad_var(tape, w2, false);
+    let vb2 = ad_var(tape, b2, false);
+
+    let z1 = ad_add(tape, ad_matmul(tape, vx, vw1), vb1);
+    let h = ad_tanh(tape, z1);
+    let pred = ad_add(tape, ad_matmul(tape, h, vw2), vb2);
+    let loss = ad_mse(tape, pred, vy);
+    let val = ad_scalar(tape, loss);
+    ad_tape_free(tape);
+    return val;
+}
+
+fn check_fd_grad(x: &Tensor, y: &Tensor, w1: &Tensor, b1: &Tensor, w2: &Tensor, b2: &Tensor) -> f64 {
+    // Analytical reverse-mode gradient for W1
+    let tape = ad_tape_new();
+    let vx = ad_var(tape, x, false);
+    let vy = ad_var(tape, y, false);
+    let vw1 = ad_var(tape, w1, true);
+    let vb1 = ad_var(tape, b1, true);
+    let vw2 = ad_var(tape, w2, true);
+    let vb2 = ad_var(tape, b2, true);
+
+    let z1 = ad_add(tape, ad_matmul(tape, vx, vw1), vb1);
+    let h = ad_tanh(tape, z1);
+    let pred = ad_add(tape, ad_matmul(tape, h, vw2), vb2);
+    let loss = ad_mse(tape, pred, vy);
+    ad_backward(tape, loss);
+    let gw1 = ad_grad(tape, vw1);
+
+    let eps: f64 = 0.00001;
+    let mut max_err: f64 = 0.0;
+    for r in 0..2 {
+        for c in 0..3 {
+            let mut w1_p = tensor_clone(w1);
+            let mut w1_m = tensor_clone(w1);
+            let orig = tensor_get(w1, r, c);
+            tensor_set(&mut w1_p, r, c, orig + eps);
+            tensor_set(&mut w1_m, r, c, orig - eps);
+            let lp = eval_mlp_loss(x, y, &w1_p, b1, w2, b2);
+            let lm = eval_mlp_loss(x, y, &w1_m, b1, w2, b2);
+            let fd = (lp - lm) / (2.0 * eps);
+            let an = tensor_get(&gw1, r, c);
+            let err = abs(an - fd);
+            if err > max_err {
+                max_err = err;
+            }
+        }
+    }
+    ad_tape_free(tape);
+    return max_err;
+}
+
+fn run_self_test() -> i64 {
+    // Dataset: 4 samples x 2 features -> 4 x 1 target (nonlinear combination)
+    let mut x = tensor_zeros(4, 2);
+    tensor_set(&mut x, 0, 0, -1.0); tensor_set(&mut x, 0, 1, -1.0);
+    tensor_set(&mut x, 1, 0, -1.0); tensor_set(&mut x, 1, 1,  1.0);
+    tensor_set(&mut x, 2, 0,  1.0); tensor_set(&mut x, 2, 1, -1.0);
+    tensor_set(&mut x, 3, 0,  1.0); tensor_set(&mut x, 3, 1,  1.0);
+
+    let mut y = tensor_zeros(4, 1);
+    tensor_set(&mut y, 0, 0, 0.0);
+    tensor_set(&mut y, 1, 0, 1.0);
+    tensor_set(&mut y, 2, 0, 1.0);
+    tensor_set(&mut y, 3, 0, 0.0);
+
+    // Initial deterministic weights: W1 [2, 3], B1 [4, 3], W2 [3, 1], B2 [4, 1]
+    let mut w1 = tensor_zeros(2, 3);
+    tensor_set(&mut w1, 0, 0,  0.45); tensor_set(&mut w1, 0, 1, -0.35); tensor_set(&mut w1, 0, 2,  0.25);
+    tensor_set(&mut w1, 1, 0, -0.40); tensor_set(&mut w1, 1, 1,  0.50); tensor_set(&mut w1, 1, 2,  0.30);
+
+    let b1 = tensor_zeros(4, 3);
+
+    let mut w2 = tensor_zeros(3, 1);
+    tensor_set(&mut w2, 0, 0,  0.60);
+    tensor_set(&mut w2, 1, 0, -0.50);
+    tensor_set(&mut w2, 2, 0,  0.40);
+
+    let b2 = tensor_zeros(4, 1);
+
+    // 1. Verify reverse-mode gradients vs central finite differences (max_err < 1e-5)
+    let max_err = check_fd_grad(&x, &y, &w1, &b1, &w2, &b2);
+    assert(max_err < 0.00001);
+
+    // 2. Train for 40 SGD steps with reverse-mode AD
+    let mut loss_init: f64 = 0.0;
+    let mut loss_final: f64 = 0.0;
+    let lr: f64 = 0.15;
+
+    let mut cur_w1 = tensor_clone(&w1);
+    let mut cur_b1 = tensor_clone(&b1);
+    let mut cur_w2 = tensor_clone(&w2);
+    let mut cur_b2 = tensor_clone(&b2);
+
+    for step in 0..40 {
+        let tape = ad_tape_new();
+        let vx = ad_var(tape, &x, false);
+        let vy = ad_var(tape, &y, false);
+        let vw1 = ad_var(tape, &cur_w1, true);
+        let vb1 = ad_var(tape, &cur_b1, true);
+        let vw2 = ad_var(tape, &cur_w2, true);
+        let vb2 = ad_var(tape, &cur_b2, true);
+
+        let z1 = ad_add(tape, ad_matmul(tape, vx, vw1), vb1);
+        let h = ad_tanh(tape, z1);
+        let pred = ad_add(tape, ad_matmul(tape, h, vw2), vb2);
+        let loss = ad_mse(tape, pred, vy);
+        let lv = ad_scalar(tape, loss);
+
+        if step == 0 {
+            loss_init = lv;
+        }
+        loss_final = lv;
+
+        ad_backward(tape, loss);
+        ad_sgd_step(tape, vw1, lr);
+        ad_sgd_step(tape, vb1, lr);
+        ad_sgd_step(tape, vw2, lr);
+        ad_sgd_step(tape, vb2, lr);
+
+        cur_w1 = ad_value(tape, vw1);
+        cur_b1 = ad_value(tape, vb1);
+        cur_w2 = ad_value(tape, vw2);
+        cur_b2 = ad_value(tape, vb2);
+        ad_tape_free(tape);
+    }
+
+    assert(loss_final < loss_init * 0.5);
+    println(f"{{\"app\":\"mlp_trainer\",\"ok\":true,\"steps\":40,\"loss_init\":{loss_init},\"loss_final\":{loss_final},\"fd_max_err\":{max_err}}}");
+    return 0;
+}
+
+fn main() {
+    let args = env_args();
+    let mut self_test = true;
+    if args.len() > 1 {
+        if str_eq(args.get(1), "--self-test") {
+            self_test = true;
+        }
+    }
+    if self_test {
+        let _rc = run_self_test();
+    }
+}

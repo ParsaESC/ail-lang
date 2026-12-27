@@ -1,0 +1,85 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "AIL",
+  "scopeName": "source.ail",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#attributes" },
+    { "include": "#strings" },
+    { "include": "#numbers" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#functions" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.double-slash.ail", "match": "//.*$" },
+        { "name": "comment.block.ail", "begin": "/\\*", "end": "\\*/" }
+      ]
+    },
+    "attributes": {
+      "patterns": [
+        {
+          "name": "entity.other.attribute-name.ail",
+          "match": "@(pre|post|prop|test|bench|diff|inline|cold|hot)\\b"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.interpolated.ail",
+          "begin": "f\"",
+          "end": "\"",
+          "patterns": [
+            { "name": "constant.character.escape.ail", "match": "\\\\." },
+            { "name": "meta.embedded.expression.ail", "begin": "\\{", "end": "\\}" }
+          ]
+        },
+        {
+          "name": "string.quoted.double.ail",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            { "name": "constant.character.escape.ail", "match": "\\\\." }
+          ]
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.float.ail", "match": "\\b[0-9]+\\.[0-9]+([eE][+-]?[0-9]+)?\\b" },
+        { "name": "constant.numeric.integer.ail", "match": "\\b[0-9]+\\b" }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.ail",
+          "match": "\\b(if|else|match|for|in|while|loop|break|continue|return|spawn|async|await)\\b"
+        },
+        {
+          "name": "keyword.other.ail",
+          "match": "\\b(fn|let|mut|const|struct|enum|trait|impl|use|pub|extern|as|true|false)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.ail",
+          "match": "\\b(i64|i32|u64|usize|f64|f32|bool|str|void|String|VecI64|VecF64|VecStr|MapI64|Tensor|Arena|Option|Result|Some|None|Ok|Err)\\b"
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "name": "entity.name.function.ail",
+          "match": "\\b([a-zA-Z_][a-zA-Z0-9_]*)\\s*(?=\\()"
+        }
+      ]
+    }
+  }
+}

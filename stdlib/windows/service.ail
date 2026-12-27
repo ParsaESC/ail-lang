@@ -1,0 +1,22 @@
+/// AIL Standard Library — std::windows::service (v3.1.0)
+/// Windows Service Control Manager (SCM) lifecycle, status transitions, and recovery.
+
+pub struct ServiceHandle { handle_id: i64, access_mask: i64 }
+pub struct ServiceStatus { current_state: i64, controls_accepted: i64, win32_exit_code: i64, checkpoint: i64 }
+pub struct ServiceConfig { start_type: i64, error_control: i64, restart_delay_ms: i64 }
+pub struct ServiceEvent { control_code: i64, event_type: i64, timestamp_ms: i64 }
+
+pub fn svc_handle_new(id: i64, access: i64) -> ServiceHandle { return ServiceHandle { handle_id: id, access_mask: access }; }
+pub fn svc_handle_valid(h: &ServiceHandle) -> bool { return h.handle_id > 0; }
+pub fn svc_status_stopped() -> ServiceStatus { return ServiceStatus { current_state: 1, controls_accepted: 0, win32_exit_code: 0, checkpoint: 0 }; }
+pub fn svc_status_start_pending(cp: i64) -> ServiceStatus { return ServiceStatus { current_state: 2, controls_accepted: 0, win32_exit_code: 0, checkpoint: cp }; }
+pub fn svc_status_running() -> ServiceStatus { return ServiceStatus { current_state: 4, controls_accepted: 5, win32_exit_code: 0, checkpoint: 0 }; }
+pub fn svc_status_stop_pending(cp: i64) -> ServiceStatus { return ServiceStatus { current_state: 3, controls_accepted: 0, win32_exit_code: 0, checkpoint: cp }; }
+pub fn svc_is_running(s: &ServiceStatus) -> bool { return s.current_state == 4; }
+pub fn svc_is_stopped(s: &ServiceStatus) -> bool { return s.current_state == 1; }
+pub fn svc_config_auto(restart_ms: i64) -> ServiceConfig { return ServiceConfig { start_type: 2, error_control: 1, restart_delay_ms: restart_ms }; }
+pub fn svc_config_manual() -> ServiceConfig { return ServiceConfig { start_type: 3, error_control: 1, restart_delay_ms: 0 }; }
+pub fn svc_event_new(code: i64, etype: i64, ts: i64) -> ServiceEvent {
+    return ServiceEvent { control_code: code, event_type: etype, timestamp_ms: ts };
+}
+pub fn svc_event_is_stop(ev: &ServiceEvent) -> bool { return ev.control_code == 1 || ev.control_code == 5; }

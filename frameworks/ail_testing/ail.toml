@@ -1,0 +1,5 @@
+[package]
+name = "ail_testing"
+version = "3.1.0"
+edition = "2026"
+description = "Pure-AIL Unit, Property-Based, Fuzz, and Benchmark Testing Framework"

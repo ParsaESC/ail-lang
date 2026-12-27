@@ -1,0 +1,54 @@
+/// AIL Standard Library — std::windows::win32 (v3.1.0)
+/// Type-safe Win32 windowing, GDI/DWM, DPI awareness, message loop, and tray APIs.
+
+pub struct Hwnd { handle: i64 }
+pub struct WinRect { left: i64, top: i64, right: i64, bottom: i64 }
+pub struct WinPoint { x: i64, y: i64 }
+pub struct WinMsg { hwnd: i64, message: i64, wparam: i64, lparam: i64, time_ms: i64 }
+pub struct WndClassEx { style: i64, cb_size: i64, bg_brush: i64, class_atom: i64 }
+pub struct WindowConfig { width: i64, height: i64, dpi_aware: bool, dark_mode: bool, resizable: bool }
+pub struct DpiContext { dpi_x: i64, dpi_y: i64, scale_pct: i64 }
+pub struct DwmMargins { left: i64, right: i64, top: i64, bottom: i64 }
+pub struct MonitorInfo { width: i64, height: i64, refresh_hz: i64, is_primary: bool }
+pub struct TrayIconData { icon_id: i64, callback_msg: i64, visible: bool }
+
+pub fn win32_null_hwnd() -> Hwnd { return Hwnd { handle: 0 }; }
+pub fn win32_hwnd_new(h: i64) -> Hwnd { return Hwnd { handle: h }; }
+pub fn win32_hwnd_is_valid(h: &Hwnd) -> bool { return h.handle != 0; }
+pub fn win32_rect_new(l: i64, t: i64, r: i64, b: i64) -> WinRect { return WinRect { left: l, top: t, right: r, bottom: b }; }
+pub fn win32_rect_width(r: &WinRect) -> i64 { return r.right - r.left; }
+pub fn win32_rect_height(r: &WinRect) -> i64 { return r.bottom - r.top; }
+pub fn win32_rect_area(r: &WinRect) -> i64 { return (r.right - r.left) * (r.bottom - r.top); }
+pub fn win32_rect_contains(r: &WinRect, p: &WinPoint) -> bool {
+    return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
+}
+pub fn win32_point_new(x: i64, y: i64) -> WinPoint { return WinPoint { x: x, y: y }; }
+pub fn win32_point_offset(p: &WinPoint, dx: i64, dy: i64) -> WinPoint { return WinPoint { x: p.x + dx, y: p.y + dy }; }
+pub fn win32_msg_new(hwnd: i64, msg: i64, wp: i64, lp: i64, t: i64) -> WinMsg {
+    return WinMsg { hwnd: hwnd, message: msg, wparam: wp, lparam: lp, time_ms: t };
+}
+pub fn win32_msg_is_quit(m: &WinMsg) -> bool { return m.message == 18; }
+pub fn win32_msg_is_paint(m: &WinMsg) -> bool { return m.message == 15; }
+pub fn win32_msg_is_resize(m: &WinMsg) -> bool { return m.message == 5; }
+pub fn win32_msg_is_close(m: &WinMsg) -> bool { return m.message == 16; }
+pub fn win32_wndclass_default(atom: i64) -> WndClassEx { return WndClassEx { style: 3, cb_size: 80, bg_brush: 6, class_atom: atom }; }
+pub fn win32_wndclass_valid(wc: &WndClassEx) -> bool { return wc.cb_size == 80 && wc.class_atom > 0; }
+pub fn win32_default_window() -> WindowConfig {
+    return WindowConfig { width: 1280, height: 720, dpi_aware: true, dark_mode: true, resizable: true };
+}
+pub fn win32_window_config(w: i64, h: i64, dpi: bool, dark: bool) -> WindowConfig {
+    return WindowConfig { width: w, height: h, dpi_aware: dpi, dark_mode: dark, resizable: true };
+}
+pub fn win32_window_pixels(cfg: &WindowConfig) -> i64 { return cfg.width * cfg.height; }
+pub fn win32_dpi_standard() -> DpiContext { return DpiContext { dpi_x: 96, dpi_y: 96, scale_pct: 100 }; }
+pub fn win32_dpi_from_value(dpi: i64) -> DpiContext { return DpiContext { dpi_x: dpi, dpi_y: dpi, scale_pct: (dpi * 100) / 96 }; }
+pub fn win32_dpi_scale_px(px: i64, ctx: &DpiContext) -> i64 { return (px * ctx.dpi_x) / 96; }
+pub fn win32_dwm_extend_frame(m: i64) -> DwmMargins { return DwmMargins { left: m, right: m, top: m, bottom: m }; }
+pub fn win32_dwm_sheet_of_glass() -> DwmMargins { return DwmMargins { left: -1, right: -1, top: -1, bottom: -1 }; }
+pub fn win32_dwm_is_full_glass(m: &DwmMargins) -> bool { return m.left == -1 && m.top == -1; }
+pub fn win32_monitor_1080p() -> MonitorInfo { return MonitorInfo { width: 1920, height: 1080, refresh_hz: 60, is_primary: true }; }
+pub fn win32_monitor_4k() -> MonitorInfo { return MonitorInfo { width: 3840, height: 2160, refresh_hz: 144, is_primary: true }; }
+pub fn win32_tray_new(id: i64, cb: i64) -> TrayIconData { return TrayIconData { icon_id: id, callback_msg: cb, visible: true }; }
+pub fn win32_tray_hide(t: &TrayIconData) -> TrayIconData { return TrayIconData { icon_id: t.icon_id, callback_msg: t.callback_msg, visible: false }; }
+pub fn win32_ws_overlapped_window() -> i64 { return 13565952; }
+pub fn win32_mb_ok() -> i64 { return 0; }

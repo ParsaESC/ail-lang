@@ -1,0 +1,16 @@
+fn bsearch(arr: VecI64, target: i64) -> i64 {
+    let mut lo = 0;
+    let mut hi = arr.len() - 1;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let v = arr.get(mid);
+        if v == target { return mid; }
+        if v < target { lo = mid + 1; } else { hi = mid - 1; }
+    }
+    -1
+}
+fn main() {
+    let mut v = vec_i64_new();
+    for i in 0..32 { v.push(i * 3); }
+    println(bsearch(v, 51));
+}

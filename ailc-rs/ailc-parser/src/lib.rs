@@ -1,0 +1,2499 @@
+//! AIL v4.2.0 Real Recursive-Descent AST Parser & Stage 3 Symbol/Arity Checker (`ailc-parser`).
+//! Parses full top-level declarations (`use`, `struct`, `enum`, `trait`, `const`,
+//! `impl`, `extern`, `fn` including `fn f(...) -> T = expr;`) AND full function bodies
+//! (statements, expressions, `f"..."` interpolated strings, closures, match arms),
+//! and performs fast single-file Stage 3 symbol & arity static checking (`E0201`, `E0202`, `E0203`).
+
+extern crate ailc_lexer;
+use ailc_lexer::Token;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone)]
+pub struct UseDecl {
+    pub path: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GenericParam {
+    pub name: String,
+    pub bounds: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchPattern {
+    pub is_wildcard: bool,
+    pub enum_name: Option<String>,
+    pub variant_name: Option<String>,
+    pub bindings: Vec<String>,
+    pub literal: Option<(String, String)>,
+    pub nested_enum_pats: Vec<(usize, String, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StructDecl {
+    pub name: String,
+    pub is_pub: bool,
+    pub type_params: Vec<GenericParam>,
+    pub fields: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumVariant {
+    pub name: String,
+    pub payload_types: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumDecl {
+    pub name: String,
+    pub is_pub: bool,
+    pub type_params: Vec<GenericParam>,
+    pub variants: Vec<EnumVariant>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TraitDecl {
+    pub name: String,
+    pub is_pub: bool,
+    pub type_params: Vec<GenericParam>,
+    pub method_names: Vec<String>,
+    pub methods: Vec<FnDecl>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConstDecl {
+    pub name: String,
+    pub is_pub: bool,
+    pub ty: String,
+    pub value: Expr,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImplDecl {
+    pub target: String,
+    pub trait_name: Option<String>,
+    pub line: usize,
+    pub col: usize,
+    pub methods: Vec<FnDecl>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FnDecl {
+    pub name: String,
+    pub is_pub: bool,
+    pub is_async: bool,
+    pub is_diff: bool,
+    pub line: usize,
+    pub col: usize,
+    pub type_params: Vec<GenericParam>,
+    pub params: Vec<String>,
+    pub param_types: Vec<(String, String)>,
+    pub return_type: String,
+    pub pre_conds: Vec<(Expr, usize, usize)>,
+    pub post_conds: Vec<(Expr, usize, usize)>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Stmt {
+    Let { name: String, is_mut: bool, ty: Option<String>, value: Expr, line: usize, col: usize },
+    Assign { target: String, target_expr: Expr, op: String, value: Expr, line: usize, col: usize },
+    Return { value: Option<Expr>, line: usize, col: usize },
+    If { cond: Expr, then_body: Vec<Stmt>, else_body: Vec<Stmt> },
+    While { cond: Expr, body: Vec<Stmt> },
+    For { var: String, start: Expr, end: Expr, inclusive: bool, body: Vec<Stmt> },
+    Loop { body: Vec<Stmt> },
+    Spawn { body: Vec<Stmt> },
+    Break,
+    Continue,
+    Expr(Expr),
+}
+
+#[derive(Debug, Clone)]
+pub enum Expr {
+    Int(String),
+    Float(String),
+    Bool(bool),
+    Str(String),
+    FString(String),
+    Ident(String),
+    Path(Vec<String>),
+    Unary { op: String, operand: Box<Expr> },
+    Binary { op: String, left: Box<Expr>, right: Box<Expr> },
+    Call { callee: Box<Expr>, args: Vec<Expr>, line: usize, col: usize },
+    Launch { kernel: String, cfg_args: Vec<Expr>, args: Vec<Expr>, line: usize, col: usize },
+    MethodCall { receiver: Box<Expr>, method: String, args: Vec<Expr> },
+    Field { object: Box<Expr>, field: String },
+    Index { object: Box<Expr>, index: Box<Expr> },
+    StructLit { name: String, fields: Vec<(String, Expr)> },
+    ArrayLit(Vec<Expr>),
+    TupleLit(Vec<Expr>),
+    Try(Box<Expr>),
+    IfExpr { cond: Box<Expr>, then_e: Box<Expr>, else_e: Box<Expr> },
+    Match { scrutinee: Box<Expr>, arms: usize, arm_patterns: Vec<MatchPattern>, arm_bodies: Vec<Vec<Stmt>>, line: usize, col: usize },
+    Closure { params: Vec<String>, param_types: Vec<(String, String)>, return_type: Option<String>, body: Vec<Stmt>, line: usize, col: usize },
+}
+
+#[derive(Debug, Clone)]
+pub struct ProgramSummary {
+    pub uses: Vec<UseDecl>,
+    pub structs: Vec<StructDecl>,
+    pub enums: Vec<EnumDecl>,
+    pub traits: Vec<TraitDecl>,
+    pub consts: Vec<ConstDecl>,
+    pub impls: Vec<ImplDecl>,
+    pub functions: Vec<FnDecl>,
+    pub extern_fns: Vec<FnDecl>,
+    pub token_count: usize,
+    pub stmt_count: usize,
+    pub expr_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct Diag {
+    pub code: &'static str,
+    pub line: usize,
+    pub col: usize,
+    pub msg: String,
+    pub fix: String,
+}
+
+fn count_expr(e: &Expr) -> usize {
+    match e {
+        Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Str(_) | Expr::FString(_) | Expr::Ident(_) | Expr::Path(_) => 1,
+        Expr::Unary { operand, .. } | Expr::Try(operand) => 1 + count_expr(operand),
+        Expr::Binary { left, right, .. } => 1 + count_expr(left) + count_expr(right),
+        Expr::Call { callee, args, .. } => 1 + count_expr(callee) + args.iter().map(count_expr).sum::<usize>(),
+        Expr::Launch { cfg_args, args, .. } => 1 + cfg_args.iter().map(count_expr).sum::<usize>() + args.iter().map(count_expr).sum::<usize>(),
+        Expr::MethodCall { receiver, args, .. } => 1 + count_expr(receiver) + args.iter().map(count_expr).sum::<usize>(),
+        Expr::Field { object, .. } => 1 + count_expr(object),
+        Expr::Index { object, index } => 1 + count_expr(object) + count_expr(index),
+        Expr::StructLit { fields, .. } => 1 + fields.iter().map(|(_, v)| count_expr(v)).sum::<usize>(),
+        Expr::ArrayLit(es) | Expr::TupleLit(es) => 1 + es.iter().map(count_expr).sum::<usize>(),
+        Expr::IfExpr { cond, then_e, else_e } => 1 + count_expr(cond) + count_expr(then_e) + count_expr(else_e),
+        Expr::Match { scrutinee, .. } => 1 + count_expr(scrutinee),
+        Expr::Closure { body, .. } => 1 + count_stmts(body).1,
+    }
+}
+
+fn count_stmts(stmts: &[Stmt]) -> (usize, usize) {
+    let mut sc = 0usize;
+    let mut ec = 0usize;
+    for s in stmts {
+        sc += 1;
+        match s {
+            Stmt::Let { value, .. } | Stmt::Assign { value, .. } | Stmt::Expr(value) => {
+                ec += count_expr(value);
+            }
+            Stmt::Return { value, .. } => {
+                if let Some(v) = value { ec += count_expr(v); }
+            }
+            Stmt::If { cond, then_body, else_body } => {
+                ec += count_expr(cond);
+                let (s1, e1) = count_stmts(then_body);
+                let (s2, e2) = count_stmts(else_body);
+                sc += s1 + s2;
+                ec += e1 + e2;
+            }
+            Stmt::While { cond, body } => {
+                ec += count_expr(cond);
+                let (s1, e1) = count_stmts(body);
+                sc += s1;
+                ec += e1;
+            }
+            Stmt::For { start, end, body, .. } => {
+                ec += count_expr(start) + count_expr(end);
+                let (s1, e1) = count_stmts(body);
+                sc += s1;
+                ec += e1;
+            }
+            Stmt::Loop { body } | Stmt::Spawn { body } => {
+                let (s1, e1) = count_stmts(body);
+                sc += s1;
+                ec += e1;
+            }
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+    (sc, ec)
+}
+
+fn esc_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+impl Stmt {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Stmt::Let { .. } => "Let",
+            Stmt::Assign { .. } => "Assign",
+            Stmt::Return { .. } => "Return",
+            Stmt::If { .. } => "If",
+            Stmt::While { .. } => "While",
+            Stmt::For { .. } => "For",
+            Stmt::Loop { .. } => "Loop",
+            Stmt::Spawn { .. } => "Spawn",
+            Stmt::Break => "Break",
+            Stmt::Continue => "Continue",
+            Stmt::Expr(_) => "Expr",
+        }
+    }
+}
+
+impl ProgramSummary {
+    pub fn to_ast_json(&self) -> String {
+        let uses_j: Vec<String> = self.uses.iter().map(|u| format!("\"{}\"", esc_json(&u.path.join("::")))).collect();
+        let structs_j: Vec<String> = self.structs.iter().map(|s| {
+            let fj: Vec<String> = s.fields.iter().map(|(k, v)| format!("[\"{}\",\"{}\"]", esc_json(k), esc_json(v))).collect();
+            format!("{{\"name\":\"{}\",\"fields\":[{}]}}", esc_json(&s.name), fj.join(","))
+        }).collect();
+        let enums_j: Vec<String> = self.enums.iter().map(|e| {
+            let vj: Vec<String> = e.variants.iter().map(|v| format!("\"{}\"", esc_json(&v.name))).collect();
+            format!("{{\"name\":\"{}\",\"variants\":[{}]}}", esc_json(&e.name), vj.join(","))
+        }).collect();
+        let traits_j: Vec<String> = self.traits.iter().map(|t| format!("\"{}\"", esc_json(&t.name))).collect();
+        let consts_j: Vec<String> = self.consts.iter().map(|c| format!("\"{}\"", esc_json(&c.name))).collect();
+        let fns_j: Vec<String> = self.functions.iter().map(|f| {
+            let pj: Vec<String> = f.params.iter().map(|p| format!("\"{}\"", esc_json(p))).collect();
+            let sj: Vec<String> = f.body.iter().map(|s| format!("\"{}\"", s.kind_name())).collect();
+            format!(
+                "{{\"name\":\"{}\",\"params\":[{}],\"stmts\":[{}]}}",
+                esc_json(&f.name),
+                pj.join(","),
+                sj.join(",")
+            )
+        }).collect();
+        format!(
+            "{{\"uses\":[{}],\"structs\":[{}],\"enums\":[{}],\"traits\":[{}],\"consts\":[{}],\"functions\":[{}],\"stmt_count\":{},\"expr_count\":{}}}",
+            uses_j.join(","),
+            structs_j.join(","),
+            enums_j.join(","),
+            traits_j.join(","),
+            consts_j.join(","),
+            fns_j.join(","),
+            self.stmt_count,
+            self.expr_count,
+        )
+    }
+}
+
+pub const MAX_PARSE_DEPTH: usize = 128;
+pub const MAX_EXPR_DEPTH: usize = 128;
+pub const MAX_FSTRING_DEPTH: usize = 16;
+
+pub struct Parser<'a> {
+    tokens: &'a [Token],
+    pos: usize,
+    parse_depth: usize,
+    expr_depth: usize,
+    fstring_depth: usize,
+}
+
+impl<'a> Parser<'a> {
+    pub fn new(tokens: &'a [Token]) -> Self {
+        Self { tokens, pos: 0, parse_depth: 0, expr_depth: 0, fstring_depth: 0 }
+    }
+
+    pub fn new_with_fstring_depth(tokens: &'a [Token], fstring_depth: usize) -> Self {
+        Self { tokens, pos: 0, parse_depth: 0, expr_depth: 0, fstring_depth }
+    }
+
+    fn enter_parse(&mut self) -> Result<(), String> {
+        self.parse_depth += 1;
+        if self.parse_depth > MAX_PARSE_DEPTH {
+            return Err(format!(
+                "E0002: Maximum parse nesting depth ({}) exceeded at {}:{}",
+                MAX_PARSE_DEPTH, self.cur().span.line, self.cur().span.col
+            ));
+        }
+        Ok(())
+    }
+
+    fn leave_parse(&mut self) {
+        self.parse_depth = self.parse_depth.saturating_sub(1);
+    }
+
+    fn enter_expr(&mut self) -> Result<(), String> {
+        self.expr_depth += 1;
+        if self.expr_depth > MAX_EXPR_DEPTH {
+            return Err(format!(
+                "E0002: Maximum expression nesting depth ({}) exceeded at {}:{}",
+                MAX_EXPR_DEPTH, self.cur().span.line, self.cur().span.col
+            ));
+        }
+        Ok(())
+    }
+
+    fn leave_expr(&mut self) {
+        self.expr_depth = self.expr_depth.saturating_sub(1);
+    }
+
+    fn validate_fstring(&self, raw: &str, line: usize, col: usize) -> Result<(), String> {
+        if self.fstring_depth >= MAX_FSTRING_DEPTH {
+            return Err(format!(
+                "E0002: Maximum f-string nesting depth ({}) exceeded at {}:{}",
+                MAX_FSTRING_DEPTH, line, col
+            ));
+        }
+        let bytes = raw.as_bytes();
+        let n = bytes.len();
+        let mut i = 0usize;
+        while i < n {
+            if bytes[i] == b'{' && i + 1 < n && bytes[i + 1] == b'{' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'}' && i + 1 < n && bytes[i + 1] == b'}' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'{' {
+                let mut depth = 1usize;
+                let mut j = i + 1;
+                let mut in_quote: Option<u8> = None;
+                while j < n && depth > 0 {
+                    let ch = bytes[j];
+                    if let Some(q) = in_quote {
+                        if ch == b'\\' && j + 1 < n {
+                            j += 2;
+                            continue;
+                        }
+                        if ch == q {
+                            in_quote = None;
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    if ch == b'"' || ch == b'\'' {
+                        in_quote = Some(ch);
+                    } else if ch == b'{' {
+                        depth += 1;
+                        if depth > MAX_FSTRING_DEPTH {
+                            return Err(format!(
+                                "E0002: Maximum f-string nesting depth ({}) exceeded at {}:{}",
+                                MAX_FSTRING_DEPTH, line, col
+                            ));
+                        }
+                    } else if ch == b'}' {
+                        depth -= 1;
+                    }
+                    j += 1;
+                }
+                if in_quote.is_none() && depth == 0 && j > i + 1 {
+                    let inner = raw[i + 1..j - 1].trim();
+                    if inner.contains("f\"") {
+                        let sub_toks = ailc_lexer::tokenize(inner).map_err(|e| {
+                            format!("E0002: Invalid f-string interpolation ({}) at {}:{}", e, line, col)
+                        })?;
+                        let mut sub_p = Parser::new_with_fstring_depth(&sub_toks, self.fstring_depth + 1);
+                        let _ = sub_p.parse_expr()?;
+                    }
+                }
+                i = j;
+                continue;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn cur(&self) -> &Token {
+        &self.tokens[self.pos.min(self.tokens.len() - 1)]
+    }
+
+    fn peek(&self, offset: usize) -> &Token {
+        &self.tokens[(self.pos + offset).min(self.tokens.len() - 1)]
+    }
+
+    fn advance(&mut self) -> &Token {
+        let idx = self.pos.min(self.tokens.len() - 1);
+        if self.pos < self.tokens.len() - 1 {
+            self.pos += 1;
+        }
+        &self.tokens[idx]
+    }
+
+    fn eat(&mut self, kind: &str) -> bool {
+        if self.cur().kind == kind {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, kind: &str) -> Result<Token, String> {
+        if self.cur().kind == kind {
+            Ok(self.advance().clone())
+        } else {
+            Err(format!(
+                "E0002: Expected {} but got {} ('{}') at {}:{}",
+                kind, self.cur().kind, self.cur().value, self.cur().span.line, self.cur().span.col
+            ))
+        }
+    }
+
+    fn parse_type_str(&mut self) -> String {
+        let mut s = String::new();
+        while self.cur().kind == "AMP" || self.cur().kind == "STAR" || self.cur().kind == "MUT" {
+            s.push_str(&self.advance().value);
+        }
+        if self.cur().kind == "LPAREN" {
+            s.push_str(&self.advance().value);
+            let mut d = 1usize;
+            while d > 0 && self.cur().kind != "EOF" {
+                if self.cur().kind == "LPAREN" { d += 1; }
+                else if self.cur().kind == "RPAREN" { d -= 1; }
+                s.push_str(&self.advance().value);
+            }
+            return s;
+        }
+        if self.cur().kind == "FN" {
+            if self.parse_depth >= MAX_PARSE_DEPTH {
+                self.advance();
+                return s;
+            }
+            self.parse_depth += 1;
+            s.push_str(&self.advance().value);
+            if self.cur().kind == "LPAREN" {
+                s.push_str(&self.parse_type_str());
+            }
+            if self.cur().kind == "ARROW" {
+                s.push_str(&self.advance().value);
+                s.push_str(&self.parse_type_str());
+            }
+            self.parse_depth = self.parse_depth.saturating_sub(1);
+            return s;
+        }
+        if self.cur().kind == "IDENT" {
+            s.push_str(&self.advance().value);
+            while self.cur().kind == "COLONCOLON" {
+                s.push_str(&self.advance().value);
+                if self.cur().kind == "IDENT" {
+                    s.push_str(&self.advance().value);
+                }
+            }
+            if self.cur().kind == "LT" {
+                s.push_str(&self.advance().value);
+                let mut d = 1usize;
+                while d > 0 && self.cur().kind != "EOF" {
+                    if self.cur().kind == "LT" { d += 1; }
+                    else if self.cur().kind == "GT" { d -= 1; }
+                    s.push_str(&self.advance().value);
+                }
+            }
+        }
+        s
+    }
+
+    fn parse_generics_skip(&mut self) {
+        if self.cur().kind != "LT" { return; }
+        let mut d = 0usize;
+        while self.cur().kind != "EOF" {
+            if self.cur().kind == "LT" { d += 1; }
+            else if self.cur().kind == "GT" {
+                d -= 1;
+                self.advance();
+                if d == 0 { return; }
+                continue;
+            }
+            self.advance();
+        }
+    }
+
+    fn parse_generics(&mut self) -> Vec<GenericParam> {
+        let mut params = Vec::new();
+        if self.cur().kind != "LT" { return params; }
+        self.advance(); // consume '<'
+        let mut depth = 1usize;
+        while depth > 0 && self.cur().kind != "EOF" {
+            if self.cur().kind == "GT" {
+                self.advance();
+                break;
+            }
+            if self.cur().kind == "CONST" {
+                // const generic param: `const N: usize`
+                self.advance();
+                if self.cur().kind == "IDENT" { self.advance(); }
+                if self.eat("COLON") { let _ = self.parse_type_str(); }
+                self.eat("COMMA");
+                continue;
+            }
+            if self.cur().kind == "IDENT" {
+                let name = self.advance().value.clone();
+                let mut bounds = Vec::new();
+                if self.eat("COLON") {
+                    while self.cur().kind != "COMMA" && self.cur().kind != "GT" && self.cur().kind != "EOF" {
+                        if self.cur().kind == "IDENT" {
+                            let b = self.advance().value.clone();
+                            self.parse_generics_skip();
+                            bounds.push(b);
+                        } else if self.cur().kind == "PLUS" {
+                            self.advance();
+                        } else {
+                            self.advance();
+                        }
+                    }
+                }
+                params.push(GenericParam { name, bounds });
+                self.eat("COMMA");
+            } else {
+                if self.cur().kind == "LT" { depth += 1; }
+                else if self.cur().kind == "GT" { depth -= 1; }
+                self.advance();
+            }
+        }
+        params
+    }
+
+    pub fn parse_program(&mut self) -> Result<ProgramSummary, String> {
+        let mut uses = Vec::new();
+        let mut structs = Vec::new();
+        let mut enums = Vec::new();
+        let mut traits = Vec::new();
+        let mut consts = Vec::new();
+        let mut impls = Vec::new();
+        let mut functions = Vec::new();
+        let mut extern_fns = Vec::new();
+
+        while self.cur().kind != "EOF" {
+            while self.cur().kind == "DOC_COMMENT" { self.advance(); }
+            let mut has_diff = false;
+            let mut pre_conds: Vec<(Expr, usize, usize)> = Vec::new();
+            let mut post_conds: Vec<(Expr, usize, usize)> = Vec::new();
+            while self.cur().kind == "AT" {
+                let at_span = self.cur().span.clone();
+                self.advance();
+                let attr_name = if self.cur().kind == "IDENT" {
+                    let v = self.advance().value.clone();
+                    if v == "diff" { has_diff = true; }
+                    v
+                } else {
+                    String::new()
+                };
+                if self.cur().kind == "LPAREN" {
+                    if attr_name == "pre" || attr_name == "post" {
+                        self.advance(); // consume '('
+                        if let Ok(cond_expr) = self.parse_expr() {
+                            if attr_name == "pre" {
+                                pre_conds.push((cond_expr, at_span.line, at_span.col));
+                            } else {
+                                post_conds.push((cond_expr, at_span.line, at_span.col));
+                            }
+                        }
+                        // Sync to matching RPAREN
+                        let mut d = 1usize;
+                        while d > 0 && self.cur().kind != "EOF" {
+                            if self.cur().kind == "LPAREN" { d += 1; }
+                            else if self.cur().kind == "RPAREN" {
+                                self.advance();
+                                break;
+                            }
+                            self.advance();
+                        }
+                    } else {
+                        self.advance();
+                        let mut d = 1usize;
+                        while d > 0 && self.cur().kind != "EOF" {
+                            if self.cur().kind == "LPAREN" { d += 1; }
+                            else if self.cur().kind == "RPAREN" { d -= 1; }
+                            self.advance();
+                        }
+                    }
+                }
+            }
+            if self.cur().kind == "EOF" { break; }
+
+            let is_pub = self.eat("PUB");
+            match self.cur().kind.as_str() {
+                "USE" => {
+                    self.advance();
+                    let mut path = Vec::new();
+                    if self.cur().kind == "IDENT" || self.cur().kind == "ASYNC" {
+                        path.push(self.advance().value.clone());
+                    }
+                    while self.eat("COLONCOLON") {
+                        if self.cur().kind == "IDENT" || self.cur().kind == "ASYNC" {
+                            path.push(self.advance().value.clone());
+                        }
+                    }
+                    self.eat("SEMI");
+                    uses.push(UseDecl { path });
+                }
+                "STRUCT" => {
+                    structs.push(self.parse_struct(is_pub)?);
+                }
+                "ENUM" => {
+                    enums.push(self.parse_enum(is_pub)?);
+                }
+                "TRAIT" => {
+                    traits.push(self.parse_trait(is_pub)?);
+                }
+                "CONST" => {
+                    consts.push(self.parse_const(is_pub)?);
+                }
+                "IMPL" => {
+                    impls.push(self.parse_impl()?);
+                }
+                "ASYNC" | "FN" => {
+                    let mut f = self.parse_fn(is_pub)?;
+                    f.is_diff = has_diff;
+                    f.pre_conds = pre_conds;
+                    f.post_conds = post_conds;
+                    functions.push(f);
+                }
+                "EXTERN" => {
+                    self.advance();
+                    self.eat("STRING");
+                    if self.cur().kind == "FN" {
+                        let f = self.parse_fn(is_pub)?;
+                        if !f.body.is_empty() {
+                            functions.push(f);
+                        } else {
+                            extern_fns.push(f);
+                        }
+                    } else if self.eat("LBRACE") {
+                        while self.cur().kind != "RBRACE" && self.cur().kind != "EOF" {
+                            if self.cur().kind == "FN" {
+                                let ef = self.parse_fn(false)?;
+                                extern_fns.push(ef);
+                            } else {
+                                self.advance();
+                            }
+                        }
+                        self.eat("RBRACE");
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "E0002: Unexpected top-level token {} ('{}') at {}:{}",
+                        self.cur().kind, self.cur().value, self.cur().span.line, self.cur().span.col
+                    ));
+                }
+            }
+        }
+
+        let mut stmt_count = 0usize;
+        let mut expr_count = 0usize;
+        for f in &functions {
+            let (s, e) = count_stmts(&f.body);
+            stmt_count += s;
+            expr_count += e;
+        }
+        for imp in &impls {
+            for m in &imp.methods {
+                let (s, e) = count_stmts(&m.body);
+                stmt_count += s;
+                expr_count += e;
+            }
+        }
+
+        Ok(ProgramSummary {
+            uses,
+            structs,
+            enums,
+            traits,
+            consts,
+            impls,
+            functions,
+            extern_fns,
+            token_count: self.tokens.len(),
+            stmt_count,
+            expr_count,
+        })
+    }
+
+    fn parse_struct(&mut self, is_pub: bool) -> Result<StructDecl, String> {
+        self.expect("STRUCT")?;
+        let name = self.expect("IDENT")?.value;
+        let type_params = self.parse_generics();
+        let mut fields = Vec::new();
+        self.expect("LBRACE")?;
+        while self.cur().kind != "RBRACE" && self.cur().kind != "EOF" {
+            while self.cur().kind == "DOC_COMMENT" { self.advance(); }
+            self.eat("PUB");
+            if self.cur().kind == "RBRACE" { break; }
+            let fname = self.expect("IDENT")?.value;
+            self.expect("COLON")?;
+            let fty = self.parse_type_str();
+            fields.push((fname, fty));
+            self.eat("COMMA");
+        }
+        self.expect("RBRACE")?;
+        Ok(StructDecl { name, is_pub, type_params, fields })
+    }
+
+    fn parse_enum(&mut self, is_pub: bool) -> Result<EnumDecl, String> {
+        self.expect("ENUM")?;
+        let name = self.expect("IDENT")?.value;
+        let type_params = self.parse_generics();
+        let mut variants = Vec::new();
+        self.expect("LBRACE")?;
+        while self.cur().kind != "RBRACE" && self.cur().kind != "EOF" {
+            while self.cur().kind == "DOC_COMMENT" { self.advance(); }
+            if self.cur().kind == "RBRACE" { break; }
+            let vname = self.expect("IDENT")?.value;
+            let mut payload_types = Vec::new();
+            if self.eat("LPAREN") {
+                while self.cur().kind != "RPAREN" && self.cur().kind != "EOF" {
+                    payload_types.push(self.parse_type_str());
+                    if !self.eat("COMMA") { break; }
+                }
+                self.expect("RPAREN")?;
+            } else if self.eat("EQ") {
+                let _ = self.parse_expr()?;
+            }
+            variants.push(EnumVariant { name: vname, payload_types });
+            self.eat("COMMA");
+        }
+        self.expect("RBRACE")?;
+        Ok(EnumDecl { name, is_pub, type_params, variants })
+    }
+
+    fn parse_trait(&mut self, is_pub: bool) -> Result<TraitDecl, String> {
+        self.expect("TRAIT")?;
+        let name = self.expect("IDENT")?.value;
+        let type_params = self.parse_generics();
+        let mut method_names = Vec::new();
+        let mut methods = Vec::new();
+        self.expect("LBRACE")?;
+        while self.cur().kind != "RBRACE" && self.cur().kind != "EOF" {
+            while self.cur().kind == "DOC_COMMENT" { self.advance(); }
+            if self.cur().kind == "RBRACE" { break; }
+            let m = self.parse_fn(false)?;
+            method_names.push(m.name.clone());
+            methods.push(m);
+        }
+        self.expect("RBRACE")?;
+        Ok(TraitDecl { name, is_pub, type_params, method_names, methods })
+    }
+
+    fn parse_const(&mut self, is_pub: bool) -> Result<ConstDecl, String> {
+        self.expect("CONST")?;
+        let name = self.expect("IDENT")?.value;
+        let ty = if self.eat("COLON") { self.parse_type_str() } else { String::new() };
+        self.expect("EQ")?;
+        let value = self.parse_expr()?;
+        self.eat("SEMI");
+        Ok(ConstDecl { name, is_pub, ty, value })
+    }
+
+    fn parse_impl(&mut self) -> Result<ImplDecl, String> {
+        let itok = self.expect("IMPL")?;
+        let iline = itok.span.line;
+        let icol = itok.span.col;
+        self.parse_generics_skip();
+        let first = self.expect("IDENT")?.value;
+        self.parse_generics_skip();
+        let (trait_name, target) = if self.eat("FOR") {
+            let t = self.expect("IDENT")?.value;
+            self.parse_generics_skip();
+            (Some(first), t)
+        } else {
+            (None, first)
+        };
+        let mut methods = Vec::new();
+        self.expect("LBRACE")?;
+        while self.cur().kind != "RBRACE" && self.cur().kind != "EOF" {
+            while self.cur().kind == "DOC_COMMENT" { self.advance(); }
+            while self.cur().kind == "AT" {
+                self.advance();
+                self.eat("IDENT");
+                if self.cur().kind == "LPAREN" {
+                    self.advance();
+                    let mut d = 1usize;
+                    while d > 0 && self.cur().kind != "EOF" {
+                        if self.cur().kind == "LPAREN" { d += 1; }
+                        else if self.cur().kind == "RPAREN" { d -= 1; }
+                        self.advance();
+                    }
+                }
+            }
+            if self.cur().kind == "RBRACE" { break; }
+            let mp = self.eat("PUB");
+            methods.push(self.parse_fn(mp)?);
+        }
+        self.expect("RBRACE")?;
+        Ok(ImplDecl { target, trait_name, line: iline, col: icol, methods })
+    }
+
+    fn parse_fn(&mut self, is_pub: bool) -> Result<FnDecl, String> {
+        let is_async = self.eat("ASYNC");
+        self.expect("FN")?;
+        let name_tok = self.expect("IDENT")?;
+        let name = name_tok.value;
+        let line = name_tok.span.line;
+        let col = name_tok.span.col;
+        let type_params = self.parse_generics();
+        let mut params = Vec::new();
+        let mut param_types = Vec::new();
+        self.expect("LPAREN")?;
+        while self.cur().kind != "RPAREN" && self.cur().kind != "EOF" {
+            if self.cur().kind == "AMP" {
+                self.advance();
+                let self_is_mut = self.eat("MUT");
+                if self.cur().kind == "IDENT" && self.cur().value == "self" {
+                    params.push("self".to_string());
+                    param_types.push(("self".to_string(), if self_is_mut { "&mut Self" } else { "&Self" }.to_string()));
+                    self.advance();
+                }
+            } else {
+                let p_is_mut = self.eat("MUT");
+                let pname = self.expect("IDENT")?.value;
+                let mut pty = if self.eat("COLON") {
+                    self.parse_type_str()
+                } else {
+                    String::new()
+                };
+                if p_is_mut && !pty.starts_with("mut ") {
+                    pty = format!("mut {}", pty);
+                }
+                params.push(pname.clone());
+                param_types.push((pname, pty));
+            }
+            if !self.eat("COMMA") { break; }
+        }
+        self.expect("RPAREN")?;
+        let return_type = if self.eat("ARROW") {
+            self.parse_type_str()
+        } else {
+            "void".to_string()
+        };
+        let body = if self.cur().kind == "LBRACE" {
+            self.parse_block()?
+        } else if self.eat("EQ") {
+            let eline = self.cur().span.line;
+            let ecol = self.cur().span.col;
+            let expr = self.parse_expr()?;
+            self.eat("SEMI");
+            vec![Stmt::Return { value: Some(expr), line: eline, col: ecol }]
+        } else {
+            self.eat("SEMI");
+            Vec::new()
+        };
+        Ok(FnDecl { name, is_pub, is_async, is_diff: false, line, col, type_params, params, param_types, return_type, pre_conds: Vec::new(), post_conds: Vec::new(), body })
+    }
+
+    fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
+        self.enter_parse()?;
+        let res = (|| {
+            self.expect("LBRACE")?;
+            let mut stmts = Vec::new();
+            while self.cur().kind != "RBRACE" && self.cur().kind != "EOF" {
+                stmts.push(self.parse_stmt()?);
+            }
+            self.expect("RBRACE")?;
+            Ok(stmts)
+        })();
+        self.leave_parse();
+        res
+    }
+
+    fn parse_stmt(&mut self) -> Result<Stmt, String> {
+        self.enter_parse()?;
+        let res = self.parse_stmt_inner();
+        self.leave_parse();
+        res
+    }
+
+    fn parse_stmt_inner(&mut self) -> Result<Stmt, String> {
+        match self.cur().kind.as_str() {
+            "LET" => {
+                let ltok = self.advance().clone();
+                let is_mut = self.eat("MUT");
+                let name = if self.cur().kind == "LPAREN" {
+                    // Tuple destructuring: let (a, b) = ...
+                    self.advance();
+                    let mut names = Vec::new();
+                    while self.cur().kind != "RPAREN" && self.cur().kind != "EOF" {
+                        names.push(self.advance().value.clone());
+                        self.eat("COMMA");
+                    }
+                    self.eat("RPAREN");
+                    format!("({})", names.join(","))
+                } else {
+                    self.expect("IDENT")?.value
+                };
+                let ty = if self.eat("COLON") {
+                    Some(self.parse_type_str())
+                } else {
+                    None
+                };
+                self.expect("EQ")?;
+                let value = self.parse_expr()?;
+                self.eat("SEMI");
+                Ok(Stmt::Let { name, is_mut, ty, value, line: ltok.span.line, col: ltok.span.col })
+            }
+            "RETURN" => {
+                let rtok = self.advance().clone();
+                let value = if self.cur().kind == "SEMI" || self.cur().kind == "RBRACE" {
+                    None
+                } else {
+                    Some(self.parse_expr()?)
+                };
+                self.eat("SEMI");
+                Ok(Stmt::Return { value, line: rtok.span.line, col: rtok.span.col })
+            }
+            "IF" => {
+                self.advance();
+                let cond = self.parse_expr()?;
+                let then_body = self.parse_block()?;
+                let else_body = if self.eat("ELSE") {
+                    if self.cur().kind == "IF" {
+                        vec![self.parse_stmt()?]
+                    } else {
+                        self.parse_block()?
+                    }
+                } else {
+                    Vec::new()
+                };
+                Ok(Stmt::If { cond, then_body, else_body })
+            }
+            "WHILE" => {
+                self.advance();
+                let cond = self.parse_expr()?;
+                let body = self.parse_block()?;
+                Ok(Stmt::While { cond, body })
+            }
+            "LOOP" => {
+                self.advance();
+                let body = self.parse_block()?;
+                Ok(Stmt::Loop { body })
+            }
+            "FOR" => {
+                self.advance();
+                let var = self.expect("IDENT")?.value;
+                self.expect("IN")?;
+                let start = self.parse_expr()?;
+                let (inclusive, end) = if self.eat("DOTDOTEQ") {
+                    (true, self.parse_expr()?)
+                } else if self.eat("DOTDOT") {
+                    (false, self.parse_expr()?)
+                } else {
+                    (false, Expr::Int("0".to_string()))
+                };
+                let body = self.parse_block()?;
+                Ok(Stmt::For { var, start, end, inclusive, body })
+            }
+            "SPAWN" => {
+                self.advance();
+                let body = self.parse_block()?;
+                Ok(Stmt::Spawn { body })
+            }
+            "BREAK" => {
+                self.advance();
+                self.eat("SEMI");
+                Ok(Stmt::Break)
+            }
+            "CONTINUE" => {
+                self.advance();
+                self.eat("SEMI");
+                Ok(Stmt::Continue)
+            }
+            _ => {
+                let expr = self.parse_expr()?;
+                let op_kind = self.cur().kind.as_str();
+                if matches!(op_kind, "EQ" | "PLUSEQ" | "MINUSEQ" | "STAREQ" | "SLASHEQ" | "PERCENTEQ" | "PIPEEQ" | "AMPEQ" | "CARETEQ") {
+                    let op_tok = self.advance().clone();
+                    let op = op_tok.value;
+                    let val = self.parse_expr()?;
+                    self.eat("SEMI");
+                    let mut cur_lv = &expr;
+                    let target = loop {
+                        match cur_lv {
+                            Expr::Ident(n) => break n.clone(),
+                            Expr::Field { object, .. } => cur_lv = object.as_ref(),
+                            Expr::Index { object, .. } => cur_lv = object.as_ref(),
+                            _ => break "<lvalue>".to_string(),
+                        }
+                    };
+                    return Ok(Stmt::Assign { target, target_expr: expr, op, value: val, line: op_tok.span.line, col: op_tok.span.col });
+                }
+                self.eat("SEMI");
+                Ok(Stmt::Expr(expr))
+            }
+        }
+    }
+
+    fn precedence(kind: &str) -> i32 {
+        match kind {
+            "OROR" => 1,
+            "ANDAND" => 2,
+            "PIPE" => 3,
+            "CARET" => 4,
+            "AMP" => 5,
+            "EQEQ" | "NEQ" => 6,
+            "LT" | "LE" | "GT" | "GE" => 7,
+            "SHL" | "SHR" => 8,
+            "PLUS" | "MINUS" => 9,
+            "STAR" | "SLASH" | "PERCENT" | "AT" => 10,
+            _ => 0,
+        }
+    }
+
+    fn parse_expr(&mut self) -> Result<Expr, String> {
+        self.enter_expr()?;
+        let res = self.parse_binary(1);
+        self.leave_expr();
+        res
+    }
+
+    fn parse_binary(&mut self, min_prec: i32) -> Result<Expr, String> {
+        let mut left = self.parse_unary()?;
+        loop {
+            if self.cur().kind == "AS" {
+                self.advance();
+                let _ = self.parse_type_str();
+                continue;
+            }
+            let prec = Self::precedence(&self.cur().kind);
+            if prec < min_prec {
+                break;
+            }
+            let op = self.advance().value.clone();
+            let right = self.parse_binary(prec + 1)?;
+            left = Expr::Binary { op, left: Box::new(left), right: Box::new(right) };
+        }
+        Ok(left)
+    }
+
+    fn trunc_lit(raw: &str) -> String {
+        if raw.len() <= 24 {
+            return raw.to_string();
+        }
+        let unit = if raw.bytes().all(|b| b.is_ascii_digit() || b == b'_') { "digits" } else { "chars" };
+        format!("{}...{} ({} {})", &raw[..12], &raw[raw.len() - 4..], raw.len(), unit)
+    }
+
+    fn validate_i64_literal(raw: &str, negated: bool, _line: usize, _col: usize) -> Result<(), String> {
+        let cleaned: String = raw.chars().filter(|&c| c != '_').collect();
+        let parsed = if let Some(hex) = cleaned.strip_prefix("0x").or_else(|| cleaned.strip_prefix("0X")) {
+            u128::from_str_radix(hex, 16)
+        } else if let Some(bin) = cleaned.strip_prefix("0b").or_else(|| cleaned.strip_prefix("0B")) {
+            u128::from_str_radix(bin, 2)
+        } else if let Some(oct) = cleaned.strip_prefix("0o").or_else(|| cleaned.strip_prefix("0O")) {
+            u128::from_str_radix(oct, 8)
+        } else {
+            u128::from_str_radix(&cleaned, 10)
+        };
+        let limit: u128 = if negated { 9223372036854775808u128 } else { 9223372036854775807u128 };
+        match parsed {
+            Ok(v) if v <= limit => Ok(()),
+            _ => {
+                let sign = if negated { "-" } else { "" };
+                Err(format!("E0002: i64 overflow {}{}", sign, Self::trunc_lit(raw)))
+            }
+        }
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr, String> {
+        if self.cur().kind == "MINUS" && self.peek(1).kind == "INT" {
+            let mtok = self.advance().clone();
+            let itok = self.advance().clone();
+            Self::validate_i64_literal(&itok.value, true, mtok.span.line, mtok.span.col)?;
+            return Ok(Expr::Unary { op: "-".to_string(), operand: Box::new(Expr::Int(itok.value)) });
+        }
+        match self.cur().kind.as_str() {
+            "MINUS" | "BANG" | "TILDE" | "STAR" => {
+                self.enter_expr()?;
+                let op = self.advance().value.clone();
+                let res = self.parse_unary().map(|operand| Expr::Unary { op, operand: Box::new(operand) });
+                self.leave_expr();
+                res
+            }
+            "AMP" => {
+                self.enter_expr()?;
+                self.advance();
+                let is_mut = self.eat("MUT");
+                let op = if is_mut { "&mut" } else { "&" }.to_string();
+                let res = self.parse_unary().map(|operand| Expr::Unary { op, operand: Box::new(operand) });
+                self.leave_expr();
+                res
+            }
+            _ => self.parse_postfix(),
+        }
+    }
+
+    fn parse_postfix(&mut self) -> Result<Expr, String> {
+        let mut expr = self.parse_primary()?;
+        loop {
+            match self.cur().kind.as_str() {
+                "LPAREN" => {
+                    let call_span = self.cur().span.clone();
+                    self.advance();
+                    let mut args = Vec::new();
+                    while self.cur().kind != "RPAREN" && self.cur().kind != "EOF" {
+                        args.push(self.parse_expr()?);
+                        if !self.eat("COMMA") { break; }
+                    }
+                    self.expect("RPAREN")?;
+                    expr = Expr::Call {
+                        callee: Box::new(expr),
+                        args,
+                        line: call_span.line,
+                        col: call_span.col,
+                    };
+                }
+                "DOT" => {
+                    self.advance();
+                    if self.cur().kind == "AWAIT" {
+                        self.advance();
+                        expr = Expr::Unary { op: "await".to_string(), operand: Box::new(expr) };
+                    } else if self.cur().kind == "INT" {
+                        let idx = self.advance().value.clone();
+                        expr = Expr::Field { object: Box::new(expr), field: idx };
+                    } else {
+                        let member = self.expect("IDENT")?.value;
+                        if self.cur().kind == "LPAREN" {
+                            self.advance();
+                            let mut args = Vec::new();
+                            while self.cur().kind != "RPAREN" && self.cur().kind != "EOF" {
+                                args.push(self.parse_expr()?);
+                                if !self.eat("COMMA") { break; }
+                            }
+                            self.expect("RPAREN")?;
+                            expr = Expr::MethodCall { receiver: Box::new(expr), method: member, args };
+                        } else {
+                            expr = Expr::Field { object: Box::new(expr), field: member };
+                        }
+                    }
+                }
+                "LBRACKET" => {
+                    self.advance();
+                    let idx = self.parse_expr()?;
+                    self.expect("RBRACKET")?;
+                    expr = Expr::Index { object: Box::new(expr), index: Box::new(idx) };
+                }
+                "QUESTION" => {
+                    self.advance();
+                    expr = Expr::Try(Box::new(expr));
+                }
+                _ => break,
+            }
+        }
+        Ok(expr)
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr, String> {
+        match self.cur().kind.as_str() {
+            "INT" => {
+                let tok = self.advance().clone();
+                Self::validate_i64_literal(&tok.value, false, tok.span.line, tok.span.col)?;
+                // Normalize 0b/0o literals to decimal so emitted ISO C11 stays strictly standard
+                let norm = if let Some(bin) = tok.value.strip_prefix("0b").or_else(|| tok.value.strip_prefix("0B")) {
+                    u128::from_str_radix(bin, 2).map(|v| v.to_string()).unwrap_or(tok.value)
+                } else if let Some(oct) = tok.value.strip_prefix("0o").or_else(|| tok.value.strip_prefix("0O")) {
+                    u128::from_str_radix(oct, 8).map(|v| v.to_string()).unwrap_or(tok.value)
+                } else {
+                    tok.value
+                };
+                Ok(Expr::Int(norm))
+            }
+            "CHAR" => {
+                let tok = self.advance().clone();
+                Ok(Expr::Int(tok.value))
+            }
+            "FLOAT" => Ok(Expr::Float(self.advance().value.clone())),
+            "TRUE" => { self.advance(); Ok(Expr::Bool(true)) }
+            "FALSE" => { self.advance(); Ok(Expr::Bool(false)) }
+            "STRING" => Ok(Expr::Str(self.advance().value.clone())),
+            "FSTRING" => {
+                let tok = self.advance().clone();
+                self.validate_fstring(&tok.value, tok.span.line, tok.span.col)?;
+                Ok(Expr::FString(tok.value))
+            }
+            "LPAREN" => {
+                self.advance();
+                if self.eat("RPAREN") {
+                    return Ok(Expr::TupleLit(Vec::new()));
+                }
+                let first = self.parse_expr()?;
+                if self.eat("COMMA") {
+                    let mut elems = vec![first];
+                    while self.cur().kind != "RPAREN" && self.cur().kind != "EOF" {
+                        elems.push(self.parse_expr()?);
+                        if !self.eat("COMMA") { break; }
+                    }
+                    self.expect("RPAREN")?;
+                    Ok(Expr::TupleLit(elems))
+                } else {
+                    self.expect("RPAREN")?;
+                    Ok(first)
+                }
+            }
+            "LBRACKET" => {
+                self.advance();
+                let mut elems = Vec::new();
+                while self.cur().kind != "RBRACKET" && self.cur().kind != "EOF" {
+                    elems.push(self.parse_expr()?);
+                    if !self.eat("COMMA") { break; }
+                }
+                self.expect("RBRACKET")?;
+                Ok(Expr::ArrayLit(elems))
+            }
+            "IF" => {
+                self.advance();
+                let cond = self.parse_expr()?;
+                self.expect("LBRACE")?;
+                let then_e = self.parse_expr()?;
+                self.expect("RBRACE")?;
+                self.expect("ELSE")?;
+                self.expect("LBRACE")?;
+                let else_e = self.parse_expr()?;
+                self.expect("RBRACE")?;
+                Ok(Expr::IfExpr { cond: Box::new(cond), then_e: Box::new(then_e), else_e: Box::new(else_e) })
+            }
+            "LAUNCH" => {
+                let call_span = self.cur().span.clone();
+                self.advance();
+                let kernel = self.expect("IDENT")?.value;
+                self.expect("LAUNCH_L")?;
+                let mut cfg_args = Vec::new();
+                while self.cur().kind != "LAUNCH_R" && self.cur().kind != "EOF" {
+                    cfg_args.push(self.parse_expr()?);
+                    if !self.eat("COMMA") { break; }
+                }
+                self.expect("LAUNCH_R")?;
+                self.expect("LPAREN")?;
+                let mut args = Vec::new();
+                while self.cur().kind != "RPAREN" && self.cur().kind != "EOF" {
+                    args.push(self.parse_expr()?);
+                    if !self.eat("COMMA") { break; }
+                }
+                self.expect("RPAREN")?;
+                Ok(Expr::Launch {
+                    kernel,
+                    cfg_args,
+                    args,
+                    line: call_span.line,
+                    col: call_span.col,
+                })
+            }
+            "MATCH" => {
+                let mtok = self.advance().clone();
+                let scrutinee = self.parse_expr()?;
+                self.expect("LBRACE")?;
+                let mut arms = 0usize;
+                let mut arm_patterns = Vec::new();
+                let mut arm_bodies = Vec::new();
+                while self.cur().kind != "RBRACE" && self.cur().kind != "EOF" {
+                    let mut pat_toks: Vec<Token> = Vec::new();
+                    while self.cur().kind != "FATARROW" && self.cur().kind != "EOF" {
+                        pat_toks.push(self.advance().clone());
+                    }
+                    let pat = Self::classify_match_pattern(&pat_toks);
+                    self.expect("FATARROW")?;
+                    let body = if self.cur().kind == "LBRACE" {
+                        self.parse_block()?
+                    } else {
+                        vec![Stmt::Expr(self.parse_expr()?)]
+                    };
+                    arm_patterns.push(pat);
+                    arm_bodies.push(body);
+                    self.eat("COMMA");
+                    arms += 1;
+                }
+                self.expect("RBRACE")?;
+                Ok(Expr::Match {
+                    scrutinee: Box::new(scrutinee),
+                    arms,
+                    arm_patterns,
+                    arm_bodies,
+                    line: mtok.span.line,
+                    col: mtok.span.col,
+                })
+            }
+            "PIPE" | "OROR" => {
+                let cspan = self.cur().span.clone();
+                let mut params = Vec::new();
+                let mut param_types = Vec::new();
+                if self.eat("OROR") {
+                    // zero-arg closure
+                } else {
+                    self.expect("PIPE")?;
+                    while self.cur().kind != "PIPE" && self.cur().kind != "EOF" {
+                        let pn = self.expect("IDENT")?.value;
+                        let pt = if self.eat("COLON") { self.parse_type_str() } else { String::new() };
+                        params.push(pn.clone());
+                        param_types.push((pn, pt));
+                        if !self.eat("COMMA") { break; }
+                    }
+                    self.expect("PIPE")?;
+                }
+                let return_type = if self.eat("ARROW") { Some(self.parse_type_str()) } else { None };
+                let body = if self.cur().kind == "LBRACE" {
+                    self.parse_block()?
+                } else {
+                    vec![Stmt::Return { value: Some(self.parse_expr()?), line: cspan.line, col: cspan.col }]
+                };
+                Ok(Expr::Closure { params, param_types, return_type, body, line: cspan.line, col: cspan.col })
+            }
+            "IDENT" => {
+                let name = self.advance().value.clone();
+                if self.cur().kind == "COLONCOLON" {
+                    let mut segs = vec![name];
+                    while self.eat("COLONCOLON") {
+                        if self.cur().kind == "LT" {
+                            self.parse_generics_skip();
+                        } else if self.cur().kind == "IDENT" {
+                            segs.push(self.advance().value.clone());
+                        }
+                    }
+                    return Ok(Expr::Path(segs));
+                }
+                // Struct literal: `Ident { field: expr, ... }` or uppercase shorthand `Point { x, y }`
+                let is_struct_lit = self.cur().kind == "LBRACE" && (
+                    (self.peek(1).kind == "IDENT" && self.peek(2).kind == "COLON")
+                    || (name.chars().next().map_or(false, |c| c.is_ascii_uppercase())
+                        && self.peek(1).kind == "IDENT"
+                        && (self.peek(2).kind == "COMMA" || self.peek(2).kind == "RBRACE"))
+                );
+                if is_struct_lit {
+                    self.advance();
+                    let mut fields = Vec::new();
+                    while self.cur().kind != "RBRACE" && self.cur().kind != "EOF" {
+                        let fnm = self.expect("IDENT")?.value;
+                        let fv = if self.eat("COLON") {
+                            self.parse_expr()?
+                        } else {
+                            Expr::Ident(fnm.clone())
+                        };
+                        fields.push((fnm, fv));
+                        if !self.eat("COMMA") { break; }
+                    }
+                    self.expect("RBRACE")?;
+                    return Ok(Expr::StructLit { name, fields });
+                }
+                Ok(Expr::Ident(name))
+            }
+            _ => Err(format!(
+                "E0002: Unexpected token {} ('{}') in expression at {}:{}",
+                self.cur().kind, self.cur().value, self.cur().span.line, self.cur().span.col
+            )),
+        }
+    }
+
+    fn classify_match_pattern(toks: &[Token]) -> MatchPattern {
+        if toks.is_empty() {
+            return MatchPattern { is_wildcard: true, enum_name: None, variant_name: None, bindings: Vec::new(), literal: None, nested_enum_pats: Vec::new() };
+        }
+        // Literal patterns: int, -int, bool, str
+        if toks.len() == 1 && matches!(toks[0].kind.as_str(), "INT" | "FLOAT" | "STRING" | "STR" | "TRUE" | "FALSE") {
+            let k = if toks[0].kind == "TRUE" || toks[0].kind == "FALSE" { "BOOL" } else { toks[0].kind.as_str() };
+            return MatchPattern {
+                is_wildcard: false,
+                enum_name: None,
+                variant_name: None,
+                bindings: Vec::new(),
+                literal: Some((k.to_string(), toks[0].value.clone())),
+                nested_enum_pats: Vec::new(),
+            };
+        }
+        if toks.len() == 2 && toks[0].kind == "MINUS" && matches!(toks[1].kind.as_str(), "INT" | "FLOAT") {
+            return MatchPattern {
+                is_wildcard: false,
+                enum_name: None,
+                variant_name: None,
+                bindings: Vec::new(),
+                literal: Some((toks[1].kind.clone(), format!("-{}", toks[1].value))),
+                nested_enum_pats: Vec::new(),
+            };
+        }
+        // Single `_` or single lowercase identifier (catch-all binding)
+        if toks.len() == 1 && toks[0].kind == "IDENT" {
+            let v = toks[0].value.as_str();
+            if v == "_" {
+                return MatchPattern { is_wildcard: true, enum_name: None, variant_name: None, bindings: Vec::new(), literal: None, nested_enum_pats: Vec::new() };
+            }
+            if v == "None" {
+                return MatchPattern { is_wildcard: false, enum_name: Some("Option".to_string()), variant_name: Some("None".to_string()), bindings: Vec::new(), literal: None, nested_enum_pats: Vec::new() };
+            }
+            if v.chars().next().map_or(false, |c| c.is_ascii_lowercase() || c == '_') {
+                return MatchPattern { is_wildcard: true, enum_name: None, variant_name: None, bindings: vec![v.to_string()], literal: None, nested_enum_pats: Vec::new() };
+            }
+            return MatchPattern { is_wildcard: false, enum_name: None, variant_name: Some(v.to_string()), bindings: Vec::new(), literal: None, nested_enum_pats: Vec::new() };
+        }
+        // Check `Enum::Variant` or `Enum::Variant(a, b)`
+        let mut enum_name = None;
+        let mut bindings = Vec::new();
+        if toks[0].kind == "IDENT" {
+            let (variant_name, mut idx) = if toks.len() >= 3 && toks[1].kind == "COLONCOLON" && toks[2].kind == "IDENT" {
+                enum_name = Some(toks[0].value.clone());
+                (Some(toks[2].value.clone()), 3usize)
+            } else {
+                let v = &toks[0].value;
+                if matches!(v.as_str(), "Some" | "None") {
+                    enum_name = Some("Option".to_string());
+                } else if matches!(v.as_str(), "Ok" | "Err") {
+                    enum_name = Some("Result".to_string());
+                }
+                (Some(v.clone()), 1usize)
+            };
+            let mut nested_enum_pats = Vec::new();
+            if idx < toks.len() && toks[idx].kind == "LPAREN" {
+                idx += 1;
+                let mut field_idx = 0usize;
+                while idx < toks.len() && toks[idx].kind != "RPAREN" {
+                    if toks[idx].kind == "COMMA" {
+                        idx += 1;
+                        continue;
+                    }
+                    if toks[idx].kind == "IDENT"
+                        && idx + 2 < toks.len()
+                        && toks[idx + 1].kind == "COLONCOLON"
+                        && toks[idx + 2].kind == "IDENT"
+                    {
+                        nested_enum_pats.push((field_idx, toks[idx].value.clone(), toks[idx + 2].value.clone()));
+                        bindings.push("_".to_string());
+                        field_idx += 1;
+                        idx += 3;
+                        continue;
+                    }
+                    if toks[idx].kind == "IDENT" {
+                        bindings.push(toks[idx].value.clone());
+                        field_idx += 1;
+                    }
+                    idx += 1;
+                }
+            }
+            return MatchPattern { is_wildcard: false, enum_name, variant_name, bindings, literal: None, nested_enum_pats };
+        }
+        MatchPattern { is_wildcard: false, enum_name: None, variant_name: None, bindings: Vec::new(), literal: None, nested_enum_pats: Vec::new() }
+    }
+}
+
+pub fn parse(tokens: &[Token]) -> Result<ProgramSummary, String> {
+    Parser::new(tokens).parse_program()
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3: Symbol & Arity Static Checker (`E0201`, `E0202`, `E0203`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+enum Arity {
+    Exact(usize),
+    Range(usize, usize),
+}
+
+impl Arity {
+    fn matches(&self, n: usize) -> bool {
+        match *self {
+            Arity::Exact(e) => n == e,
+            Arity::Range(lo, hi) => n >= lo && n <= hi,
+        }
+    }
+
+    fn describe(&self) -> String {
+        match *self {
+            Arity::Exact(e) => format!("{}", e),
+            Arity::Range(lo, hi) => format!("{}..{}", lo, hi),
+        }
+    }
+}
+
+fn builtin_arities() -> HashMap<String, Arity> {
+    let exact: &[(&str, usize)] = &[
+        ("abs", 1), ("ad_add", 3), ("ad_add_bias", 3), ("ad_backward", 2),
+        ("ad_grad", 2), ("ad_matmul", 3), ("ad_mse", 3), ("ad_mul", 3),
+        ("ad_relu", 2), ("ad_scalar", 2), ("ad_sgd_step", 3), ("ad_sigmoid", 2),
+        ("ad_sub", 3), ("ad_sum", 2), ("ad_tanh", 2), ("ad_value", 2),
+        ("ad_var", 3), ("ad_zero_grad", 1), ("ad_tape_new", 0), ("ad_tape_free", 1), ("ad_tape_reset", 1),
+        ("alloc_count", 0), ("alloc_count_reset", 0), ("alloc_live_count", 0), ("alloc_live_reset", 0),
+        ("arena_alloc", 2), ("arena_free", 1), ("arena_new", 1), ("arena_reset", 1),
+        ("argc", 0), ("argv", 1), ("assert_eq", 2), ("assert_near", 3),
+        ("bench_actor_msgs", 1), ("bench_channel_ops", 1),
+        ("block_dim_x", 0), ("block_idx_x", 0),
+        ("channel_i64_close", 1), ("channel_i64_free", 1), ("channel_i64_new", 1),
+        ("channel_i64_recv", 1), ("channel_i64_send", 2),
+        ("clamp", 3), ("cos", 1), ("count_lines", 1), ("count_words", 1),
+        ("elementwise_fma_bench_f32", 1), ("exp", 1), ("fabs", 1), ("fft_1d_bench", 1),
+        ("fs_read", 1), ("fs_write", 2),
+        ("gguf_save_header", 3), ("gguf_verify_magic", 1),
+        ("grad_scalar", 2), ("hessian_scalar", 2), ("http_serve", 3),
+        ("json_count_objects", 2), ("jvp_scalar", 3), ("log", 1),
+        ("lora_forward", 5), ("max", 2), ("min", 2), ("moe_top1_forward", 4),
+        ("mutex_i64_add", 2), ("mutex_i64_free", 1), ("mutex_i64_get", 1), ("mutex_i64_new", 1),
+        ("now_ms", 0), ("now_ns", 0), ("panic", 1), ("parallel_map_reduce_f64", 1),
+        ("peak_rss_kb", 0), ("pow", 2), ("py_eval_f64", 1), ("py_exec", 1),
+        ("safetensors_load", 1), ("safetensors_load_named", 2), ("safetensors_save", 3),
+        ("scaled_dot_product_attention", 3), ("sin", 1), ("sqrt", 1),
+        ("str_byte_at", 2), ("str_concat", 2), ("str_eq", 2), ("str_find", 2),
+        ("str_hash", 1), ("str_is_i64", 1), ("str_len", 1), ("str_parse_i64", 1),
+        ("str_slice", 3), ("str_split_lines", 1), ("str_starts_with", 2),
+        ("tanh", 1), ("tape_free", 1), ("tape_new", 0), ("tape_reset", 1),
+        ("tensor_add", 2), ("tensor_clone", 1), ("tensor_f32_free", 1),
+        ("tensor_f32_matmul", 2), ("tensor_f32_randn", 3), ("tensor_f32_sum", 1),
+        ("tensor_fill", 3), ("tensor_fma", 3), ("tensor_fma_relu", 3),
+        ("tensor_free", 1), ("tensor_get", 3), ("tensor_matmul", 2),
+        ("tensor_mean", 1), ("tensor_mul", 2), ("tensor_ones", 2),
+        ("tensor_print", 1), ("tensor_randn", 3), ("tensor_relu", 1),
+        ("tensor_set", 4), ("tensor_sigmoid", 1), ("tensor_sub", 2),
+        ("tensor_sum", 1), ("tensor_tanh", 1), ("tensor_transpose", 1),
+        ("tensor_zeros", 2), ("thread_idx_x", 0),
+        ("vec_f64_clear", 1), ("vec_f64_free", 1), ("vec_f64_get", 2),
+        ("vec_f64_len", 1), ("vec_f64_new", 0), ("vec_f64_push", 2), ("vec_f64_set", 3),
+        ("vec_filter", 2), ("vec_fold", 3),
+        ("vec_i64_clear", 1), ("vec_i64_free", 1), ("vec_i64_get", 2),
+        ("vec_i64_len", 1), ("vec_i64_new", 0), ("vec_i64_pop", 1),
+        ("vec_i64_push", 2), ("vec_i64_set", 3),
+        ("vec_map", 2), ("vec_max", 1), ("vec_min", 1), ("vec_sum", 1),
+        ("vec_str_clear", 1), ("vec_str_clone", 1), ("vec_str_free", 1), ("vec_str_get", 2),
+        ("vec_str_len", 1), ("vec_str_new", 0), ("vec_str_pop", 1), ("vec_str_push", 2), ("vec_str_set", 3),
+        ("map_i64_clear", 1), ("map_i64_clone", 1), ("map_i64_del", 2), ("map_i64_free", 1),
+        ("map_i64_get", 2), ("map_i64_has", 2), ("map_i64_keys", 1), ("map_i64_len", 1),
+        ("map_i64_new", 0), ("map_i64_set", 3),
+        ("string_new", 1), ("string_from", 1), ("string_len", 1), ("string_is_empty", 1),
+        ("string_push_str", 2), ("string_as_str", 1), ("string_clone", 1), ("string_clear", 1),
+        ("string_eq", 2), ("string_free", 1),
+        ("fs_read_to_string", 1), ("fs_write_string", 2), ("fs_exists", 1), ("fs_remove", 1), ("fs_list_dir", 1),
+        ("env_args", 0), ("env_get", 1), ("env_has", 1), ("env_cwd", 0),
+        ("proc_exit", 1), ("proc_run", 1),
+        ("time_monotonic_ms", 0), ("time_unix_ms", 0), ("time_sleep_ms", 1),
+        ("json_is_valid", 1), ("json_escape", 1), ("json_has_key", 2), ("json_get_str", 2), ("json_get_i64", 2),
+        ("net_tcp_listen", 2), ("net_tcp_local_port", 1), ("net_tcp_accept", 2), ("net_tcp_connect", 3), ("net_tcp_send", 2), ("net_tcp_recv", 3), ("net_tcp_close", 1),
+        // Built-in Option/Result constructors
+        ("Some", 1), ("Ok", 1), ("Err", 1),
+        ("Option::Some", 1), ("Result::Ok", 1), ("Result::Err", 1),
+    ];
+    let mut m = HashMap::with_capacity(exact.len() + 8);
+    for &(name, arity) in exact {
+        m.insert(name.to_string(), Arity::Exact(arity));
+    }
+    m.insert("print".to_string(), Arity::Range(1, 32));
+    m.insert("println".to_string(), Arity::Range(0, 32));
+    m.insert("assert".to_string(), Arity::Range(1, 2));
+    m
+}
+
+struct SymbolChecker<'a> {
+    symbols: &'a HashMap<String, Arity>,
+    has_uses: bool,
+    scopes: Vec<HashSet<String>>,
+    diags: Vec<Diag>,
+}
+
+impl<'a> SymbolChecker<'a> {
+    fn new(symbols: &'a HashMap<String, Arity>, has_uses: bool, globals: HashSet<String>) -> Self {
+        Self {
+            symbols,
+            has_uses,
+            scopes: vec![globals],
+            diags: Vec::new(),
+        }
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashSet::new());
+    }
+
+    fn pop_scope(&mut self) {
+        if self.scopes.len() > 1 {
+            self.scopes.pop();
+        }
+    }
+
+    fn define_local(&mut self, name: &str) {
+        if let Some(top) = self.scopes.last_mut() {
+            if name.starts_with('(') && name.ends_with(')') {
+                for part in name[1..name.len() - 1].split(',') {
+                    let p = part.trim();
+                    if !p.is_empty() {
+                        top.insert(p.to_string());
+                    }
+                }
+            } else {
+                top.insert(name.to_string());
+            }
+        }
+    }
+
+    fn is_local(&self, name: &str) -> bool {
+        self.scopes.iter().rev().any(|s| s.contains(name))
+    }
+
+    fn check_stmts(&mut self, stmts: &[Stmt]) {
+        for s in stmts {
+            match s {
+                Stmt::Let { name, value, .. } => {
+                    self.check_expr(value);
+                    self.define_local(name);
+                }
+                Stmt::Assign { value, .. } => {
+                    self.check_expr(value);
+                }
+                Stmt::Return { value, .. } => {
+                    if let Some(v) = value {
+                        self.check_expr(v);
+                    }
+                }
+                Stmt::If { cond, then_body, else_body } => {
+                    self.check_expr(cond);
+                    self.push_scope();
+                    self.check_stmts(then_body);
+                    self.pop_scope();
+                    self.push_scope();
+                    self.check_stmts(else_body);
+                    self.pop_scope();
+                }
+                Stmt::While { cond, body } => {
+                    self.check_expr(cond);
+                    self.push_scope();
+                    self.check_stmts(body);
+                    self.pop_scope();
+                }
+                Stmt::For { var, start, end, body, .. } => {
+                    self.check_expr(start);
+                    self.check_expr(end);
+                    self.push_scope();
+                    self.define_local(var);
+                    self.check_stmts(body);
+                    self.pop_scope();
+                }
+                Stmt::Loop { body } | Stmt::Spawn { body } => {
+                    self.push_scope();
+                    self.check_stmts(body);
+                    self.pop_scope();
+                }
+                Stmt::Expr(e) => self.check_expr(e),
+                Stmt::Break | Stmt::Continue => {}
+            }
+        }
+    }
+
+    fn check_expr(&mut self, e: &Expr) {
+        match e {
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Str(_) | Expr::FString(_) | Expr::Ident(_) | Expr::Path(_) => {}
+            Expr::Unary { operand, .. } | Expr::Try(operand) => self.check_expr(operand),
+            Expr::Binary { left, right, .. } => {
+                self.check_expr(left);
+                self.check_expr(right);
+            }
+            Expr::Call { callee, args, line, col } => {
+                for a in args {
+                    self.check_expr(a);
+                }
+                match callee.as_ref() {
+                    Expr::Ident(name) => {
+                        if !self.is_local(name) {
+                            if let Some(arity) = self.symbols.get(name) {
+                                if !arity.matches(args.len()) {
+                                    let exp = arity.describe();
+                                    self.diags.push(Diag {
+                                        code: "E0203",
+                                        line: *line,
+                                        col: *col,
+                                        msg: format!("{} expects {} args, got {}", name, exp, args.len()),
+                                        fix: format!("pass {} args", exp),
+                                    });
+                                }
+                            } else if !self.has_uses {
+                                self.diags.push(Diag {
+                                    code: "E0202",
+                                    line: *line,
+                                    col: *col,
+                                    msg: format!("undefined fn {}", name),
+                                    fix: format!("define {}", name),
+                                });
+                            }
+                        }
+                    }
+                    Expr::Path(segs) => {
+                        let full = segs.join("::");
+                        if let Some(arity) = self.symbols.get(&full) {
+                            if !arity.matches(args.len()) {
+                                let exp = arity.describe();
+                                self.diags.push(Diag {
+                                    code: "E0203",
+                                    line: *line,
+                                    col: *col,
+                                    msg: format!("{} expects {} args, got {}", full, exp, args.len()),
+                                    fix: format!("pass {} args", exp),
+                                });
+                            }
+                        }
+                    }
+                    other => self.check_expr(other),
+                }
+            }
+            Expr::Launch { kernel, cfg_args, args, line, col } => {
+                for c in cfg_args { self.check_expr(c); }
+                for a in args { self.check_expr(a); }
+                if let Some(arity) = self.symbols.get(kernel) {
+                    if !arity.matches(args.len()) {
+                        let exp = arity.describe();
+                        self.diags.push(Diag {
+                            code: "E0203",
+                            line: *line,
+                            col: *col,
+                            msg: format!("{} expects {} args, got {}", kernel, exp, args.len()),
+                            fix: format!("pass {} args", exp),
+                        });
+                    }
+                } else if !self.has_uses {
+                    self.diags.push(Diag {
+                        code: "E0202",
+                        line: *line,
+                        col: *col,
+                        msg: format!("undefined fn {}", kernel),
+                        fix: format!("define {}", kernel),
+                    });
+                }
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                self.check_expr(receiver);
+                for a in args {
+                    self.check_expr(a);
+                }
+            }
+            Expr::Field { object, .. } => self.check_expr(object),
+            Expr::Index { object, index } => {
+                self.check_expr(object);
+                self.check_expr(index);
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, v) in fields {
+                    self.check_expr(v);
+                }
+            }
+            Expr::ArrayLit(es) | Expr::TupleLit(es) => {
+                for x in es {
+                    self.check_expr(x);
+                }
+            }
+            Expr::IfExpr { cond, then_e, else_e } => {
+                self.check_expr(cond);
+                self.check_expr(then_e);
+                self.check_expr(else_e);
+            }
+            Expr::Match { scrutinee, arm_bodies, .. } => {
+                self.check_expr(scrutinee);
+                for body in arm_bodies {
+                    self.push_scope();
+                    self.check_stmts(body);
+                    self.pop_scope();
+                }
+            }
+            Expr::Closure { params, body, .. } => {
+                self.push_scope();
+                for p in params {
+                    self.define_local(p);
+                }
+                self.check_stmts(body);
+                self.pop_scope();
+            }
+        }
+    }
+}
+
+pub fn check_symbols_and_arity(prog: &ProgramSummary) -> Vec<Diag> {
+    let mut symbols = builtin_arities();
+    let mut diags: Vec<Diag> = Vec::new();
+    let mut user_fns: HashSet<String> = HashSet::new();
+
+    // Register enum variants
+    for en in &prog.enums {
+        for v in &en.variants {
+            let ar = Arity::Exact(v.payload_types.len());
+            symbols.insert(format!("{}::{}", en.name, v.name), ar);
+            symbols.entry(v.name.clone()).or_insert(ar);
+        }
+    }
+
+    // Register extern functions
+    for ef in &prog.extern_fns {
+        symbols.insert(ef.name.clone(), Arity::Exact(ef.params.len()));
+    }
+
+    // Register impl methods (Type::method)
+    for imp in &prog.impls {
+        for m in &imp.methods {
+            let total = m.params.len();
+            let non_self = m.params.iter().filter(|p| p.as_str() != "self").count();
+            let ar = if non_self == total {
+                Arity::Exact(total)
+            } else {
+                Arity::Range(non_self, total)
+            };
+            symbols.insert(format!("{}::{}", imp.target, m.name), ar);
+        }
+    }
+
+    // Register top-level user functions & detect duplicates (E0201)
+    for f in &prog.functions {
+        if !user_fns.insert(f.name.clone()) {
+            diags.push(Diag {
+                code: "E0201",
+                line: f.line,
+                col: f.col,
+                msg: format!("duplicate fn {}", f.name),
+                fix: format!("rename {}", f.name),
+            });
+        } else {
+            symbols.insert(f.name.clone(), Arity::Exact(f.params.len()));
+            if f.is_diff {
+                // @diff fn foo(...) auto-generates foo_grad(...)
+                symbols.insert(format!("{}_grad", f.name), Arity::Exact(f.params.len()));
+                for pi in 0..f.params.len() {
+                    symbols.insert(format!("{}_d{}", f.name, pi), Arity::Exact(f.params.len()));
+                }
+            }
+        }
+    }
+
+    let mut globals: HashSet<String> = HashSet::new();
+    for c in &prog.consts {
+        globals.insert(c.name.clone());
+    }
+
+    let mut checker = SymbolChecker::new(&symbols, !prog.uses.is_empty(), globals);
+    for f in &prog.functions {
+        checker.push_scope();
+        for p in &f.params {
+            checker.define_local(p);
+        }
+        checker.check_stmts(&f.body);
+        checker.pop_scope();
+    }
+    for imp in &prog.impls {
+        for m in &imp.methods {
+            checker.push_scope();
+            for p in &m.params {
+                checker.define_local(p);
+            }
+            checker.check_stmts(&m.body);
+            checker.pop_scope();
+        }
+    }
+
+    diags.extend(checker.diags);
+    if diags.is_empty() {
+        diags.extend(check_stage4_types(prog));
+    }
+    diags
+}
+
+// ── Stage 4: Basic Type Checker (Scalar, Struct Field, Enum, Return, Call) ──
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SimpleTy {
+    Int,
+    Float,
+    Bool,
+    Str,
+    Void,
+    VecI64,
+    VecF64,
+    VecStr,
+    MapI64,
+    OwnedString,
+    Struct(String),
+    Enum(String),
+    Any,
+}
+
+impl SimpleTy {
+    fn label(&self) -> String {
+        match self {
+            SimpleTy::Int => "i64".to_string(),
+            SimpleTy::Float => "f64".to_string(),
+            SimpleTy::Bool => "bool".to_string(),
+            SimpleTy::Str => "str".to_string(),
+            SimpleTy::Void => "void".to_string(),
+            SimpleTy::VecI64 => "VecI64".to_string(),
+            SimpleTy::VecF64 => "VecF64".to_string(),
+            SimpleTy::VecStr => "VecStr".to_string(),
+            SimpleTy::MapI64 => "MapI64".to_string(),
+            SimpleTy::OwnedString => "String".to_string(),
+            SimpleTy::Struct(s) => s.clone(),
+            SimpleTy::Enum(e) => e.clone(),
+            SimpleTy::Any => "any".to_string(),
+        }
+    }
+    fn compat(&self, other: &SimpleTy) -> bool {
+        if *self == SimpleTy::Any || *other == SimpleTy::Any {
+            return true;
+        }
+        self == other
+    }
+    fn compat_with(&self, other: &SimpleTy, c_like_enums: &HashSet<String>) -> bool {
+        if self.compat(other) { return true; }
+        match (self, other) {
+            (SimpleTy::Int, SimpleTy::Enum(e)) | (SimpleTy::Enum(e), SimpleTy::Int) => c_like_enums.contains(e),
+            _ => false,
+        }
+    }
+}
+
+fn parse_simple_ty(raw: &str, structs: &HashSet<String>, enums: &HashSet<String>, self_ty: Option<&str>) -> SimpleTy {
+    let mut s = raw.trim();
+    // Strip leading & / &mut / * / *mut / *const
+    loop {
+        if let Some(rest) = s.strip_prefix("&mut ") { s = rest.trim(); continue; }
+        if let Some(rest) = s.strip_prefix("&mut") { s = rest.trim(); continue; }
+        if let Some(rest) = s.strip_prefix('&') { s = rest.trim(); continue; }
+        if let Some(rest) = s.strip_prefix("*mut ") { s = rest.trim(); continue; }
+        if let Some(rest) = s.strip_prefix("*const ") { s = rest.trim(); continue; }
+        if let Some(rest) = s.strip_prefix('*') { s = rest.trim(); continue; }
+        break;
+    }
+    // Strip generic args <...> to inspect base name
+    let base = match s.find('<') {
+        Some(idx) => s[..idx].trim(),
+        None => s,
+    };
+    if base == "Self" {
+        if let Some(st) = self_ty {
+            if structs.contains(st) { return SimpleTy::Struct(st.to_string()); }
+            if enums.contains(st) { return SimpleTy::Enum(st.to_string()); }
+        }
+        return SimpleTy::Any;
+    }
+    match base {
+        "i64" | "i32" | "i16" | "i8" | "u64" | "u32" | "u16" | "u8" | "usize" | "isize" => SimpleTy::Int,
+        "f64" | "f32" => SimpleTy::Float,
+        "bool" => SimpleTy::Bool,
+        "str" => SimpleTy::Str,
+        "String" => SimpleTy::OwnedString,
+        "void" | "()" | "" => SimpleTy::Void,
+        "VecI64" => SimpleTy::VecI64,
+        "VecF64" => SimpleTy::VecF64,
+        "VecStr" => SimpleTy::VecStr,
+        "MapI64" => SimpleTy::MapI64,
+        other => {
+            if structs.contains(other) {
+                SimpleTy::Struct(other.to_string())
+            } else if enums.contains(other) {
+                SimpleTy::Enum(other.to_string())
+            } else {
+                SimpleTy::Any
+            }
+        }
+    }
+}
+
+fn builtin_ret_ty(name: &str) -> SimpleTy {
+    match name {
+        "str_len" | "str_find" | "str_byte_at" | "str_parse_i64" | "str_hash"
+        | "argc" | "now_ns" | "count_lines" | "count_words"
+        | "vec_i64_len" | "vec_i64_get" | "vec_i64_pop" | "vec_f64_len"
+        | "vec_str_len" | "map_i64_len" | "map_i64_get" | "string_len"
+        | "proc_run" | "time_monotonic_ms" | "time_unix_ms" | "json_get_i64"
+        | "net_tcp_listen" | "net_tcp_local_port" | "net_tcp_accept" | "net_tcp_connect" | "net_tcp_send" => SimpleTy::Int,
+        "str_eq" | "str_starts_with" | "str_is_i64" | "fs_write"
+        | "map_i64_set" | "map_i64_has" | "map_i64_del"
+        | "string_is_empty" | "string_eq" | "fs_write_string" | "fs_exists" | "fs_remove" | "env_has"
+        | "json_is_valid" | "json_has_key" => SimpleTy::Bool,
+        "str_concat" | "str_slice" | "argv" | "fs_read" | "vec_str_get" | "vec_str_pop" | "string_as_str" => SimpleTy::Str,
+        "sqrt" | "sin" | "cos" | "exp" | "log" | "tanh" | "fabs" | "abs" | "pow"
+        | "vec_f64_get" | "ad_scalar" | "now_ms" => SimpleTy::Float,
+        "vec_i64_new" => SimpleTy::VecI64,
+        "vec_f64_new" => SimpleTy::VecF64,
+        "vec_str_new" | "vec_str_clone" | "map_i64_keys" | "fs_list_dir" | "env_args" | "str_split_lines" => SimpleTy::VecStr,
+        "map_i64_new" | "map_i64_clone" => SimpleTy::MapI64,
+        "string_new" | "string_from" | "string_clone" | "fs_read_to_string" | "env_get" | "env_cwd"
+        | "json_escape" | "json_get_str" | "net_tcp_recv" => SimpleTy::OwnedString,
+        "print" | "println" | "assert" | "assert_eq" | "assert_near" | "panic"
+        | "string_push_str" | "string_clear" | "string_free" | "proc_exit" | "time_sleep_ms" | "net_tcp_close" => SimpleTy::Void,
+        _ => SimpleTy::Any,
+    }
+}
+
+struct Stage4Checker<'a> {
+    struct_fields: &'a HashMap<String, HashMap<String, SimpleTy>>,
+    enum_variants: &'a HashMap<String, HashMap<String, Vec<SimpleTy>>>,
+    fn_sigs: &'a HashMap<String, (Vec<SimpleTy>, SimpleTy)>,
+    method_sigs: &'a HashMap<(String, String), (Vec<SimpleTy>, SimpleTy)>,
+    struct_names: &'a HashSet<String>,
+    enum_names: &'a HashSet<String>,
+    c_like_enums: &'a HashSet<String>,
+    const_tys: &'a HashMap<String, SimpleTy>,
+    scopes: Vec<HashMap<String, SimpleTy>>,
+    cur_ret: SimpleTy,
+    cur_self: Option<String>,
+    diags: Vec<Diag>,
+}
+
+impl<'a> Stage4Checker<'a> {
+    fn push_scope(&mut self) { self.scopes.push(HashMap::new()); }
+    fn pop_scope(&mut self) { self.scopes.pop(); }
+    fn def(&mut self, name: &str, ty: SimpleTy) {
+        if let Some(s) = self.scopes.last_mut() {
+            s.insert(name.to_string(), ty);
+        }
+    }
+    fn lookup(&self, name: &str) -> SimpleTy {
+        for s in self.scopes.iter().rev() {
+            if let Some(t) = s.get(name) { return t.clone(); }
+        }
+        if let Some(t) = self.const_tys.get(name) { return t.clone(); }
+        SimpleTy::Any
+    }
+    fn err(&mut self, code: &'static str, line: usize, col: usize, msg: String, fix: &str) {
+        self.diags.push(Diag { code, line, col, msg, fix: fix.to_string() });
+    }
+
+    fn infer_expr(&mut self, e: &Expr, line: usize, col: usize) -> SimpleTy {
+        match e {
+            Expr::Int(_) => SimpleTy::Int,
+            Expr::Float(_) => SimpleTy::Float,
+            Expr::Bool(_) => SimpleTy::Bool,
+            Expr::Str(_) | Expr::FString(_) => SimpleTy::Str,
+            Expr::Ident(name) => self.lookup(name),
+            Expr::Path(segs) => {
+                if segs.len() == 2 {
+                    let ename = &segs[0];
+                    let vname = &segs[1];
+                    if let Some(vmap) = self.enum_variants.get(ename) {
+                        if !vmap.contains_key(vname) {
+                            self.err("E0202", line, col, format!("{} has no variant {}", ename, vname), "fix variant");
+                        }
+                        return SimpleTy::Enum(ename.clone());
+                    }
+                }
+                SimpleTy::Any
+            }
+            Expr::Unary { op, operand } => {
+                let ot = self.infer_expr(operand, line, col);
+                match op.as_str() {
+                    "!" => {
+                        if !ot.compat_with(&SimpleTy::Bool, self.c_like_enums) {
+                            self.err("E0201", line, col, format!("! expected bool, got {}", ot.label()), "use bool");
+                        }
+                        SimpleTy::Bool
+                    }
+                    "-" => ot,
+                    _ => ot,
+                }
+            }
+            Expr::Binary { op, left, right } => {
+                let lt = self.infer_expr(left, line, col);
+                let rt = self.infer_expr(right, line, col);
+                match op.as_str() {
+                    "==" | "!=" | "<" | "<=" | ">" | ">=" => SimpleTy::Bool,
+                    "&&" | "||" => {
+                        if !lt.compat_with(&SimpleTy::Bool, self.c_like_enums) {
+                            self.err("E0201", line, col, format!("{} lhs expected bool, got {}", op, lt.label()), "use bool");
+                        }
+                        if !rt.compat_with(&SimpleTy::Bool, self.c_like_enums) {
+                            self.err("E0201", line, col, format!("{} rhs expected bool, got {}", op, rt.label()), "use bool");
+                        }
+                        SimpleTy::Bool
+                    }
+                    "+" | "-" | "*" | "/" | "%" => {
+                        if lt == SimpleTy::Str || rt == SimpleTy::Str || lt == SimpleTy::Bool || rt == SimpleTy::Bool {
+                            self.err("E0201", line, col, format!("invalid op {} on {}, {}", op, lt.label(), rt.label()), "fix types");
+                            return SimpleTy::Any;
+                        }
+                        if lt == SimpleTy::Float || rt == SimpleTy::Float {
+                            SimpleTy::Float
+                        } else if lt == SimpleTy::Int && rt == SimpleTy::Int {
+                            SimpleTy::Int
+                        } else {
+                            SimpleTy::Any
+                        }
+                    }
+                    _ => SimpleTy::Any,
+                }
+            }
+            Expr::Field { object, field } => {
+                let ot = self.infer_expr(object, line, col);
+                if let SimpleTy::Struct(ref sname) = ot {
+                    if let Some(fmap) = self.struct_fields.get(sname) {
+                        if let Some(fty) = fmap.get(field) {
+                            return fty.clone();
+                        } else {
+                            self.err("E0202", line, col, format!("{} has no field {}", sname, field), "fix field");
+                            return SimpleTy::Any;
+                        }
+                    }
+                }
+                SimpleTy::Any
+            }
+            Expr::StructLit { name, fields } => {
+                let mut seen: HashSet<String> = HashSet::new();
+                let mut fvals: Vec<(String, SimpleTy)> = Vec::new();
+                for (fname, fexpr) in fields {
+                    let ft = self.infer_expr(fexpr, line, col);
+                    seen.insert(fname.clone());
+                    fvals.push((fname.clone(), ft));
+                }
+                if let Some(fmap) = self.struct_fields.get(name) {
+                    for (fname, got_ty) in &fvals {
+                        match fmap.get(fname) {
+                            None => self.err("E0202", line, col, format!("{} has no field {}", name, fname), "fix field"),
+                            Some(exp_ty) => {
+                                if !exp_ty.compat_with(got_ty, self.c_like_enums) {
+                                    self.err("E0201", line, col, format!("field {} expected {}, got {}", fname, exp_ty.label(), got_ty.label()), "fix type");
+                                }
+                            }
+                        }
+                    }
+                    for req in fmap.keys() {
+                        if !seen.contains(req) {
+                            self.err("E0201", line, col, format!("{} missing field {}", name, req), &format!("add {}", req));
+                        }
+                    }
+                    return SimpleTy::Struct(name.clone());
+                }
+                SimpleTy::Any
+            }
+            Expr::Call { callee, args, line: cl, col: cc } => {
+                let arg_tys: Vec<SimpleTy> = args.iter().map(|a| self.infer_expr(a, *cl, *cc)).collect();
+                match callee.as_ref() {
+                    Expr::Ident(fname) => {
+                        if let Some((ptys, rty)) = self.fn_sigs.get(fname) {
+                            if ptys.len() == arg_tys.len() {
+                                for (idx, (pt, at)) in ptys.iter().zip(arg_tys.iter()).enumerate() {
+                                    if !pt.compat_with(at, self.c_like_enums) {
+                                        self.err("E0201", *cl, *cc, format!("{} arg {} expected {}, got {}", fname, idx, pt.label(), at.label()), "fix arg");
+                                    }
+                                }
+                            }
+                            return rty.clone();
+                        }
+                        builtin_ret_ty(fname)
+                    }
+                    Expr::Path(segs) if segs.len() == 2 => {
+                        let ename = &segs[0];
+                        let vname = &segs[1];
+                        if let Some(vmap) = self.enum_variants.get(ename) {
+                            match vmap.get(vname) {
+                                None => self.err("E0202", *cl, *cc, format!("{} has no variant {}", ename, vname), "fix variant"),
+                                Some(ptys) => {
+                                    if ptys.len() == arg_tys.len() {
+                                        for (idx, (pt, at)) in ptys.iter().zip(arg_tys.iter()).enumerate() {
+                                            if !pt.compat_with(at, self.c_like_enums) {
+                                                self.err("E0201", *cl, *cc, format!("{}::{} arg {} expected {}, got {}", ename, vname, idx, pt.label(), at.label()), "fix arg");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            return SimpleTy::Enum(ename.clone());
+                        }
+                        if let Some((_, rty)) = self.method_sigs.get(&(ename.clone(), vname.clone())) {
+                            return rty.clone();
+                        }
+                        SimpleTy::Any
+                    }
+                    _ => SimpleTy::Any,
+                }
+            }
+            Expr::MethodCall { receiver, method, args } => {
+                let rty = self.infer_expr(receiver, line, col);
+                for a in args { self.infer_expr(a, line, col); }
+                match rty {
+                    SimpleTy::VecI64 => match method.as_str() {
+                        "len" | "get" | "pop" | "sum" | "min" | "max" | "fold" => SimpleTy::Int,
+                        "map" | "filter" => SimpleTy::VecI64,
+                        "push" | "set" | "clear" | "free" => SimpleTy::Void,
+                        _ => SimpleTy::Any,
+                    },
+                    SimpleTy::VecF64 => match method.as_str() {
+                        "len" => SimpleTy::Int,
+                        "get" | "sum" | "min" | "max" | "fold" => SimpleTy::Float,
+                        "map" | "filter" => SimpleTy::VecF64,
+                        "push" | "set" | "clear" | "free" => SimpleTy::Void,
+                        _ => SimpleTy::Any,
+                    },
+                    SimpleTy::VecStr => match method.as_str() {
+                        "len" => SimpleTy::Int,
+                        "get" | "pop" => SimpleTy::Str,
+                        "clone" => SimpleTy::VecStr,
+                        "push" | "set" | "clear" | "free" => SimpleTy::Void,
+                        _ => SimpleTy::Any,
+                    },
+                    SimpleTy::MapI64 => match method.as_str() {
+                        "len" | "get" => SimpleTy::Int,
+                        "set" | "has" | "del" => SimpleTy::Bool,
+                        "clone" => SimpleTy::MapI64,
+                        "keys" => SimpleTy::VecStr,
+                        "clear" | "free" => SimpleTy::Void,
+                        _ => SimpleTy::Any,
+                    },
+                    SimpleTy::OwnedString => match method.as_str() {
+                        "len" => SimpleTy::Int,
+                        "is_empty" | "eq" => SimpleTy::Bool,
+                        "as_str" => SimpleTy::Str,
+                        "clone" => SimpleTy::OwnedString,
+                        "push_str" | "clear" | "free" => SimpleTy::Void,
+                        _ => SimpleTy::Any,
+                    },
+                    SimpleTy::Struct(ref sname) => {
+                        if let Some((_, ret)) = self.method_sigs.get(&(sname.clone(), method.clone())) {
+                            ret.clone()
+                        } else {
+                            SimpleTy::Any
+                        }
+                    }
+                    _ => SimpleTy::Any,
+                }
+            }
+            Expr::Index { object, index } => {
+                let ot = self.infer_expr(object, line, col);
+                self.infer_expr(index, line, col);
+                match ot {
+                    SimpleTy::VecI64 => SimpleTy::Int,
+                    SimpleTy::VecF64 => SimpleTy::Float,
+                    SimpleTy::VecStr => SimpleTy::Str,
+                    _ => SimpleTy::Any,
+                }
+            }
+            Expr::ArrayLit(els) => {
+                let mut first = SimpleTy::Any;
+                for (i, el) in els.iter().enumerate() {
+                    let t = self.infer_expr(el, line, col);
+                    if i == 0 { first = t; }
+                }
+                match first {
+                    SimpleTy::Int => SimpleTy::VecI64,
+                    SimpleTy::Float => SimpleTy::VecF64,
+                    SimpleTy::Str => SimpleTy::VecStr,
+                    _ => SimpleTy::Any,
+                }
+            }
+            Expr::TupleLit(els) => {
+                for el in els { self.infer_expr(el, line, col); }
+                SimpleTy::Any
+            }
+            Expr::Try(inner) => { self.infer_expr(inner, line, col); SimpleTy::Any }
+            Expr::Launch { cfg_args, args, line: ll, col: lc, .. } => {
+                for a in cfg_args { self.infer_expr(a, *ll, *lc); }
+                for a in args { self.infer_expr(a, *ll, *lc); }
+                SimpleTy::Void
+            }
+            Expr::IfExpr { cond, then_e, else_e } => {
+                let ct = self.infer_expr(cond, line, col);
+                if !ct.compat_with(&SimpleTy::Bool, self.c_like_enums) {
+                    self.err("E0201", line, col, format!("if cond expected bool, got {}", ct.label()), "use bool");
+                }
+                let tt = self.infer_expr(then_e, line, col);
+                let _et = self.infer_expr(else_e, line, col);
+                tt
+            }
+            Expr::Match { scrutinee, arm_bodies, .. } => {
+                self.infer_expr(scrutinee, line, col);
+                for ab in arm_bodies {
+                    self.push_scope();
+                    self.check_stmts(ab, false, line, col);
+                    self.pop_scope();
+                }
+                SimpleTy::Any
+            }
+            Expr::Closure { params, body, .. } => {
+                self.push_scope();
+                for p in params { self.def(p, SimpleTy::Any); }
+                let prev = self.cur_ret.clone();
+                self.cur_ret = SimpleTy::Any;
+                self.check_stmts(body, false, line, col);
+                self.cur_ret = prev;
+                self.pop_scope();
+                SimpleTy::Any
+            }
+        }
+    }
+
+    fn check_stmts(&mut self, stmts: &[Stmt], is_fn_body: bool, fn_line: usize, fn_col: usize) {
+        let len = stmts.len();
+        for (idx, st) in stmts.iter().enumerate() {
+            let is_tail = is_fn_body && idx + 1 == len;
+            match st {
+                Stmt::Let { name, ty, value, line, col, .. } => {
+                    let vt = self.infer_expr(value, *line, *col);
+                    let final_ty = if let Some(ref raw_ty) = ty {
+                        let ann = parse_simple_ty(raw_ty, self.struct_names, self.enum_names, self.cur_self.as_deref());
+                        if !ann.compat_with(&vt, self.c_like_enums) {
+                            self.err("E0201", *line, *col, format!("let {} expected {}, got {}", name, ann.label(), vt.label()), "fix type");
+                        }
+                        if ann != SimpleTy::Any { ann } else { vt }
+                    } else {
+                        vt
+                    };
+                    if name.starts_with('(') && name.ends_with(')') {
+                        for part in name[1..name.len()-1].split(',') {
+                            let p = part.trim();
+                            if !p.is_empty() { self.def(p, SimpleTy::Any); }
+                        }
+                    } else {
+                        self.def(name, final_ty);
+                    }
+                }
+                Stmt::Assign { value, .. } => {
+                    self.infer_expr(value, fn_line, fn_col);
+                }
+                Stmt::Return { value, line, col } => {
+                    let got = match value {
+                        Some(v) => self.infer_expr(v, *line, *col),
+                        None => SimpleTy::Void,
+                    };
+                    if !self.cur_ret.compat_with(&got, self.c_like_enums) {
+                        self.err("E0201", *line, *col, format!("return expected {}, got {}", self.cur_ret.label(), got.label()), "fix return");
+                    }
+                }
+                Stmt::If { cond, then_body, else_body } => {
+                    let ct = self.infer_expr(cond, fn_line, fn_col);
+                    if !ct.compat_with(&SimpleTy::Bool, self.c_like_enums) {
+                        self.err("E0201", fn_line, fn_col, format!("if cond expected bool, got {}", ct.label()), "use bool");
+                    }
+                    self.push_scope();
+                    self.check_stmts(then_body, false, fn_line, fn_col);
+                    self.pop_scope();
+                    self.push_scope();
+                    self.check_stmts(else_body, false, fn_line, fn_col);
+                    self.pop_scope();
+                }
+                Stmt::While { cond, body } => {
+                    let ct = self.infer_expr(cond, fn_line, fn_col);
+                    if !ct.compat_with(&SimpleTy::Bool, self.c_like_enums) {
+                        self.err("E0201", fn_line, fn_col, format!("while cond expected bool, got {}", ct.label()), "use bool");
+                    }
+                    self.push_scope();
+                    self.check_stmts(body, false, fn_line, fn_col);
+                    self.pop_scope();
+                }
+                Stmt::For { var, start, end, body, .. } => {
+                    self.infer_expr(start, fn_line, fn_col);
+                    self.infer_expr(end, fn_line, fn_col);
+                    self.push_scope();
+                    self.def(var, SimpleTy::Int);
+                    self.check_stmts(body, false, fn_line, fn_col);
+                    self.pop_scope();
+                }
+                Stmt::Loop { body } | Stmt::Spawn { body } => {
+                    self.push_scope();
+                    self.check_stmts(body, false, fn_line, fn_col);
+                    self.pop_scope();
+                }
+                Stmt::Break | Stmt::Continue => {}
+                Stmt::Expr(e) => {
+                    let et = self.infer_expr(e, fn_line, fn_col);
+                    if is_tail && self.cur_ret != SimpleTy::Void && self.cur_ret != SimpleTy::Any {
+                        if !self.cur_ret.compat_with(&et, self.c_like_enums) {
+                            self.err("E0201", fn_line, fn_col, format!("return expected {}, got {}", self.cur_ret.label(), et.label()), "fix return");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn check_stage4_types(prog: &ProgramSummary) -> Vec<Diag> {
+    let struct_names: HashSet<String> = prog.structs.iter().map(|s| s.name.clone()).collect();
+    let enum_names: HashSet<String> = prog.enums.iter().map(|e| e.name.clone()).collect();
+    let c_like_enums: HashSet<String> = prog.enums.iter()
+        .filter(|e| e.variants.iter().all(|v| v.payload_types.is_empty()))
+        .map(|e| e.name.clone())
+        .collect();
+
+    let mut struct_fields: HashMap<String, HashMap<String, SimpleTy>> = HashMap::new();
+    for st in &prog.structs {
+        let mut fm = HashMap::new();
+        for (fnm, fty) in &st.fields {
+            fm.insert(fnm.clone(), parse_simple_ty(fty, &struct_names, &enum_names, Some(&st.name)));
+        }
+        struct_fields.insert(st.name.clone(), fm);
+    }
+
+    let mut enum_variants: HashMap<String, HashMap<String, Vec<SimpleTy>>> = HashMap::new();
+    for en in &prog.enums {
+        let mut vm = HashMap::new();
+        for v in &en.variants {
+            let ptys: Vec<SimpleTy> = v.payload_types.iter()
+                .map(|t| parse_simple_ty(t, &struct_names, &enum_names, Some(&en.name)))
+                .collect();
+            vm.insert(v.name.clone(), ptys);
+        }
+        enum_variants.insert(en.name.clone(), vm);
+    }
+
+    let mut fn_sigs: HashMap<String, (Vec<SimpleTy>, SimpleTy)> = HashMap::new();
+    for f in &prog.functions {
+        let ptys: Vec<SimpleTy> = f.param_types.iter()
+            .map(|(_, t)| parse_simple_ty(t, &struct_names, &enum_names, None))
+            .collect();
+        let rty = parse_simple_ty(&f.return_type, &struct_names, &enum_names, None);
+        fn_sigs.insert(f.name.clone(), (ptys, rty));
+    }
+    for ef in &prog.extern_fns {
+        let ptys: Vec<SimpleTy> = ef.param_types.iter()
+            .map(|(_, t)| parse_simple_ty(t, &struct_names, &enum_names, None))
+            .collect();
+        let rty = parse_simple_ty(&ef.return_type, &struct_names, &enum_names, None);
+        fn_sigs.insert(ef.name.clone(), (ptys, rty));
+    }
+
+    let mut method_sigs: HashMap<(String, String), (Vec<SimpleTy>, SimpleTy)> = HashMap::new();
+    for imp in &prog.impls {
+        for m in &imp.methods {
+            let ptys: Vec<SimpleTy> = m.param_types.iter()
+                .map(|(_, t)| parse_simple_ty(t, &struct_names, &enum_names, Some(&imp.target)))
+                .collect();
+            let rty = parse_simple_ty(&m.return_type, &struct_names, &enum_names, Some(&imp.target));
+            method_sigs.insert((imp.target.clone(), m.name.clone()), (ptys, rty));
+        }
+    }
+
+    let mut const_tys: HashMap<String, SimpleTy> = HashMap::new();
+    for c in &prog.consts {
+        const_tys.insert(c.name.clone(), parse_simple_ty(&c.ty, &struct_names, &enum_names, None));
+    }
+
+    let mut tc = Stage4Checker {
+        struct_fields: &struct_fields,
+        enum_variants: &enum_variants,
+        fn_sigs: &fn_sigs,
+        method_sigs: &method_sigs,
+        struct_names: &struct_names,
+        enum_names: &enum_names,
+        c_like_enums: &c_like_enums,
+        const_tys: &const_tys,
+        scopes: Vec::new(),
+        cur_ret: SimpleTy::Void,
+        cur_self: None,
+        diags: Vec::new(),
+    };
+
+    for f in &prog.functions {
+        if f.body.is_empty() { continue; }
+        tc.cur_self = None;
+        tc.cur_ret = parse_simple_ty(&f.return_type, &struct_names, &enum_names, None);
+        tc.push_scope();
+        for (pn, pt) in &f.param_types {
+            let sty = parse_simple_ty(pt, &struct_names, &enum_names, None);
+            tc.def(pn, sty);
+        }
+        tc.check_stmts(&f.body, true, f.line, f.col);
+        tc.pop_scope();
+    }
+
+    for imp in &prog.impls {
+        for m in &imp.methods {
+            if m.body.is_empty() { continue; }
+            tc.cur_self = Some(imp.target.clone());
+            tc.cur_ret = parse_simple_ty(&m.return_type, &struct_names, &enum_names, Some(&imp.target));
+            tc.push_scope();
+            for (pn, pt) in &m.param_types {
+                let sty = parse_simple_ty(pt, &struct_names, &enum_names, Some(&imp.target));
+                tc.def(pn, sty);
+            }
+            tc.check_stmts(&m.body, true, m.line, m.col);
+            tc.pop_scope();
+        }
+    }
+
+    tc.diags
+}
+

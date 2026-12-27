@@ -1,0 +1,840 @@
+{
+  "environment": {
+    "os": "Linux-6.12.105+-x86_64-with-glibc2.36",
+    "cpu": "Intel(R) Xeon(R) Platinum 8481C",
+    "cores": 2,
+    "installed": {
+      "AIL": "3.0.0 (OpenBLAS 0.3.21 + FFTW3 3.3.10 + AVX-512F + OpenMP + Lite zero-OMP startup)",
+      "C (gcc)": "gcc (Debian 12.2.0-14+deb12u1) 12.2.0",
+      "C++ (g++)": "g++ (Debian 12.2.0-14+deb12u1) 12.2.0",
+      "Clang": "Debian clang version 14.0.6",
+      "LLVM (llc)": "Debian LLVM version 14.0.6",
+      "Rust (rustc)": "rustc 1.63.0",
+      "Go": "go version go1.19.8 linux/amd64",
+      "PyTorch": "2.16.0+cpu",
+      "NumPy": "2.1.3 (OpenBLAS 0.3.27)",
+      "Node.js": "v18.20.4",
+      "MinGW-w64": "x86_64-w64-mingw32-gcc (GCC) 12-win32"
+    },
+    "skipped": [
+      [
+        "Zig",
+        "not installed in Debian 12 apt repos"
+      ],
+      [
+        "Julia",
+        "not installed on host"
+      ],
+      [
+        "Swift",
+        "not installed on host"
+      ],
+      [
+        "Java (javac / GraalVM)",
+        "only JRE installed, no javac/native-image"
+      ],
+      [
+        "C# (.NET 8 NativeAOT)",
+        "not installed on host"
+      ],
+      [
+        "Mojo",
+        "not installed on host"
+      ],
+      [
+        "JAX",
+        "not installed on host"
+      ],
+      [
+        "Bun / TypeScript (tsc)",
+        "not installed on host"
+      ],
+      [
+        "CUDA C++ / cuBLAS / cuDNN / Triton",
+        "no physical NVIDIA GPU on host"
+      ]
+    ]
+  },
+  "workloads": {
+    "matmul_f64_1024": {
+      "category": "Numerical",
+      "reference": "OpenBLAS 0.3.21 cblas_dgemm",
+      "AIL": {
+        "runs": 5,
+        "times_ms": [
+          75.5386,
+          72.9157,
+          72.5787,
+          69.1168,
+          68.4471
+        ],
+        "median_ms": 72.5787,
+        "p95_ms": 75.014,
+        "p99_ms": 75.4337,
+        "stddev_ms": 2.9256,
+        "peak_rss_kb": 31016,
+        "last_stdout": "11871.330479"
+      },
+      "C (OpenBLAS)": {
+        "runs": 5,
+        "times_ms": [
+          45.2895,
+          33.6143,
+          35.5687,
+          34.5782,
+          34.9252
+        ],
+        "median_ms": 34.9252,
+        "p95_ms": 43.3453,
+        "p99_ms": 44.9006,
+        "stddev_ms": 4.8007,
+        "peak_rss_kb": 30920,
+        "last_stdout": "1007.2248"
+      },
+      "C++ (OpenBLAS)": {
+        "runs": 5,
+        "times_ms": [
+          33.9822,
+          41.8828,
+          33.6359,
+          33.8718,
+          33.4753
+        ],
+        "median_ms": 33.8718,
+        "p95_ms": 40.3027,
+        "p99_ms": 41.5668,
+        "stddev_ms": 3.6464,
+        "peak_rss_kb": 30920,
+        "last_stdout": "1007.2248"
+      },
+      "Rust (cache-tiled)": {
+        "runs": 5,
+        "times_ms": [
+          290.0015,
+          279.1361,
+          280.6554,
+          299.8569,
+          279.8458
+        ],
+        "median_ms": 280.6554,
+        "p95_ms": 297.8858,
+        "p99_ms": 299.4627,
+        "stddev_ms": 8.9656,
+        "peak_rss_kb": 25008,
+        "last_stdout": "1007.2248"
+      },
+      "Go": {
+        "runs": 3,
+        "times_ms": [
+          733.4256,
+          698.2878,
+          702.9418
+        ],
+        "median_ms": 702.9418,
+        "p95_ms": 730.3773,
+        "p99_ms": 732.816,
+        "stddev_ms": 19.0857,
+        "peak_rss_kb": 27384,
+        "last_stdout": "1007.2248"
+      },
+      "Python/NumPy (OpenBLAS)": {
+        "runs": 5,
+        "times_ms": [
+          140.2128,
+          131.2622,
+          131.694,
+          129.8143,
+          120.1926
+        ],
+        "median_ms": 131.2622,
+        "p95_ms": 138.509,
+        "p99_ms": 139.872,
+        "stddev_ms": 7.1233,
+        "peak_rss_kb": 42100,
+        "last_stdout": "7908.6584"
+      },
+      "PyTorch (CPU)": {
+        "runs": 5,
+        "times_ms": [
+          1311.8982,
+          1379.6182,
+          1328.8674,
+          1411.613,
+          1397.0022
+        ],
+        "median_ms": 1379.6182,
+        "p95_ms": 1408.6908,
+        "p99_ms": 1411.0285,
+        "stddev_ms": 43.3958,
+        "peak_rss_kb": 248996,
+        "last_stdout": "16331.5046"
+      }
+    },
+    "matmul_f32_1024": {
+      "category": "Numerical",
+      "reference": "OpenBLAS 0.3.21 cblas_sgemm",
+      "AIL": {
+        "runs": 5,
+        "times_ms": [
+          20.1254,
+          30.5553,
+          18.1786,
+          18.7055,
+          19.7195
+        ],
+        "median_ms": 19.7195,
+        "p95_ms": 28.4693,
+        "p99_ms": 30.1381,
+        "stddev_ms": 5.1451,
+        "peak_rss_kb": 17128,
+        "last_stdout": "-3132.799531"
+      },
+      "C (OpenBLAS)": {
+        "runs": 5,
+        "times_ms": [
+          20.8519,
+          21.4288,
+          21.6819,
+          22.1645,
+          21.6746
+        ],
+        "median_ms": 21.6746,
+        "p95_ms": 22.068,
+        "p99_ms": 22.1452,
+        "stddev_ms": 0.4775,
+        "peak_rss_kb": 16968,
+        "last_stdout": "1007.2263"
+      },
+      "C++ (OpenBLAS)": {
+        "runs": 5,
+        "times_ms": [
+          34.5445,
+          22.681,
+          22.8183,
+          21.2782,
+          20.9564
+        ],
+        "median_ms": 22.681,
+        "p95_ms": 32.1993,
+        "p99_ms": 34.0755,
+        "stddev_ms": 5.6999,
+        "peak_rss_kb": 16968,
+        "last_stdout": "1007.2263"
+      },
+      "Python/NumPy (OpenBLAS)": {
+        "runs": 5,
+        "times_ms": [
+          119.2982,
+          117.6086,
+          120.4109,
+          116.4662,
+          117.5918
+        ],
+        "median_ms": 117.6086,
+        "p95_ms": 120.1884,
+        "p99_ms": 120.3664,
+        "stddev_ms": 1.5646,
+        "peak_rss_kb": 28320,
+        "last_stdout": "56428.2578"
+      },
+      "PyTorch (CPU)": {
+        "runs": 5,
+        "times_ms": [
+          1267.0489,
+          1263.1202,
+          1295.1188,
+          1349.1037,
+          1338.9559
+        ],
+        "median_ms": 1295.1188,
+        "p95_ms": 1347.0741,
+        "p99_ms": 1348.6977,
+        "stddev_ms": 39.8836,
+        "peak_rss_kb": 235492,
+        "last_stdout": "20363.0840"
+      }
+    },
+    "fma_f32_100m": {
+      "category": "Numerical",
+      "reference": "AVX-512F + OpenMP SIMD C",
+      "AIL": {
+        "runs": 5,
+        "times_ms": [
+          471.8136,
+          442.1635,
+          460.2317,
+          416.1966,
+          446.6123
+        ],
+        "median_ms": 446.6123,
+        "p95_ms": 469.4972,
+        "p99_ms": 471.3503,
+        "stddev_ms": 20.9903,
+        "peak_rss_kb": 1173952,
+        "last_stdout": "147.465203"
+      },
+      "C (AVX-512F)": {
+        "runs": 5,
+        "times_ms": [
+          471.1687,
+          481.9959,
+          483.5568,
+          496.2163,
+          496.0795
+        ],
+        "median_ms": 483.5568,
+        "p95_ms": 496.1889,
+        "p99_ms": 496.2108,
+        "stddev_ms": 10.58,
+        "peak_rss_kb": 1171968,
+        "last_stdout": "150000000.00"
+      },
+      "C++ (AVX-512F)": {
+        "runs": 5,
+        "times_ms": [
+          504.0064,
+          498.3423,
+          499.2375,
+          485.1653,
+          488.3661
+        ],
+        "median_ms": 498.3423,
+        "p95_ms": 503.0526,
+        "p99_ms": 503.8157,
+        "stddev_ms": 7.921,
+        "peak_rss_kb": 1171840,
+        "last_stdout": "150000000.00"
+      },
+      "Rust": {
+        "runs": 5,
+        "times_ms": [
+          798.6261,
+          752.4258,
+          789.8923,
+          779.1047,
+          792.3507
+        ],
+        "median_ms": 789.8923,
+        "p95_ms": 797.371,
+        "p99_ms": 798.3751,
+        "stddev_ms": 18.2189,
+        "peak_rss_kb": 1172156,
+        "last_stdout": "150000000.00"
+      },
+      "Python/NumPy": {
+        "runs": 5,
+        "times_ms": [
+          607.4056,
+          594.0058,
+          622.3917,
+          1813.3641,
+          595.9607
+        ],
+        "median_ms": 607.4056,
+        "p95_ms": 1575.1696,
+        "p99_ms": 1765.7252,
+        "stddev_ms": 540.5414,
+        "peak_rss_kb": 1574196,
+        "last_stdout": "150000000.00"
+      },
+      "PyTorch (CPU)": {
+        "runs": 5,
+        "times_ms": [
+          1834.3761,
+          1759.1226,
+          1716.1361,
+          1860.8608,
+          1778.699
+        ],
+        "median_ms": 1778.699,
+        "p95_ms": 1855.5638,
+        "p99_ms": 1859.8014,
+        "stddev_ms": 58.1536,
+        "peak_rss_kb": 1390556,
+        "last_stdout": "150000000.00"
+      }
+    },
+    "fft_1m": {
+      "category": "Numerical",
+      "reference": "FFTW3 3.3.10 (FFTW_ESTIMATE)",
+      "AIL": {
+        "runs": 5,
+        "times_ms": [
+          63.1101,
+          60.2199,
+          61.8626,
+          50.582,
+          62.1985
+        ],
+        "median_ms": 61.8626,
+        "p95_ms": 62.9278,
+        "p99_ms": 63.0737,
+        "stddev_ms": 5.1454,
+        "peak_rss_kb": 35268,
+        "last_stdout": "36.765596"
+      },
+      "C (FFTW3)": {
+        "runs": 5,
+        "times_ms": [
+          47.2796,
+          40.7938,
+          50.1333,
+          38.9923,
+          48.1098
+        ],
+        "median_ms": 47.2796,
+        "p95_ms": 49.7286,
+        "p99_ms": 50.0523,
+        "stddev_ms": 4.873,
+        "peak_rss_kb": 33408,
+        "last_stdout": "36.7656"
+      },
+      "C++ (FFTW3)": {
+        "runs": 5,
+        "times_ms": [
+          49.1847,
+          39.0546,
+          46.2053,
+          37.563,
+          45.0694
+        ],
+        "median_ms": 45.0694,
+        "p95_ms": 48.5888,
+        "p99_ms": 49.0655,
+        "stddev_ms": 4.9262,
+        "peak_rss_kb": 33408,
+        "last_stdout": "36.7656"
+      },
+      "Python/NumPy": {
+        "runs": 5,
+        "times_ms": [
+          124.0345,
+          124.9198,
+          121.7238,
+          125.2761,
+          122.7721
+        ],
+        "median_ms": 124.0345,
+        "p95_ms": 125.2049,
+        "p99_ms": 125.2619,
+        "stddev_ms": 1.4866,
+        "peak_rss_kb": 85608,
+        "last_stdout": "36.7656"
+      },
+      "PyTorch (CPU)": {
+        "runs": 5,
+        "times_ms": [
+          1333.6687,
+          1262.8868,
+          1317.5584,
+          1358.6395,
+          1294.4552
+        ],
+        "median_ms": 1317.5584,
+        "p95_ms": 1353.6454,
+        "p99_ms": 1357.6407,
+        "stddev_ms": 36.692,
+        "peak_rss_kb": 246940,
+        "last_stdout": "36.7656"
+      }
+    },
+    "mlp_xor_800": {
+      "category": "ML Training",
+      "reference": "PyTorch 2.16.0 CPU Autograd",
+      "AIL": {
+        "runs": 5,
+        "times_ms": [
+          3.4222,
+          3.2808,
+          3.2135,
+          3.0003,
+          2.964
+        ],
+        "median_ms": 3.2135,
+        "p95_ms": 3.3939,
+        "p99_ms": 3.4165,
+        "stddev_ms": 0.1929,
+        "peak_rss_kb": 7808,
+        "last_stdout": "epoch 0 loss: 0.261841\nfinal loss: 0.001947\nTensor<4x1>[\n  [0.0317]\n  [0.9544]\n  [0.9568]\n  [0.0531]\n]"
+      },
+      "PyTorch (CPU)": {
+        "runs": 5,
+        "times_ms": [
+          2630.8071,
+          2566.1342,
+          2459.3193,
+          2512.3786,
+          2474.1481
+        ],
+        "median_ms": 2512.3786,
+        "p95_ms": 2617.8725,
+        "p99_ms": 2628.2202,
+        "stddev_ms": 70.5037,
+        "peak_rss_kb": 305232,
+        "last_stdout": "0.000000"
+      },
+      "Python/NumPy": {
+        "runs": 5,
+        "times_ms": [
+          91.7529,
+          89.9047,
+          91.2152,
+          89.9245,
+          88.1962
+        ],
+        "median_ms": 89.9245,
+        "p95_ms": 91.6454,
+        "p99_ms": 91.7314,
+        "stddev_ms": 1.3802,
+        "peak_rss_kb": 13368,
+        "last_stdout": "0.000000"
+      }
+    },
+    "sdpa_256x64": {
+      "category": "ML Inference",
+      "reference": "PyTorch F.scaled_dot_product_attention",
+      "AIL": {
+        "runs": 5,
+        "times_ms": [
+          12.8247,
+          8.3075,
+          12.754,
+          12.9974,
+          10.02
+        ],
+        "median_ms": 12.754,
+        "p95_ms": 12.9629,
+        "p99_ms": 12.9905,
+        "stddev_ms": 2.1143,
+        "peak_rss_kb": 7808,
+        "last_stdout": "27.657660"
+      },
+      "PyTorch (CPU)": {
+        "runs": 5,
+        "times_ms": [
+          1314.2915,
+          1280.4686,
+          1283.8091,
+          1299.0129,
+          1287.1568
+        ],
+        "median_ms": 1287.1568,
+        "p95_ms": 1311.2358,
+        "p99_ms": 1313.6803,
+        "stddev_ms": 13.8304,
+        "peak_rss_kb": 221624,
+        "last_stdout": "25.4175"
+      },
+      "Python/NumPy": {
+        "runs": 5,
+        "times_ms": [
+          78.4794,
+          78.5229,
+          76.4354,
+          74.7224,
+          76.1108
+        ],
+        "median_ms": 76.4354,
+        "p95_ms": 78.5142,
+        "p99_ms": 78.5212,
+        "stddev_ms": 1.6354,
+        "peak_rss_kb": 15500,
+        "last_stdout": "-98.4468"
+      }
+    },
+    "http_epoll_500": {
+      "category": "Systems",
+      "reference": "Go net/http (standard library)",
+      "AIL": {
+        "runs": 5,
+        "times_ms": [
+          45.15,
+          44.3084,
+          45.7485,
+          45.1678,
+          44.0025
+        ],
+        "median_ms": 45.15,
+        "p95_ms": 45.6324,
+        "p99_ms": 45.7253,
+        "stddev_ms": 0.7083,
+        "peak_rss_kb": 7808,
+        "last_stdout": ""
+      },
+      "Go (net/http)": {
+        "runs": 5,
+        "times_ms": [
+          97.8161,
+          99.2522,
+          100.3452,
+          101.9105,
+          99.7417
+        ],
+        "median_ms": 99.7417,
+        "p95_ms": 101.5974,
+        "p99_ms": 101.8479,
+        "stddev_ms": 1.4992,
+        "peak_rss_kb": 7808,
+        "last_stdout": ""
+      },
+      "Node.js (http)": {
+        "runs": 5,
+        "times_ms": [
+          279.2743,
+          296.3242,
+          286.9157,
+          287.1018,
+          290.4978
+        ],
+        "median_ms": 287.1018,
+        "p95_ms": 295.1589,
+        "p99_ms": 296.0911,
+        "stddev_ms": 6.1978,
+        "peak_rss_kb": 22200,
+        "last_stdout": ""
+      },
+      "Python (http.server)": {
+        "runs": 3,
+        "times_ms": [
+          108.9867,
+          114.002,
+          106.4657
+        ],
+        "median_ms": 108.9867,
+        "p95_ms": 113.5005,
+        "p99_ms": 113.9017,
+        "stddev_ms": 3.8363,
+        "peak_rss_kb": 8960,
+        "last_stdout": ""
+      }
+    },
+    "parallel_mapreduce_100m": {
+      "category": "Concurrency",
+      "reference": "OpenMP SIMD C/C++",
+      "AIL": {
+        "runs": 5,
+        "times_ms": [
+          31.9279,
+          31.9287,
+          29.3991,
+          41.6989,
+          31.9547
+        ],
+        "median_ms": 31.9287,
+        "p95_ms": 39.7501,
+        "p99_ms": 41.3092,
+        "stddev_ms": 4.7775,
+        "peak_rss_kb": 7808,
+        "last_stdout": "134901266.211671"
+      },
+      "C (OpenMP SIMD)": {
+        "runs": 5,
+        "times_ms": [
+          11.8153,
+          12.2544,
+          12.083,
+          11.6822,
+          11.8094
+        ],
+        "median_ms": 11.8153,
+        "p95_ms": 12.2202,
+        "p99_ms": 12.2476,
+        "stddev_ms": 0.2333,
+        "peak_rss_kb": 7808,
+        "last_stdout": "134901266.21"
+      },
+      "C++ (OpenMP SIMD)": {
+        "runs": 5,
+        "times_ms": [
+          12.0095,
+          11.7569,
+          11.4104,
+          11.7919,
+          12.1145
+        ],
+        "median_ms": 11.7919,
+        "p95_ms": 12.0935,
+        "p99_ms": 12.1103,
+        "stddev_ms": 0.2716,
+        "peak_rss_kb": 7808,
+        "last_stdout": "134901266.21"
+      },
+      "Rust (1-thread)": {
+        "runs": 5,
+        "times_ms": [
+          68.0926,
+          66.5671,
+          66.135,
+          65.3414,
+          66.515
+        ],
+        "median_ms": 66.515,
+        "p95_ms": 67.7875,
+        "p99_ms": 68.0316,
+        "stddev_ms": 1.0015,
+        "peak_rss_kb": 7808,
+        "last_stdout": "134901266.20"
+      },
+      "Go (1-thread)": {
+        "runs": 5,
+        "times_ms": [
+          73.0841,
+          68.2466,
+          68.3851,
+          66.7956,
+          68.1168
+        ],
+        "median_ms": 68.2466,
+        "p95_ms": 72.1443,
+        "p99_ms": 72.8961,
+        "stddev_ms": 2.4103,
+        "peak_rss_kb": 7808,
+        "last_stdout": "134901266.20"
+      }
+    },
+    "startup_time": {
+      "category": "Systems",
+      "reference": "C (gcc -O3, no libgomp)",
+      "AIL": {
+        "runs": 10,
+        "times_ms": [
+          0.5568,
+          0.538,
+          0.5547,
+          0.5271,
+          0.5362,
+          0.508,
+          0.5281,
+          0.4971,
+          0.5894,
+          0.5084
+        ],
+        "median_ms": 0.5322,
+        "p95_ms": 0.5747,
+        "p99_ms": 0.5864,
+        "stddev_ms": 0.0275,
+        "peak_rss_kb": 7808,
+        "last_stdout": "ok"
+      },
+      "C": {
+        "runs": 10,
+        "times_ms": [
+          0.43,
+          0.4268,
+          0.4302,
+          0.4847,
+          0.4477,
+          0.4429,
+          0.4832,
+          0.4224,
+          0.4568,
+          0.4228
+        ],
+        "median_ms": 0.4366,
+        "p95_ms": 0.484,
+        "p99_ms": 0.4846,
+        "stddev_ms": 0.0235,
+        "peak_rss_kb": 7808,
+        "last_stdout": "ok"
+      },
+      "Rust": {
+        "runs": 10,
+        "times_ms": [
+          0.5938,
+          0.5823,
+          0.6026,
+          0.6241,
+          0.5896,
+          0.5755,
+          0.586,
+          0.578,
+          0.8573,
+          0.7574
+        ],
+        "median_ms": 0.5917,
+        "p95_ms": 0.8124,
+        "p99_ms": 0.8484,
+        "stddev_ms": 0.0951,
+        "peak_rss_kb": 7808,
+        "last_stdout": "ok"
+      },
+      "Go": {
+        "runs": 10,
+        "times_ms": [
+          0.7599,
+          0.7239,
+          0.8049,
+          0.7469,
+          0.7459,
+          0.6941,
+          0.8016,
+          0.7447,
+          0.8088,
+          0.8094
+        ],
+        "median_ms": 0.7534,
+        "p95_ms": 0.8091,
+        "p99_ms": 0.8093,
+        "stddev_ms": 0.0404,
+        "peak_rss_kb": 7808,
+        "last_stdout": "ok"
+      },
+      "Python": {
+        "runs": 10,
+        "times_ms": [
+          10.0206,
+          10.1882,
+          10.1893,
+          9.9704,
+          10.1169,
+          10.3639,
+          10.4353,
+          10.4247,
+          10.4836,
+          10.4416
+        ],
+        "median_ms": 10.2766,
+        "p95_ms": 10.4647,
+        "p99_ms": 10.4798,
+        "stddev_ms": 0.1895,
+        "peak_rss_kb": 7808,
+        "last_stdout": "ok"
+      },
+      "Node.js": {
+        "runs": 10,
+        "times_ms": [
+          126.0303,
+          124.039,
+          122.141,
+          123.8277,
+          121.0144,
+          123.4346,
+          126.7682,
+          129.4105,
+          125.7152,
+          124.8424
+        ],
+        "median_ms": 124.4407,
+        "p95_ms": 128.2215,
+        "p99_ms": 129.1727,
+        "stddev_ms": 2.4086,
+        "peak_rss_kb": 14660,
+        "last_stdout": "ok"
+      }
+    },
+    "compile_50k_realistic": {
+      "category": "Compile Time",
+      "loc": 50002,
+      "subsystems": 25,
+      "functions": 6251,
+      "clean_build_ms": 3134.0,
+      "incremental_median_ms": 92.5
+    }
+  },
+  "windows_cross_compile": {
+    "target": "x86_64-pc-windows-gnu",
+    "binary_size_kb": 39.5,
+    "target_budget_kb": 2048.0,
+    "format": "/tmp/ail_bench_v3_9pgxxyjt/win_app_x64.exe: PE32+ executable (console) x86-64 (stripped to external PDB), for MS Windows, 10 sections"
+  }
+}

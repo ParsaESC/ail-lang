@@ -1,0 +1,6 @@
+fn dispatch(method: str, path: str) -> i64 {
+    if str_eq(method, "GET") && (str_eq(path, "/health") || str_eq(path, "/metrics")) { return 200; }
+    if str_eq(method, "POST") && str_eq(path, "/users") { return 201; }
+    404
+}
+fn main() { println(dispatch("GET", "/health")); }

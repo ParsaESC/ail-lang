@@ -1,0 +1,47 @@
+/// AIL Standard Library — std::tensor (v3.1.0)
+/// Tensor descriptors, shape/stride calculations, broadcasting, and reduction ops.
+
+pub struct TensorShape2D { rows: i64, cols: i64, dtype_bytes: i64 }
+pub struct TensorShape4D { n: i64, c: i64, h: i64, w: i64 }
+pub struct TensorSliceSpec { offset: i64, length: i64, stride: i64 }
+pub struct TensorQuantParams { scale: f64, zero_point: i64, bits: i64 }
+
+pub fn tensor_frobenius_sq(a: Tensor<f64, [2, 2]>) -> f64 {
+    let sq = a * a;
+    return sq.sum();
+}
+pub fn tensor_shape2d_new(rows: i64, cols: i64, dtype_bytes: i64) -> TensorShape2D {
+    return TensorShape2D { rows: rows, cols: cols, dtype_bytes: dtype_bytes };
+}
+pub fn tensor_shape2d_numel(s: &TensorShape2D) -> i64 { return s.rows * s.cols; }
+pub fn tensor_shape2d_nbytes(s: &TensorShape2D) -> i64 { return s.rows * s.cols * s.dtype_bytes; }
+pub fn tensor_shape2d_transpose(s: &TensorShape2D) -> TensorShape2D {
+    return TensorShape2D { rows: s.cols, cols: s.rows, dtype_bytes: s.dtype_bytes };
+}
+pub fn tensor_shape2d_matmul_valid(a: &TensorShape2D, b: &TensorShape2D) -> bool { return a.cols == b.rows; }
+pub fn tensor_shape2d_matmul_out(a: &TensorShape2D, b: &TensorShape2D) -> TensorShape2D {
+    return TensorShape2D { rows: a.rows, cols: b.cols, dtype_bytes: a.dtype_bytes };
+}
+pub fn tensor_shape2d_matmul_flops(a: &TensorShape2D, b: &TensorShape2D) -> i64 { return 2 * a.rows * a.cols * b.cols; }
+pub fn tensor_shape4d_new(n: i64, c: i64, h: i64, w: i64) -> TensorShape4D {
+    return TensorShape4D { n: n, c: c, h: h, w: w };
+}
+pub fn tensor_shape4d_numel(s: &TensorShape4D) -> i64 { return s.n * s.c * s.h * s.w; }
+pub fn tensor_shape4d_conv_out_h(s: &TensorShape4D, kh: i64, pad: i64, stride: i64) -> i64 {
+    return (s.h + 2 * pad - kh) / stride + 1;
+}
+pub fn tensor_shape4d_conv_out_w(s: &TensorShape4D, kw: i64, pad: i64, stride: i64) -> i64 {
+    return (s.w + 2 * pad - kw) / stride + 1;
+}
+pub fn tensor_row_major_offset(row: i64, col: i64, cols: i64) -> i64 { return row * cols + col; }
+pub fn tensor_col_major_offset(row: i64, col: i64, rows: i64) -> i64 { return col * rows + row; }
+pub fn tensor_slice_new(offset: i64, length: i64, stride: i64) -> TensorSliceSpec {
+    return TensorSliceSpec { offset: offset, length: length, stride: stride };
+}
+pub fn tensor_slice_end(sl: &TensorSliceSpec) -> i64 { return sl.offset + sl.length * sl.stride; }
+pub fn tensor_quant_new(scale: f64, zero_point: i64, bits: i64) -> TensorQuantParams {
+    return TensorQuantParams { scale: scale, zero_point: zero_point, bits: bits };
+}
+pub fn tensor_dequant_f64(q: i64, params: &TensorQuantParams) -> f64 {
+    return ((q - params.zero_point) as f64) * params.scale;
+}

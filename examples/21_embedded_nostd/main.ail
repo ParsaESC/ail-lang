@@ -1,0 +1,26 @@
+/// Example 21: Embedded no_std Firmware with Arena & Ring Buffer (v3.1.0)
+use std::core;
+use std::alloc;
+use std::collections;
+
+pub struct SensorFrame { channel: i64, raw_adc: i64, timestamp_us: i64 }
+pub struct WatchdogState { timeout_ms: i64, kicks: i64, armed: bool }
+
+pub fn watchdog_arm(ms: i64) -> WatchdogState { return WatchdogState { timeout_ms: ms, kicks: 0, armed: true }; }
+pub fn watchdog_kick(w: &WatchdogState) -> WatchdogState { return WatchdogState { timeout_ms: w.timeout_ms, kicks: w.kicks + 1, armed: w.armed }; }
+
+fn main() -> i64 {
+    let b0 = bump_new(4096, 16);
+    let bump = bump_alloc(&b0, 120);
+    let r0 = ring_new(32);
+    let ring = ring_push_meta(&r0);
+    let wd0 = watchdog_arm(500);
+    let wd = watchdog_kick(&wd0);
+    let frame = SensorFrame { channel: 2, raw_adc: 2048, timestamp_us: 1000 };
+    assert_eq(bump.used, 128);
+    assert_eq(ring.len, 1);
+    assert_eq(wd.kicks, 1);
+    assert_eq(clamp_i64(frame.raw_adc, 0, 4095), 2048);
+    println("Example 21 (Embedded no_std): bump arena, ring buffer & watchdog verified");
+    return 0;
+}

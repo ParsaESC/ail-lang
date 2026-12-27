@@ -1,0 +1,103 @@
+// AIL v4.15.0 Dogfood App 2: High-Speed CLI JSON-Lines Log Analyzer
+// Uses: std::fs, std::json, VecStr, VecI64, MapI64, String, capturing closures, @pre/@post
+
+@pre(count > 0)
+@post(result >= 0)
+fn avg_ms(total: i64, count: i64) -> i64 = total / count;
+
+@pre(n >= 0)
+@post(result >= 0)
+fn clamp_nonneg(n: i64) -> i64 = if n < 0 { 0 } else { n };
+
+fn inc_level(counts: &mut MapI64, lvl: str) {
+    let cur = if counts.has(lvl) { counts.get(lvl) } else { 0 };
+    counts.set(lvl, cur + 1);
+}
+
+fn build_sample_jsonl() -> String {
+    let mut buf = string_new("");
+    buf.push_str("{\"level\":\"INFO\",\"svc\":\"auth\",\"ms\":18}\n");
+    buf.push_str("{\"level\":\"INFO\",\"svc\":\"api\",\"ms\":42}\n");
+    buf.push_str("{malformed_json_line_missing_colon}\n");
+    buf.push_str("{\"level\":\"WARN\",\"svc\":\"db\",\"ms\":125}\n");
+    buf.push_str("{\"level\":\"ERROR\",\"svc\":\"db\",\"ms\":310}\n");
+    buf.push_str("not json at all\n");
+    buf.push_str("{\"level\":\"INFO\",\"svc\":\"cache\",\"ms\":15}\n");
+    buf.push_str("{\"level\":\"ERROR\",\"svc\":\"api\",\"ms\":240}\n");
+    buf.push_str("{\"level\":\"WARN\",\"svc\":\"auth\",\"ms\":95}\n");
+    buf.push_str("{\"level\":\"INFO\",\"svc\":\"api\",\"ms\":55}\n");
+    return buf;
+}
+
+fn run_self_test() -> i64 {
+    let log_path = "/tmp/ail_v415_log_analyzer.jsonl";
+    let sample = build_sample_jsonl();
+    assert(fs_write_string(log_path, sample.as_str()));
+
+    let content = fs_read_to_string(log_path);
+    let lines = str_split_lines(content.as_str());
+
+    let mut level_counts = map_i64_new();
+    let mut latencies = vec_i64_new();
+    let mut valid: i64 = 0;
+    let mut malformed: i64 = 0;
+
+    let total_lines = lines.len();
+    for idx in 0..total_lines {
+        let ln = lines.get(idx);
+        if json_is_valid(ln) && json_has_key(ln, "level") && json_has_key(ln, "ms") {
+            let lvl = json_get_str(ln, "level");
+            let ms = clamp_nonneg(json_get_i64(ln, "ms"));
+            inc_level(&mut level_counts, lvl.as_str());
+            latencies.push(ms);
+            valid = valid + 1;
+        } else {
+            malformed = malformed + 1;
+        }
+    }
+
+    // Capturing closures: adjust by +5ms serialization overhead, filter slow >= 100ms, fold sum
+    let overhead: i64 = 5;
+    let slow_thresh: i64 = 100;
+    let adjusted = latencies.map(|ms| ms + overhead);
+    let slow_reqs = adjusted.filter(|ms| ms >= slow_thresh);
+    let slow_sum = slow_reqs.fold(0, |acc, x| acc + x);
+    let all_sum = latencies.fold(0, |acc, x| acc + x);
+    let mean_ms = avg_ms(all_sum, valid);
+
+    let info_c = level_counts.get("INFO");
+    let warn_c = level_counts.get("WARN");
+    let err_c = level_counts.get("ERROR");
+    let slow_c = slow_reqs.len();
+
+    assert_eq(total_lines, 10);
+    assert_eq(valid, 8);
+    assert_eq(malformed, 2);
+    assert_eq(info_c, 4);
+    assert_eq(warn_c, 2);
+    assert_eq(err_c, 2);
+    // Adjusted latencies: 23, 47, 130, 315, 20, 245, 100, 60 -> >=100 are 130, 315, 245, 100 (count=4, sum=790)
+    assert_eq(slow_c, 4);
+    assert_eq(slow_sum, 790);
+    // Raw sum: 18+42+125+310+15+240+95+55 = 900 -> avg = 112
+    assert_eq(all_sum, 900);
+    assert_eq(mean_ms, 112);
+
+    let _rm = fs_remove(log_path);
+
+    println(f"{{\"app\":\"log_analyzer\",\"ok\":true,\"total\":{total_lines},\"valid\":{valid},\"malformed\":{malformed},\"info\":{info_c},\"warn\":{warn_c},\"error\":{err_c},\"mean_ms\":{mean_ms},\"slow_count\":{slow_c},\"slow_sum\":{slow_sum}}}");
+    return 0;
+}
+
+fn main() {
+    let args = env_args();
+    let mut self_test = true;
+    if args.len() > 1 {
+        if str_eq(args.get(1), "--self-test") {
+            self_test = true;
+        }
+    }
+    if self_test {
+        let _rc = run_self_test();
+    }
+}

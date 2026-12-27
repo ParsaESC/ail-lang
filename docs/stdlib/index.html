@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>AIL Standard Library API Reference</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; max-width: 920px; margin: 2rem auto; padding: 0 1.2rem; color: #1a1d21; line-height: 1.6; }
+  h1 { border-bottom: 2px solid #2563eb; padding-bottom: 0.4rem; }
+  h2 { margin-top: 2rem; color: #1e3a8a; }
+  .item { background: #f8fafc; border-left: 3px solid #2563eb; padding: 0.75rem 1rem; margin: 0.75rem 0; border-radius: 4px; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.92rem; }
+</style>
+</head>
+<body>
+<h1>AIL Standard Library API Reference</h1>
+<section><h2>Module <code>alloc</code></h2>
+<div class='item'><code>fn make_arena(bytes: i64) -&gt; Arena</code><p>AIL Standard Library — std::alloc
+Deterministic, zero-GC arena allocation helpers.
+Allocate a new fixed-capacity bump arena in bytes.</p></div>
+</section><section><h2>Module <code>async</code></h2>
+<div class='item'><code>fn async_now_ms() -&gt; f64</code><p>AIL Standard Library — std::async
+Asynchronous task helpers and cooperative scheduling primitives.
+Return current monotonic timestamp in milliseconds for async deadlines.</p></div>
+</section><section><h2>Module <code>autodiff</code></h2>
+<div class='item'><code>fn new_tape() -&gt; Tape</code><p>AIL Standard Library — std::autodiff
+Reverse-mode automatic differentiation tape helpers.
+Create a new autodiff computation tape.</p></div>
+</section><section><h2>Module <code>bench</code></h2>
+<div class='item'><code>fn elapsed_ms(start_ms: f64) -&gt; f64</code><p>AIL Standard Library — std::bench
+Benchmarking utilities for @bench functions.
+Return elapsed milliseconds since `start_ms`.</p></div>
+</section><section><h2>Module <code>collections</code></h2>
+<div class='item'><code>fn sum_vec_i64(v: &amp;VecI64) -&gt; i64</code><p>AIL Standard Library — std::collections
+Owned, dynamically-sized vectors and numeric collection utilities.
+Sum all elements in a VecI64.</p></div>
+<div class='item'><code>fn mean_vec_f64(v: &amp;VecF64) -&gt; f64</code><p>Compute the arithmetic mean of a VecF64.</p></div>
+</section><section><h2>Module <code>core</code></h2>
+<div class='item'><code>fn min_i64(a: i64, b: i64) -&gt; i64</code><p>AIL Standard Library — std::core
+Fundamental identity, comparison, clamping, and option/result helpers.
+Return the minimum of two i64 values.</p></div>
+<div class='item'><code>fn max_i64(a: i64, b: i64) -&gt; i64</code><p>Return the maximum of two i64 values.</p></div>
+<div class='item'><code>fn clamp_i64(x: i64, lo: i64, hi: i64) -&gt; i64</code><p>Clamp an i64 value to the inclusive range [lo, hi].</p></div>
+<div class='item'><code>fn abs_i64(x: i64) -&gt; i64</code><p>Return the absolute value of an i64.</p></div>
+</section><section><h2>Module <code>fs</code></h2>
+<div class='item'><code>fn file_line_count(path: str) -&gt; i64</code><p>AIL Standard Library — std::fs
+Filesystem read/write and text analysis helpers.
+Read a file and return its line count.</p></div>
+<div class='item'><code>fn file_word_count(path: str) -&gt; i64</code><p>Read a file and return its word count.</p></div>
+</section><section><h2>Module <code>interop</code></h2>
+<div class='item'><code>fn numpy_eval(expr: str) -&gt; f64</code><p>AIL Standard Library — std::interop
+Foreign function interface helpers for Python/NumPy, C, and ONNX.
+Evaluate a Python/NumPy expression returning a float64.</p></div>
+</section><section><h2>Module <code>io</code></h2>
+<div class='item'><code>fn print_metric_i64(label: str, val: i64) -&gt; void</code><p>AIL Standard Library — std::io
+Standard output and command-line argument utilities.
+Print a key-value integer metric line.</p></div>
+<div class='item'><code>fn print_metric_f64(label: str, val: f64) -&gt; void</code><p>Print a key-value floating-point metric line.</p></div>
+</section><section><h2>Module <code>math</code></h2>
+<div class='item'><code>fn pi() -&gt; f64</code><p>AIL Standard Library — std::math
+Mathematical constants and scalar functions.
+Return mathematical constant pi.</p></div>
+<div class='item'><code>fn sigmoid_f64(x: f64) -&gt; f64</code><p>Compute the sigmoid activation 1 / (1 + exp(-x)).</p></div>
+<div class='item'><code>fn relu_f64(x: f64) -&gt; f64</code><p>Compute the ReLU activation max(0, x).</p></div>
+<div class='item'><code>fn sq_f64(x: f64) -&gt; f64</code><p>Compute the square of a float.</p></div>
+</section><section><h2>Module <code>net</code></h2>
+<div class='item'><code>fn http_health_body() -&gt; str</code><p>AIL Standard Library — std::net
+POSIX TCP &amp; HTTP/1.1 networking helpers.
+Build a simple plain-text health response body.</p></div>
+</section><section><h2>Module <code>nn</code></h2>
+<div class='item'><code>fn linear_tanh(tape: Tape, x: i64, w: i64, b: i64) -&gt; i64</code><p>AIL Standard Library — std::nn
+Neural network building blocks (linear layers, activations, losses, optimizers).
+Apply a linear layer followed by tanh activation on an autodiff tape: tanh(x @ w + b).</p></div>
+<div class='item'><code>fn linear_sigmoid(tape: Tape, x: i64, w: i64, b: i64) -&gt; i64</code><p>Apply a linear layer followed by sigmoid activation on an autodiff tape: sigmoid(x @ w + b).</p></div>
+<div class='item'><code>fn linear_relu(tape: Tape, x: i64, w: i64, b: i64) -&gt; i64</code><p>Apply a linear layer followed by ReLU activation on an autodiff tape: relu(x @ w + b).</p></div>
+</section><section><h2>Module <code>serde</code></h2>
+<div class='item'><code>fn json_quote(s: str) -&gt; str</code><p>AIL Standard Library — std::serde
+Lightweight JSON serialization helpers.
+Wrap a string value in JSON quotes.</p></div>
+</section><section><h2>Module <code>sync</code></h2>
+<div class='item'><code>fn counter_new(initial: i64) -&gt; MutexI64</code><p>AIL Standard Library — std::sync
+Thread-safe synchronization primitives (MutexI64).
+Create a thread-safe integer counter protected by a POSIX mutex.</p></div>
+<div class='item'><code>fn counter_inc(c: MutexI64, delta: i64) -&gt; void</code><p>Atomically increment a thread-safe counter by delta.</p></div>
+<div class='item'><code>fn counter_get(c: MutexI64) -&gt; i64</code><p>Read the current value of a thread-safe counter.</p></div>
+</section><section><h2>Module <code>tensor</code></h2>
+<div class='item'><code>fn tensor_frobenius_sq(t: &amp;Tensor&lt;f64, [?, ?]&gt;) -&gt; f64</code><p>AIL Standard Library — std::tensor
+First-class dense N-D tensor utilities (backed by SIMD-vectorized C11 runtime).
+Compute the Frobenius norm squared (sum of squares) of a 2D tensor.</p></div>
+</section><section><h2>Module <code>test</code></h2>
+<div class='item'><code>fn check(cond: bool, msg: str) -&gt; void</code><p>AIL Standard Library — std::test
+Testing assertion utilities for @test functions.
+Assert that a condition is true.</p></div>
+</section>
+</body>
+</html>

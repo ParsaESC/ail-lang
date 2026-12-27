@@ -1,0 +1,20 @@
+/// Example 17: Cross-Platform Desktop/Mobile App (v3.1.0)
+use std::core;
+use std::math;
+use std::io;
+
+pub struct PlatformMetrics { dpi_scale: f64, width: i64, height: i64, touch_enabled: bool }
+pub struct AppModel { counter: i64, theme_dark: bool }
+
+pub fn metrics_desktop() -> PlatformMetrics { return PlatformMetrics { dpi_scale: 1.5, width: 1440, height: 900, touch_enabled: false }; }
+pub fn model_inc(m: &AppModel, step: i64) -> AppModel { return AppModel { counter: m.counter + step, theme_dark: m.theme_dark }; }
+
+fn main() -> i64 {
+    let pm = metrics_desktop();
+    let m0 = AppModel { counter: 0, theme_dark: true };
+    let m1 = model_inc(&m0, 5);
+    assert_eq(m1.counter, 5);
+    assert_eq(pm.width * pm.height, 1296000);
+    println("Example 17 (Cross-Platform App): layout & reactive state verified");
+    return 0;
+}

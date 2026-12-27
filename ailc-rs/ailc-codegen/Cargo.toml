@@ -1,0 +1,10 @@
+[package]
+name = "ailc-codegen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ailc-lexer = { path = "../ailc-lexer" }
+ailc-parser = { path = "../ailc-parser" }
+ailc-hir = { path = "../ailc-hir" }

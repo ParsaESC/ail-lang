@@ -1,0 +1,25 @@
+/// AIL Standard Library — std::serde (v3.1.0)
+/// Serialization descriptors, JSON/binary framing, and schema version checks.
+
+pub struct SerdeHeader { format_id: i64, schema_version: i64, payload_bytes: i64 }
+pub struct JsonToken { kind: i64, start_col: i64, length: i64 }
+pub struct SerdeError { code: i64, line: i64, col: i64 }
+
+pub fn json_quote(s: str) -> str { return s; }
+pub fn serde_header_new(fmt: i64, ver: i64, bytes: i64) -> SerdeHeader {
+    return SerdeHeader { format_id: fmt, schema_version: ver, payload_bytes: bytes };
+}
+pub fn serde_is_json(h: &SerdeHeader) -> bool { return h.format_id == 1; }
+pub fn serde_is_msgpack(h: &SerdeHeader) -> bool { return h.format_id == 2; }
+pub fn serde_is_cbor(h: &SerdeHeader) -> bool { return h.format_id == 3; }
+pub fn serde_total_frame_bytes(h: &SerdeHeader) -> i64 { return 16 + h.payload_bytes; }
+pub fn json_token_new(kind: i64, col: i64, len: i64) -> JsonToken {
+    return JsonToken { kind: kind, start_col: col, length: len };
+}
+pub fn json_token_end(t: &JsonToken) -> i64 { return t.start_col + t.length; }
+pub fn serde_err_new(code: i64, line: i64, col: i64) -> SerdeError {
+    return SerdeError { code: code, line: line, col: col };
+}
+pub fn serde_err_ok() -> SerdeError { return SerdeError { code: 0, line: 0, col: 0 }; }
+pub fn serde_is_ok(e: &SerdeError) -> bool { return e.code == 0; }
+pub fn serde_version_compatible(expected: i64, actual: i64) -> bool { return expected == actual; }

@@ -1,0 +1,85 @@
+/// AIL Standard Library — std::collections (v3.1.0)
+/// Vectors, ring buffers, hash buckets, bitsets, priority items, and spans.
+
+pub struct RingBufferMeta { head: i64, tail: i64, len: i64, capacity: i64 }
+pub struct HashBucket { hash: i64, key: i64, value: i64, occupied: bool }
+pub struct BitSet64 { bits: i64 }
+pub struct PriorityItem { priority: i64, payload_id: i64 }
+pub struct SliceView { start: i64, len: i64 }
+
+pub fn sum_vec_i64(v: &VecI64) -> i64 {
+    let mut total = 0;
+    let n = vec_i64_len(v);
+    for i in 0..n { total += vec_i64_get(v, i); }
+    return total;
+}
+pub fn mean_vec_f64(v: &VecF64) -> f64 {
+    let n = vec_f64_len(v);
+    if n == 0 { return 0.0; }
+    let mut total = 0.0;
+    for i in 0..n { total += vec_f64_get(v, i); }
+    return total / (n as f64);
+}
+pub fn min_vec_i64(v: &VecI64) -> i64 {
+    let n = vec_i64_len(v);
+    if n == 0 { return 0; }
+    let mut best = vec_i64_get(v, 0);
+    for i in 1..n {
+        let cur = vec_i64_get(v, i);
+        if cur < best { best = cur; }
+    }
+    return best;
+}
+pub fn max_vec_i64(v: &VecI64) -> i64 {
+    let n = vec_i64_len(v);
+    if n == 0 { return 0; }
+    let mut best = vec_i64_get(v, 0);
+    for i in 1..n {
+        let cur = vec_i64_get(v, i);
+        if cur > best { best = cur; }
+    }
+    return best;
+}
+pub fn contains_vec_i64(v: &VecI64, target: i64) -> bool {
+    let n = vec_i64_len(v);
+    for i in 0..n { if vec_i64_get(v, i) == target { return true; } }
+    return false;
+}
+pub fn count_vec_i64(v: &VecI64, target: i64) -> i64 {
+    let mut c = 0;
+    let n = vec_i64_len(v);
+    for i in 0..n { if vec_i64_get(v, i) == target { c += 1; } }
+    return c;
+}
+pub fn dot_vec_f64(a: &VecF64, b: &VecF64) -> f64 {
+    let n = vec_f64_len(a);
+    let mut acc = 0.0;
+    for i in 0..n { acc += vec_f64_get(a, i) * vec_f64_get(b, i); }
+    return acc;
+}
+pub fn ring_new(cap: i64) -> RingBufferMeta { return RingBufferMeta { head: 0, tail: 0, len: 0, capacity: cap }; }
+pub fn ring_is_empty(r: &RingBufferMeta) -> bool { return r.len == 0; }
+pub fn ring_is_full(r: &RingBufferMeta) -> bool { return r.len >= r.capacity; }
+pub fn ring_push_meta(r: &RingBufferMeta) -> RingBufferMeta {
+    if r.len >= r.capacity { return RingBufferMeta { head: r.head, tail: r.tail, len: r.len, capacity: r.capacity }; }
+    return RingBufferMeta { head: r.head, tail: (r.tail + 1) % r.capacity, len: r.len + 1, capacity: r.capacity };
+}
+pub fn ring_pop_meta(r: &RingBufferMeta) -> RingBufferMeta {
+    if r.len <= 0 { return RingBufferMeta { head: r.head, tail: r.tail, len: 0, capacity: r.capacity }; }
+    return RingBufferMeta { head: (r.head + 1) % r.capacity, tail: r.tail, len: r.len - 1, capacity: r.capacity };
+}
+pub fn hash_i64(k: i64) -> i64 {
+    let mut h = k * 2654435761;
+    if h < 0 { h = -h; }
+    return h;
+}
+pub fn bucket_new(key: i64, value: i64) -> HashBucket {
+    return HashBucket { hash: hash_i64(key), key: key, value: value, occupied: true };
+}
+pub fn bucket_empty() -> HashBucket { return HashBucket { hash: 0, key: 0, value: 0, occupied: false }; }
+pub fn bitset_empty() -> BitSet64 { return BitSet64 { bits: 0 }; }
+pub fn bitset_is_empty(b: &BitSet64) -> bool { return b.bits == 0; }
+pub fn priority_item_new(prio: i64, id: i64) -> PriorityItem { return PriorityItem { priority: prio, payload_id: id }; }
+pub fn priority_higher(a: &PriorityItem, b: &PriorityItem) -> bool { return a.priority > b.priority; }
+pub fn slice_view_new(start: i64, len: i64) -> SliceView { return SliceView { start: start, len: len }; }
+pub fn slice_view_end(s: &SliceView) -> i64 { return s.start + s.len; }

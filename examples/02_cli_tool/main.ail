@@ -1,0 +1,19 @@
+use std::fs;
+use std::io;
+
+/// AIL word/line/byte counter CLI tool.
+fn main() -> i64 {
+    if argc() < 2 {
+        println("usage: ail-wc <file>");
+        return 1;
+    }
+    let path = argv(1);
+    let content = fs_read(path);
+    let lines = count_lines(content);
+    let words = count_words(content);
+    let bytes = str_len(content);
+    print_metric_i64("lines", lines);
+    print_metric_i64("words", words);
+    print_metric_i64("bytes", bytes);
+    return 0;
+}

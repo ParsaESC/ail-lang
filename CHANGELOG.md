@@ -1,0 +1,53 @@
+# Changelog — AIL (`ail-lang`)
+
+All notable releases of AIL are documented here.
+
+## [1.0.0] — General Availability (GA)
+- Promoted AIL to `1.0.0` GA across Python `ailc`, native `ailc-rs` (`--version`, MCP, LSP), `AIL_SPEC_MINI.md` (`< 650` tokens), `GAPS.md`, `README.md`, `SECURITY.md`, VS Code extension, and Homebrew formula.
+- Added standalone installed-prefix discovery (`AIL_HOME`, `<exe>/../share/ail`, `$HOME/.local/share/ail`) in `ailc-cli`, `ailc-hir`, and `ailc-mcp` so clean-room installs work outside the repository tree.
+- Added `RELEASE_NOTES_v1.0.0.md` with verified clean-room install timings, full test/ASan/LSan/UBSan/fuzz gate results, honest `GAPS.md` boundaries, dual `MIT OR Apache-2.0` license, and Phase 7 (`ailc-self`) roadmap.
+
+## [1.0.0-rc1] — Phase 6 Release Candidate (Distribution & Public Launch Docs)
+- Added cross-platform one-line installers: `scripts/install.sh` (Linux/macOS, `--from-source`, `--verify-sha256`) and `scripts/install.ps1` (Windows PowerShell, `-FromSource`, `-VerifySha256`).
+- Added zero-cargo Homebrew formula template (`packaging/homebrew/ail.rb`).
+- Rewrote `README.md` with 5-minute quickstart, honest 20-task benchmark table, and complete documentation index.
+- Added `docs/INTEROP.md` (C ABI mangling, struct/enum layouts, `extern "C"`, and Python `ctypes` guide) and `CHANGELOG.md`.
+- Added `ailc-rs --version` / `-V` and synchronized `1.0.0-rc1` across Python `ailc`, `ailc-rs`, `AIL_SPEC_MINI.md`, and `GAPS.md`.
+
+## [4.19.0] — Phase 5 Complete (Security Audit, Runtime Overflow Hardening & Checksums)
+- Truncated huge overflowed integer literals (`> 24` chars) in `E0002` diagnostics (`<= 45` tokens even for 200-digit hostile literals).
+- Hardened `runtime/src/ail_runtime.c` with explicit negative/overflow checks before allocations in `ail_tensor_zeros`, `ail_tensor_fill`, `ail_string_reserve`, `ail_string_with_capacity`, and `ail_vec_*_push` (verified under ASan/LSan/UBSan).
+- Hardened `ailc-pkg` manifest validation against invalid `package.name`, `build.entry` `..`/absolute/NUL escapes, and multi-level `../..` dependency traversals.
+- Added root `SECURITY.md` and deterministic `scripts/gen_checksums.py` (`SHA256SUMS` generator & verifier).
+
+## [4.18.0] — Native Multi-OS CI Matrix + Integer-Literal Overflow Check
+- Rejected out-of-range `i64` integer literals cleanly with `E0002` in both Python `ailc` and Rust `ailc-rs`.
+- Added zero-cargo Windows PowerShell builder `ailc-rs/build.ps1` and 3-OS native GitHub Actions CI matrix (`.github/workflows/ci.yml` for `ubuntu-latest`, `windows-latest`, `macos-latest`).
+- Added cross-platform release gate script `scripts/verify_release.py`.
+
+## [4.17.0] — Grammar & Compiler Fuzzing + `<= 45`-Token Diagnostics
+- Enforced bounded recursion caps (`MAX_PARSE_DEPTH = 128`, `MAX_EXPR_DEPTH = 128`, `MAX_FSTRING_DEPTH = 16`, `MAX_JSON_DEPTH = 64`) across `ailc-rs`, Python `ailc`, MCP/LSP, and `std::json`.
+- Fixed multi-byte UTF-8 char-boundary slicing panic in `ailc-rs/ailc-lexer`.
+- Added deterministic mutation & structure-aware fuzz suite (`tools/fuzz_ailc_rs.py`, `100,000+` inputs, `0` crashes/panics/hangs/leaks/UB).
+- Tightened compact diagnostic JSON from `54` -> `34` BPE-proxy tokens (`21.9x` smaller than `rustc`).
+
+## [4.16.0] — Phase 4 Complete (Dual-Compiler Parity + 20-Task Agent Benchmark)
+- Fixed all 3 `ailc-rs` vs Python `ailc` divergences (`&mut T` -> `&T` auto-reborrow, 1-arg/2-arg `assert`, bare `Tensor` + `ad_tape_new`/`ad_tape_free`).
+- Expanded multi-language benchmark to 20 identical tasks across AIL, Python, Rust, and C11 (`audit/V416_AGENT_EVAL.md`).
+
+## [4.15.0] — 3 Production-Grade Pure-AIL Dogfood Apps
+- Built `apps/kv_server`, `apps/log_analyzer`, and `apps/mlp_trainer` with `ail.toml`, reproducible `ail.lock`, and deterministic `--self-test` verification (`0` leaks/UB under ASan/LSan/UBSan).
+
+## [4.12.0 – 4.14.0] — Phase 3 (Agent-Native DX: MCP, LSP & `ailc-pkg`)
+- Built zero-dependency stdio MCP server (`ailc-rs mcp`, `docs/MCP_SETUP.md`).
+- Built zero-dependency stdio LSP 3.17 server (`ailc-rs lsp`) + VS Code extension (`extensions/vscode-ail/`).
+- Built `ailc-pkg` (`ailc-rs init`, strict `ail.toml`, deterministic SHA-256 `ail.lock`, `--locked`, `docs/PROJECTS.md`).
+
+## [4.7.0 – 4.11.0] — Phase 2 (Full Native Rust Compiler `ailc-rs`)
+- Implemented `ailc-hir`, `ailc-typeck` (generics/monomorphization, traits, exhaustive `match`, closures, `?`), `ailc-borrow` (ownership/move/NLL/`Send` + `ailc-rs fix`), and `ailc-codegen` (strict ISO C11 + reverse-mode AD) with full differential parity against Python `ailc`.
+
+## [4.0.0 – 4.6.0] — Phase 1 (Language Spec 1.0 Freeze & Core Stdlib)
+- Froze AIL 1.0 specification (`docs/SPEC_1_0.md`, `AIL_SPEC_MINI.md < 650` tokens), dual `MIT OR Apache-2.0` licensing, owned `String` RAII, `std::fs`, `std::env`, `std::time`, `std::process`, `std::json`, and `std::net` (POSIX + Winsock2).
+
+## [3.1.0 – 3.5.0] — Compiler Hardening & Early Native Frontends
+- Added algebraic data types, exhaustive `match`, traits/generics, NLL borrow checking, `@diff` forward-mode autodiff, `AilTape` reverse-mode AD, LLVM IR & WASM backends, Windows PE32+ cross-compilation, and initial `ailc-rs` lexer/parser prototype.

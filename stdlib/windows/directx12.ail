@@ -1,0 +1,59 @@
+/// AIL Standard Library — std::windows::directx12 (v3.1.0)
+/// DirectX 12 device, command queue, swap chain, PSO, descriptor heap, and fences.
+
+pub struct DxDevice { adapter_id: i64, feature_level: i64, vram_mb: i64 }
+pub struct DxCommandQueue { queue_type: i64, priority: i64, submitted_lists: i64 }
+pub struct DxSwapChainDesc { width: i64, height: i64, buffer_count: i64, format_id: i64, vsync: bool }
+pub struct DxDescriptorHeap { heap_type: i64, num_descriptors: i64, stride_bytes: i64 }
+pub struct DxPipelineStateDesc { num_render_targets: i64, sample_count: i64, depth_enabled: bool }
+pub struct DxRootSignature { num_params: i64, num_samplers: i64, allow_ia: bool }
+pub struct DxVertexBufferView { gpu_addr: i64, size_bytes: i64, stride_bytes: i64 }
+pub struct DxViewport { top_left_x: f64, top_left_y: f64, width: f64, height: f64, min_depth: f64, max_depth: f64 }
+pub struct DxScissorRect { left: i64, top: i64, right: i64, bottom: i64 }
+pub struct DxFenceState { fence_value: i64, completed_value: i64 }
+
+pub fn dx12_device_new(adapter: i64, vram: i64) -> DxDevice {
+    return DxDevice { adapter_id: adapter, feature_level: 122, vram_mb: vram };
+}
+pub fn dx12_device_supports_raytracing(d: &DxDevice) -> bool { return d.feature_level >= 122 && d.vram_mb >= 4096; }
+pub fn dx12_queue_direct() -> DxCommandQueue { return DxCommandQueue { queue_type: 0, priority: 0, submitted_lists: 0 }; }
+pub fn dx12_queue_compute() -> DxCommandQueue { return DxCommandQueue { queue_type: 2, priority: 0, submitted_lists: 0 }; }
+pub fn dx12_queue_submit(q: &DxCommandQueue, count: i64) -> DxCommandQueue {
+    return DxCommandQueue { queue_type: q.queue_type, priority: q.priority, submitted_lists: q.submitted_lists + count };
+}
+pub fn dx12_swapchain_new(w: i64, h: i64, buffers: i64, vsync: bool) -> DxSwapChainDesc {
+    return DxSwapChainDesc { width: w, height: h, buffer_count: buffers, format_id: 28, vsync: vsync };
+}
+pub fn dx12_swapchain_framebuffer_bytes(sc: &DxSwapChainDesc) -> i64 { return sc.width * sc.height * 4 * sc.buffer_count; }
+pub fn dx12_heap_rtv(n: i64) -> DxDescriptorHeap { return DxDescriptorHeap { heap_type: 2, num_descriptors: n, stride_bytes: 32 }; }
+pub fn dx12_heap_cbv_srv_uav(n: i64) -> DxDescriptorHeap { return DxDescriptorHeap { heap_type: 0, num_descriptors: n, stride_bytes: 32 }; }
+pub fn dx12_heap_total_bytes(h: &DxDescriptorHeap) -> i64 { return h.num_descriptors * h.stride_bytes; }
+pub fn dx12_pso_default() -> DxPipelineStateDesc { return DxPipelineStateDesc { num_render_targets: 1, sample_count: 1, depth_enabled: true }; }
+pub fn dx12_pso_msaa4() -> DxPipelineStateDesc { return DxPipelineStateDesc { num_render_targets: 1, sample_count: 4, depth_enabled: true }; }
+pub fn dx12_root_sig_new(params: i64, samplers: i64) -> DxRootSignature {
+    return DxRootSignature { num_params: params, num_samplers: samplers, allow_ia: true };
+}
+pub fn dx12_vbv_new(addr: i64, size: i64, stride: i64) -> DxVertexBufferView {
+    return DxVertexBufferView { gpu_addr: addr, size_bytes: size, stride_bytes: stride };
+}
+pub fn dx12_vbv_vertex_count(v: &DxVertexBufferView) -> i64 {
+    if v.stride_bytes <= 0 { return 0; }
+    return v.size_bytes / v.stride_bytes;
+}
+pub fn dx12_viewport_new(w: f64, h: f64) -> DxViewport {
+    return DxViewport { top_left_x: 0.0, top_left_y: 0.0, width: w, height: h, min_depth: 0.0, max_depth: 1.0 };
+}
+pub fn dx12_viewport_aspect(vp: &DxViewport) -> f64 {
+    if vp.height <= 0.0 { return 1.0; }
+    return vp.width / vp.height;
+}
+pub fn dx12_scissor_new(w: i64, h: i64) -> DxScissorRect { return DxScissorRect { left: 0, top: 0, right: w, bottom: h }; }
+pub fn dx12_scissor_area(sr: &DxScissorRect) -> i64 { return (sr.right - sr.left) * (sr.bottom - sr.top); }
+pub fn dx12_fence_new() -> DxFenceState { return DxFenceState { fence_value: 0, completed_value: 0 }; }
+pub fn dx12_fence_signal(f: &DxFenceState) -> DxFenceState {
+    return DxFenceState { fence_value: f.fence_value + 1, completed_value: f.completed_value };
+}
+pub fn dx12_fence_complete(f: &DxFenceState) -> DxFenceState {
+    return DxFenceState { fence_value: f.fence_value, completed_value: f.fence_value };
+}
+pub fn dx12_fence_is_gpu_idle(f: &DxFenceState) -> bool { return f.completed_value >= f.fence_value; }

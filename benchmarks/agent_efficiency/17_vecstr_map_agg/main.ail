@@ -1,0 +1,12 @@
+fn main() {
+    let lines = str_split_lines("INFO\nERROR\nINFO\nERROR\nINFO\n");
+    let mut m = map_i64_new();
+    for i in 0..lines.len() {
+        let k = lines.get(i);
+        let cur = if m.has(k) { m.get(k) } else { 0 };
+        m.set(k, cur + 1);
+    }
+    let ic = m.get("INFO");
+    let ec = m.get("ERROR");
+    println(f"lines={lines.len()} info={ic} err={ec}");
+}

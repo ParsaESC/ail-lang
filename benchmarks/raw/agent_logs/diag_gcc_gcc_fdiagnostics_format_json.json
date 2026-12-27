@@ -1,0 +1,27 @@
+[
+  {
+    "case": "const",
+    "returncode": 1,
+    "raw_output": "[{\"kind\": \"error\", \"column-origin\": 1, \"children\": [], \"escape-source\": false, \"locations\": [{\"caret\": {\"byte-column\": 36, \"display-column\": 36, \"line\": 1, \"file\": \"/tmp/ail_agent_v3_rayl62v1/d_c_const.c\", \"column\": 36}}], \"message\": \"assignment of read-only variable \u2018x\u2019\"}]"
+  },
+  {
+    "case": "semi",
+    "returncode": 1,
+    "raw_output": "[{\"kind\": \"error\", \"column-origin\": 1, \"children\": [], \"escape-source\": false, \"locations\": [{\"finish\": {\"byte-column\": 7, \"display-column\": 7, \"line\": 2, \"file\": \"/tmp/ail_agent_v3_rayl62v1/d_c_semi.c\", \"column\": 7}, \"caret\": {\"byte-column\": 2, \"display-column\": 2, \"line\": 2, \"file\": \"/tmp/ail_agent_v3_rayl62v1/d_c_semi.c\", \"column\": 2}}], \"message\": \"expected \u2018,\u2019 or \u2018;\u2019 before \u2018return\u2019\"}]"
+  },
+  {
+    "case": "type",
+    "returncode": 0,
+    "raw_output": "[{\"kind\": \"warning\", \"locations\": [{\"finish\": {\"byte-column\": 29, \"display-column\": 29, \"line\": 1, \"file\": \"/tmp/ail_agent_v3_rayl62v1/d_c_type.c\", \"column\": 29}, \"caret\": {\"byte-column\": 25, \"display-column\": 25, \"line\": 1, \"file\": \"/tmp/ail_agent_v3_rayl62v1/d_c_type.c\", \"column\": 25}}], \"column-origin\": 1, \"option\": \"-Wint-conversion\", \"escape-source\": false, \"children\": [], \"option_url\": \"https://gcc.gnu.org/onlinedocs/gcc/Warning-Options.html#index-Wint-conversion\", \"message\": \"initialization of \u2018int\u2019 from \u2018char *\u2019 makes integer from pointer without a cast\"}]"
+  },
+  {
+    "case": "undef",
+    "returncode": 1,
+    "raw_output": "[{\"kind\": \"error\", \"column-origin\": 1, \"children\": [{\"kind\": \"note\", \"escape-source\": false, \"locations\": [{\"finish\": {\"byte-column\": 27, \"display-column\": 27, \"line\": 1, \"file\": \"/tmp/ail_agent_v3_rayl62v1/d_c_undef.c\", \"column\": 27}, \"caret\": {\"byte-column\": 24, \"display-column\": 24, \"line\": 1, \"file\": \"/tmp/ail_agent_v3_rayl62v1/d_c_undef.c\", \"column\": 24}}], \"message\": \"each undeclared identifier is reported only once for each function it appears in\"}], \"escape-source\": false, \"locations\": [{\"finish\": {\"byte-column\": 27, \"display-column\": 27, \"line\": 1, \"file\": \"/tmp/ail_agent_v3_rayl62v1/d_c_undef.c\", \"column\": 27}, \"caret\": {\"byte-column\": 24, \"display-column\": 24, \"line\": 1, \"file\": \"/tmp/ail_agent_v3_rayl62v1/d_c_undef.c\", \"column\": 24}}], \"message\": \"\u2018nope\u2019 undeclared (first use i"
+  },
+  {
+    "case": "arity",
+    "returncode": 1,
+    "raw_output": "[{\"kind\": \"error\", \"column-origin\": 1, \"children\": [], \"escape-source\": false, \"locations\": [{\"caret\": {\"byte-column\": 59, \"display-column\": 59, \"line\": 1, \"file\": \"/tmp/ail_agent_v3_rayl62v1/d_c_arity.c\", \"column\": 59}}], \"message\": \"too few arguments to function \u2018f\u2019\"}, {\"kind\": \"note\", \"column-origin\": 1, \"children\": [], \"escape-source\": false, \"locations\": [{\"caret\": {\"byte-column\": 5, \"display-column\": 5, \"line\": 1, \"file\": \"/tmp/ail_agent_v3_rayl62v1/d_c_arity.c\", \"column\": 5}}], \"message\": \"declared here\"}]"
+  }
+]

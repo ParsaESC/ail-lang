@@ -1,0 +1,4 @@
+fn main() {
+    let s = "[{\"a\":1},{\"b\":2},{\"c\":3}]";
+    println(json_count_objects(s, str_len(s)));
+}

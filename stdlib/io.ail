@@ -1,0 +1,30 @@
+/// AIL Standard Library — std::io (v3.1.0)
+/// Buffered reader/writer metadata, I/O status codes, and structured logging.
+
+pub struct BufReaderMeta { capacity: i64, pos: i64, filled: i64 }
+pub struct BufWriterMeta { capacity: i64, buffered: i64, flushed_total: i64 }
+pub struct IoStatus { ok: bool, bytes_transferred: i64, error_code: i64 }
+
+pub fn print_metric_i64(label: str, val: i64) -> i64 { print(label); print(": "); println(val); return val; }
+pub fn print_metric_f64(label: str, val: f64) -> f64 { print(label); print(": "); println(val); return val; }
+pub fn buf_reader_new(cap: i64) -> BufReaderMeta { return BufReaderMeta { capacity: cap, pos: 0, filled: 0 }; }
+pub fn buf_reader_available(r: &BufReaderMeta) -> i64 { return r.filled - r.pos; }
+pub fn buf_reader_consume(r: &BufReaderMeta, n: i64) -> BufReaderMeta {
+    let mut next_pos = r.pos + n;
+    if next_pos > r.filled { next_pos = r.filled; }
+    return BufReaderMeta { capacity: r.capacity, pos: next_pos, filled: r.filled };
+}
+pub fn buf_writer_new(cap: i64) -> BufWriterMeta { return BufWriterMeta { capacity: cap, buffered: 0, flushed_total: 0 }; }
+pub fn buf_writer_space(w: &BufWriterMeta) -> i64 { return w.capacity - w.buffered; }
+pub fn buf_writer_write_meta(w: &BufWriterMeta, n: i64) -> BufWriterMeta {
+    if w.buffered + n >= w.capacity {
+        return BufWriterMeta { capacity: w.capacity, buffered: 0, flushed_total: w.flushed_total + w.buffered + n };
+    }
+    return BufWriterMeta { capacity: w.capacity, buffered: w.buffered + n, flushed_total: w.flushed_total };
+}
+pub fn buf_writer_flush_meta(w: &BufWriterMeta) -> BufWriterMeta {
+    return BufWriterMeta { capacity: w.capacity, buffered: 0, flushed_total: w.flushed_total + w.buffered };
+}
+pub fn io_ok(bytes: i64) -> IoStatus { return IoStatus { ok: true, bytes_transferred: bytes, error_code: 0 }; }
+pub fn io_err(code: i64) -> IoStatus { return IoStatus { ok: false, bytes_transferred: 0, error_code: code }; }
+pub fn io_is_eof(st: &IoStatus) -> bool { return st.ok && st.bytes_transferred == 0; }

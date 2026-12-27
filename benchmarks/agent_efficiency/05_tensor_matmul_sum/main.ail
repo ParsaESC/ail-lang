@@ -1,0 +1,5 @@
+fn main() {
+    let a = tensor_ones(16, 16);
+    let b = tensor_ones(16, 16);
+    println((a @ b).sum() as i64);
+}

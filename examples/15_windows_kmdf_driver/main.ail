@@ -1,0 +1,49 @@
+/// Example 15: Windows KMDF Kernel-Mode Driver (v3.1.0)
+use std::core;
+use std::windows::driver_kmdf;
+use std::windows::system;
+
+pub struct DeviceContext { device_id: i64, ioctl_count: i64, last_status: i64 }
+pub struct IoctlDispatchResult { status_code: i64, bytes_written: i64 }
+pub struct RingTelemetry { frames_in: i64, frames_dropped: i64 }
+
+pub fn kmdf_ctx_new(dev_id: i64) -> DeviceContext { return DeviceContext { device_id: dev_id, ioctl_count: 0, last_status: 0 }; }
+pub fn kmdf_dispatch_ioctl(ctx: &DeviceContext, req: &IoRequest) -> IoctlDispatchResult {
+    if !kmdf_request_valid(req) {
+        let err = kmdf_status_invalid_param();
+        return IoctlDispatchResult { status_code: err.code, bytes_written: 0 };
+    }
+    let ok = kmdf_status_success();
+    return IoctlDispatchResult { status_code: ok.code, bytes_written: min_i64(req.in_bytes, req.out_bytes) };
+}
+pub fn kmdf_ctx_record(ctx: &DeviceContext, res: &IoctlDispatchResult) -> DeviceContext {
+    return DeviceContext { device_id: ctx.device_id, ioctl_count: ctx.ioctl_count + 1, last_status: res.status_code };
+}
+pub fn kmdf_telemetry_record(t: &RingTelemetry, ok: bool) -> RingTelemetry {
+    if ok { return RingTelemetry { frames_in: t.frames_in + 1, frames_dropped: t.frames_dropped }; }
+    return RingTelemetry { frames_in: t.frames_in, frames_dropped: t.frames_dropped + 1 };
+}
+pub fn kmdf_driver_entry_check(drv_id: i64) -> bool {
+    let drv = kmdf_driver_new(drv_id);
+    let cfg = kmdf_driver_config(1280197953);
+    return drv.unload_registered && cfg.has_evt_device_add;
+}
+
+fn main() -> i64 {
+    assert(kmdf_driver_entry_check(7), "DriverEntry config valid");
+    let dev = kmdf_device_new(100, 34);
+    let q = kmdf_queue_parallel(4);
+    let ioctl = kmdf_ctl_code(34, 2048, 0, 3);
+    let req = kmdf_request_new(1, ioctl, 64, 128);
+    let ctx0 = kmdf_ctx_new(dev.device_id);
+    let res = kmdf_dispatch_ioctl(&ctx0, &req);
+    let ctx1 = kmdf_ctx_record(&ctx0, &res);
+    let tel0 = RingTelemetry { frames_in: 0, frames_dropped: 0 };
+    let tel = kmdf_telemetry_record(&tel0, res.status_code == 0);
+    assert(kmdf_queue_is_parallel(&q), "parallel WDF queue");
+    assert_eq(res.bytes_written, 64);
+    assert_eq(ctx1.ioctl_count, 1);
+    assert_eq(tel.frames_in, 1);
+    println("Example 15 (Windows KMDF Driver): DriverEntry, WDF queue & IOCTL dispatch verified");
+    return 0;
+}

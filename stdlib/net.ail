@@ -1,0 +1,37 @@
+/// AIL Standard Library — std::net (v4.5.0)
+/// Cross-platform blocking + timeout TCP sockets (ports 0..=65535; 0 = OS ephemeral port), IPv4 endpoints, and HTTP helpers.
+
+pub struct SocketAddrV4 { a: i64, b: i64, c: i64, d: i64, port: i64 }
+pub struct TcpListenerCfg { port: i64, backlog: i64, reuse_addr: bool, nodelay: bool }
+pub struct HttpResponseMeta { status_code: i64, content_length: i64, keep_alive: bool }
+
+pub fn tcp_listen(host: str, port: i64) -> i64 { return net_tcp_listen(host, port); }
+pub fn tcp_local_port(fd: i64) -> i64 { return net_tcp_local_port(fd); }
+pub fn tcp_accept(listener_fd: i64, timeout_ms: i64) -> i64 { return net_tcp_accept(listener_fd, timeout_ms); }
+pub fn tcp_connect(host: str, port: i64, timeout_ms: i64) -> i64 { return net_tcp_connect(host, port, timeout_ms); }
+pub fn tcp_send(fd: i64, data: str) -> i64 { return net_tcp_send(fd, data); }
+pub fn tcp_recv(fd: i64, max_bytes: i64, timeout_ms: i64) -> String { return net_tcp_recv(fd, max_bytes, timeout_ms); }
+pub fn tcp_close(fd: i64) -> void { net_tcp_close(fd); }
+
+pub fn http_health_body() -> str { return "ok"; }
+pub fn addr_v4_new(a: i64, b: i64, c: i64, d: i64, port: i64) -> SocketAddrV4 {
+    return SocketAddrV4 { a: a, b: b, c: c, d: d, port: port };
+}
+pub fn addr_v4_localhost(port: i64) -> SocketAddrV4 { return addr_v4_new(127, 0, 0, 1, port); }
+pub fn addr_v4_is_loopback(addr: &SocketAddrV4) -> bool { return addr.a == 127; }
+pub fn addr_v4_is_private(addr: &SocketAddrV4) -> bool {
+    if addr.a == 10 { return true; }
+    if addr.a == 192 && addr.b == 168 { return true; }
+    return false;
+}
+pub fn tcp_listener_default(port: i64) -> TcpListenerCfg {
+    return TcpListenerCfg { port: port, backlog: 128, reuse_addr: true, nodelay: true };
+}
+pub fn tcp_port_valid(port: i64) -> bool { return port > 0 && port <= 65535; }
+pub fn http_meta_new(status: i64, len: i64, keep_alive: bool) -> HttpResponseMeta {
+    return HttpResponseMeta { status_code: status, content_length: len, keep_alive: keep_alive };
+}
+pub fn http_is_success(m: &HttpResponseMeta) -> bool { return m.status_code >= 200 && m.status_code < 300; }
+pub fn http_is_redirect(m: &HttpResponseMeta) -> bool { return m.status_code >= 300 && m.status_code < 400; }
+pub fn http_is_client_err(m: &HttpResponseMeta) -> bool { return m.status_code >= 400 && m.status_code < 500; }
+pub fn http_is_server_err(m: &HttpResponseMeta) -> bool { return m.status_code >= 500 && m.status_code < 600; }

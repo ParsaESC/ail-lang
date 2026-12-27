@@ -1,0 +1,114 @@
+name: AIL Native Multi-OS CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  linux-x86_64:
+    name: Linux x86_64 (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build ailc-rs (zero-cargo)
+        run: ./ailc-rs/build.sh
+      - name: Run full unittest suite
+        run: python3 -m unittest discover -s tests -v
+      - name: Strict ISO C11 + ASan/LSan/UBSan on all 3 dogfood apps
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1"
+          UBSAN_OPTIONS: "halt_on_error=1:print_stacktrace=1"
+        run: |
+          set -euo pipefail
+          for app in kv_server log_analyzer mlp_trainer; do
+            echo "=== ASan/UBSan verifying apps/${app} ==="
+            ./ailc-rs/target/ailc-rs emit-c "apps/${app}/src/main.ail" -o "/tmp/${app}.c"
+            gcc -std=c11 -Wall -Wextra -Werror -Wno-unknown-pragmas -O1 -g \
+              -fsanitize=address,undefined \
+              -Iruntime/include "/tmp/${app}.c" runtime/src/ail_runtime.c \
+              -o "/tmp/${app}_asan" -lm -lpthread
+            "/tmp/${app}_asan" --self-test
+          done
+      - name: Run deterministic fuzz smoke suite
+        run: python3 tools/fuzz_ailc_rs.py --seed 4180 --count 15000
+      - name: Run release gate script
+        run: python3 scripts/verify_release.py --allow-ailc-rs-target --skip-tests
+
+  windows-x86_64:
+    name: Windows x86_64 (windows-latest)
+    runs-on: windows-latest
+    shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build ailc-rs.exe (zero-cargo PowerShell)
+        run: pwsh -File ailc-rs/build.ps1
+      - name: Run Python compiler & overflow/CI tests
+        run: |
+          python -m unittest tests/test_v418_ci_and_overflow.py -v
+          python -m unittest tests/test_v416_parity_and_bench.py -v
+      - name: Verify native .exe build + std::net Winsock2 / std::fs / std::time smoke
+        run: |
+          $tmpDir = Join-Path $env:TEMP "ail_win_smoke"
+          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+          $smokeSrc = @'
+          fn main() -> i64 {
+              let t0 = time_monotonic_ms();
+              let ok_w = fs_write_string("win_smoke.txt", "ail-win-ok");
+              assert(ok_w, "fs_write_string failed");
+              let content = fs_read_to_string("win_smoke.txt");
+              assert(str_eq(content.as_str(), "ail-win-ok"), "fs_read_to_string mismatch");
+              let _ = fs_remove("win_smoke.txt");
+              let srv = net_tcp_listen("127.0.0.1", 0);
+              assert(srv >= 0, "Winsock2 listen failed");
+              let port = net_tcp_local_port(srv);
+              assert(port > 0, "Winsock2 ephemeral port failed");
+              net_tcp_close(srv);
+              let t1 = time_monotonic_ms();
+              assert(t1 >= t0, "time_monotonic_ms regressed");
+              println("WIN_SMOKE_OK");
+              return 0;
+          }
+          '@
+          $srcPath = Join-Path $tmpDir "win_smoke.ail"
+          $outExe = Join-Path $tmpDir "win_smoke"
+          Set-Content -Path $srcPath -Value $smokeSrc -Encoding UTF8
+          & .\ailc-rs\target\ailc-rs.exe build $srcPath -o $outExe
+          if ($LASTEXITCODE -ne 0) { throw "ailc-rs.exe build failed" }
+          if (-not (Test-Path "$outExe.exe")) { throw "Expected .exe output missing: $outExe.exe" }
+          $out = & "$outExe.exe"
+          if ($LASTEXITCODE -ne 0 -or ($out -notmatch "WIN_SMOKE_OK")) {
+              throw "Windows smoke failed: $out"
+          }
+
+  macos-aarch64:
+    name: macOS aarch64 (macos-latest)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build ailc-rs via portable build.sh
+        run: ./ailc-rs/build.sh
+      - name: Run Python unittest suite
+        run: python3 -m unittest discover -s tests
+      - name: Strict ISO C11 build & self-test smoke on all 3 dogfood apps
+        run: |
+          set -euo pipefail
+          for app in kv_server log_analyzer mlp_trainer; do
+            echo "=== macOS C11 smoke: apps/${app} ==="
+            ./ailc-rs/target/ailc-rs emit-c "apps/${app}/src/main.ail" -o "/tmp/${app}.c"
+            cc -std=c11 -Wall -Wextra -Werror -Wno-unknown-pragmas -O2 \
+              -Iruntime/include "/tmp/${app}.c" runtime/src/ail_runtime.c \
+              -o "/tmp/${app}_mac" -lm -lpthread
+            "/tmp/${app}_mac" --self-test
+          done
+      - name: Run release gate script
+        run: python3 scripts/verify_release.py --allow-ailc-rs-target --skip-tests

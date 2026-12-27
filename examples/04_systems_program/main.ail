@@ -1,0 +1,32 @@
+use std::alloc;
+use std::sync;
+use std::io;
+
+fn main() -> i64 {
+    // Deterministic zero-GC arena allocation
+    let mut arena = make_arena(4096);
+    let ptr = arena_alloc(&mut arena, 64);
+    ptr[0] = 100;
+    ptr[1] = 200;
+    assert_eq(ptr[0] + ptr[1], 300);
+    arena_reset(&mut arena);
+    arena_free(&mut arena);
+
+    // Data-race-free concurrency with MutexI64
+    let counter = counter_new(0);
+    spawn {
+        for i in 0..1000 {
+            counter_inc(counter, 1);
+        }
+    }
+    spawn {
+        for i in 0..1000 {
+            counter_inc(counter, 1);
+        }
+    }
+    let total = counter_get(counter);
+    print_metric_i64("mutex_total", total);
+    assert_eq(total, 2000);
+    mutex_i64_free(counter);
+    return 0;
+}

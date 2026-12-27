@@ -1,0 +1,43 @@
+/// AIL Standard Library — std::windows::winui (v3.1.0)
+/// WinUI 3 / Windows App SDK visual tree, Mica/Acrylic backdrops, and controls.
+
+pub struct XamlApp { app_id: i64, theme_dark: bool, running: bool }
+pub struct XamlWindow { width: i64, height: i64, backdrop_kind: i64, ext_titlebar: bool }
+pub struct MicaBackdrop { kind: i64, tint_opacity: f64, luminosity_opacity: f64 }
+pub struct NavViewState { selected_index: i64, pane_open: bool, item_count: i64 }
+pub struct MenuBarItem { item_id: i64, shortcut_key: i64, enabled: bool }
+pub struct FilePickerConfig { multi_select: bool, filter_count: i64, suggested_folder: i64 }
+pub struct GridLayout { rows: i64, cols: i64, row_spacing: i64, col_spacing: i64 }
+pub struct ThemePalette { accent_rgb: i64, surface_rgb: i64, text_rgb: i64 }
+
+pub fn winui_app_new(id: i64, dark: bool) -> XamlApp { return XamlApp { app_id: id, theme_dark: dark, running: false }; }
+pub fn winui_app_start(a: &XamlApp) -> XamlApp { return XamlApp { app_id: a.app_id, theme_dark: a.theme_dark, running: true }; }
+pub fn winui_app_stop(a: &XamlApp) -> XamlApp { return XamlApp { app_id: a.app_id, theme_dark: a.theme_dark, running: false }; }
+pub fn winui_window_new(w: i64, h: i64, backdrop: i64) -> XamlWindow {
+    return XamlWindow { width: w, height: h, backdrop_kind: backdrop, ext_titlebar: true };
+}
+pub fn winui_window_area(win: &XamlWindow) -> i64 { return win.width * win.height; }
+pub fn winui_mica_base() -> MicaBackdrop { return MicaBackdrop { kind: 1, tint_opacity: 0.8, luminosity_opacity: 1.0 }; }
+pub fn winui_mica_alt() -> MicaBackdrop { return MicaBackdrop { kind: 2, tint_opacity: 0.5, luminosity_opacity: 1.0 }; }
+pub fn winui_acrylic() -> MicaBackdrop { return MicaBackdrop { kind: 3, tint_opacity: 0.6, luminosity_opacity: 0.85 }; }
+pub fn winui_backdrop_is_mica(b: &MicaBackdrop) -> bool { return b.kind == 1 || b.kind == 2; }
+pub fn winui_nav_new(items: i64) -> NavViewState { return NavViewState { selected_index: 0, pane_open: true, item_count: items }; }
+pub fn winui_nav_select(n: &NavViewState, idx: i64) -> NavViewState {
+    if idx < 0 || idx >= n.item_count { return NavViewState { selected_index: n.selected_index, pane_open: n.pane_open, item_count: n.item_count }; }
+    return NavViewState { selected_index: idx, pane_open: n.pane_open, item_count: n.item_count };
+}
+pub fn winui_nav_toggle_pane(n: &NavViewState) -> NavViewState {
+    return NavViewState { selected_index: n.selected_index, pane_open: !n.pane_open, item_count: n.item_count };
+}
+pub fn winui_menu_item(id: i64, key: i64) -> MenuBarItem { return MenuBarItem { item_id: id, shortcut_key: key, enabled: true }; }
+pub fn winui_menu_disable(m: &MenuBarItem) -> MenuBarItem { return MenuBarItem { item_id: m.item_id, shortcut_key: m.shortcut_key, enabled: false }; }
+pub fn winui_file_picker(multi: bool, filters: i64) -> FilePickerConfig {
+    return FilePickerConfig { multi_select: multi, filter_count: filters, suggested_folder: 1 };
+}
+pub fn winui_grid_new(r: i64, c: i64, rs: i64, cs: i64) -> GridLayout {
+    return GridLayout { rows: r, cols: c, row_spacing: rs, col_spacing: cs };
+}
+pub fn winui_grid_cells(g: &GridLayout) -> i64 { return g.rows * g.cols; }
+pub fn winui_theme_dark() -> ThemePalette { return ThemePalette { accent_rgb: 6320127, surface_rgb: 2105376, text_rgb: 16777215 }; }
+pub fn winui_theme_light() -> ThemePalette { return ThemePalette { accent_rgb: 31108, surface_rgb: 15987699, text_rgb: 1776411 }; }
+pub fn winui_theme_is_dark(p: &ThemePalette) -> bool { return p.surface_rgb < 8388608; }

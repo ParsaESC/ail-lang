@@ -1,0 +1,27 @@
+[
+  {
+    "case": "immut",
+    "returncode": 1,
+    "raw_output": "{\"message\":\"variable `x` is assigned to, but never used\",\"code\":{\"code\":\"unused_variables\",\"explanation\":null},\"level\":\"warning\",\"spans\":[{\"file_name\":\"/tmp/ail_agent_v3_rayl62v1/d_rs_immut.rs\",\"byte_start\":16,\"byte_end\":17,\"line_start\":1,\"line_end\":1,\"column_start\":17,\"column_end\":18,\"is_primary\":true,\"text\":[{\"text\":\"fn main() { let x = 1; x = 2; }\",\"highlight_start\":17,\"highlight_end\":18}],\"label\":null,\"suggested_replacement\":null,\"suggestion_applicability\":null,\"expansion\":null}],\"children\":[{\"message\":\"`#[warn(unused_variables)]` on by default\",\"code\":null,\"level\":\"note\",\"spans\":[],\"children\":[],\"rendered\":null},{\"message\":\"consider using `_x` instead\",\"code\":null,\"level\":\"note\",\"spans\":[],\"children\":[],\"rendered\":null}],\"rendered\":\"warning: variable `x` is assigned to, but never used"
+  },
+  {
+    "case": "semi",
+    "returncode": 1,
+    "raw_output": "{\"message\":\"expected `;`, found keyword `let`\",\"code\":null,\"level\":\"error\",\"spans\":[{\"file_name\":\"/tmp/ail_agent_v3_rayl62v1/d_rs_semi.rs\",\"byte_start\":23,\"byte_end\":26,\"line_start\":2,\"line_end\":2,\"column_start\":2,\"column_end\":5,\"is_primary\":false,\"text\":[{\"text\":\" let y = 2; }\",\"highlight_start\":2,\"highlight_end\":5}],\"label\":\"unexpected token\",\"suggested_replacement\":null,\"suggestion_applicability\":null,\"expansion\":null},{\"file_name\":\"/tmp/ail_agent_v3_rayl62v1/d_rs_semi.rs\",\"byte_start\":21,\"byte_end\":21,\"line_start\":1,\"line_end\":1,\"column_start\":22,\"column_end\":22,\"is_primary\":true,\"text\":[{\"text\":\"fn main() { let x = 1\",\"highlight_start\":22,\"highlight_end\":22}],\"label\":null,\"suggested_replacement\":null,\"suggestion_applicability\":null,\"expansion\":null}],\"children\":[{\"message\":\"add `;` he"
+  },
+  {
+    "case": "type",
+    "returncode": 1,
+    "raw_output": "{\"message\":\"mismatched types\",\"code\":{\"code\":\"E0308\",\"explanation\":\"Expected type did not match the received type.\\n\\nErroneous code examples:\\n\\n```compile_fail,E0308\\nfn plus_one(x: i32) -> i32 {\\n    x + 1\\n}\\n\\nplus_one(\\\"Not a number\\\");\\n//       ^^^^^^^^^^^^^^ expected `i32`, found `&str`\\n\\nif \\\"Not a bool\\\" {\\n// ^^^^^^^^^^^^ expected `bool`, found `&str`\\n}\\n\\nlet x: f32 = \\\"Not a float\\\";\\n//     ---   ^^^^^^^^^^^^^ expected `f32`, found `&str`\\n//     |\\n//     expected due to this\\n```\\n\\nThis error occurs when an expression was used in a place where the compiler\\nexpected an expression of a different type. It can occur in several cases, the\\nmost common being when calling a function and passing an argument which has a\\ndifferent type than the matching type in the function dec"
+  },
+  {
+    "case": "undef",
+    "returncode": 1,
+    "raw_output": "{\"message\":\"cannot find value `nope` in this scope\",\"code\":{\"code\":\"E0425\",\"explanation\":\"An unresolved name was used.\\n\\nErroneous code examples:\\n\\n```compile_fail,E0425\\nsomething_that_doesnt_exist::foo;\\n// error: unresolved name `something_that_doesnt_exist::foo`\\n\\n// or:\\n\\ntrait Foo {\\n    fn bar() {\\n        Self; // error: unresolved name `Self`\\n    }\\n}\\n\\n// or:\\n\\nlet x = unknown_variable;  // error: unresolved name `unknown_variable`\\n```\\n\\nPlease verify that the name wasn't misspelled and ensure that the\\nidentifier being referred to is valid for the given situation. Example:\\n\\n```\\nenum something_that_does_exist {\\n    Foo,\\n}\\n```\\n\\nOr:\\n\\n```\\nmod something_that_does_exist {\\n    pub static foo : i32 = 0i32;\\n}\\n\\nsomething_that_does_exist::foo; // ok!\\n```\\n\\nOr:\\n\\n"
+  },
+  {
+    "case": "arity",
+    "returncode": 1,
+    "raw_output": "{\"message\":\"this function takes 2 arguments but 1 argument was supplied\",\"code\":{\"code\":\"E0061\",\"explanation\":\"An invalid number of arguments was passed when calling a function.\\n\\nErroneous code example:\\n\\n```compile_fail,E0061\\nfn f(u: i32) {}\\n\\nf(); // error!\\n```\\n\\nThe number of arguments passed to a function must match the number of arguments\\nspecified in the function signature.\\n\\nFor example, a function like:\\n\\n```\\nfn f(a: u16, b: &str) {}\\n```\\n\\nMust always be called with exactly two arguments, e.g., `f(2, \\\"test\\\")`.\\n\\nNote that Rust does not have a notion of optional function arguments or\\nvariadic functions (except for its C-FFI).\\n\"},\"level\":\"error\",\"spans\":[{\"file_name\":\"/tmp/ail_agent_v3_rayl62v1/d_rs_arity.rs\",\"byte_start\":49,\"byte_end\":52,\"line_start\":2,\"line_end\":2"
+  }
+]

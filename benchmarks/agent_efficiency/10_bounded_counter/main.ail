@@ -1,0 +1,4 @@
+@pre(val >= 0 && val <= cap)
+@post(result >= 0 && result <= cap)
+fn inc_clamped(val: i64, delta: i64, cap: i64) -> i64 = clamp(val + delta, 0, cap);
+fn main() { println(inc_clamped(4, 3, 10)); }

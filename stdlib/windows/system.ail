@@ -1,0 +1,41 @@
+/// AIL Standard Library — std::windows::system (v3.1.0)
+/// Windows Registry, Processes, Named Pipes, ETW, Event Log, Security ACLs, and Memory.
+
+pub struct RegKeyHandle { hkey_root: i64, subkey_hash: i64, access_mask: i64 }
+pub struct ProcessInfo { pid: i64, tid: i64, priority_class: i64, exit_code: i64 }
+pub struct SecurityDescriptor { revision: i64, dacl_entries: i64, owner_sid_hash: i64 }
+pub struct EventLogRecord { event_id: i64, severity: i64, category: i64 }
+pub struct EtwProvider { provider_hash: i64, level: i64, enabled: bool }
+pub struct NamedPipeConfig { buffer_bytes: i64, max_instances: i64, duplex: bool }
+pub struct TokenPrivilege { luid: i64, enabled: bool }
+pub struct SystemMemoryInfo { total_phys_mb: i64, avail_phys_mb: i64, page_size_bytes: i64 }
+
+pub fn winsys_reg_hkcu(sub_hash: i64) -> RegKeyHandle { return RegKeyHandle { hkey_root: 1, subkey_hash: sub_hash, access_mask: 131097 }; }
+pub fn winsys_reg_hklm(sub_hash: i64) -> RegKeyHandle { return RegKeyHandle { hkey_root: 2, subkey_hash: sub_hash, access_mask: 131097 }; }
+pub fn winsys_reg_is_machine(k: &RegKeyHandle) -> bool { return k.hkey_root == 2; }
+pub fn winsys_proc_new(pid: i64, tid: i64) -> ProcessInfo { return ProcessInfo { pid: pid, tid: tid, priority_class: 32, exit_code: 259 }; }
+pub fn winsys_proc_is_active(p: &ProcessInfo) -> bool { return p.exit_code == 259; }
+pub fn winsys_proc_finish(p: &ProcessInfo, code: i64) -> ProcessInfo {
+    return ProcessInfo { pid: p.pid, tid: p.tid, priority_class: p.priority_class, exit_code: code };
+}
+pub fn winsys_sd_new(owner: i64, entries: i64) -> SecurityDescriptor {
+    return SecurityDescriptor { revision: 1, dacl_entries: entries, owner_sid_hash: owner };
+}
+pub fn winsys_sd_has_dacl(sd: &SecurityDescriptor) -> bool { return sd.dacl_entries > 0; }
+pub fn winsys_event_info(id: i64, cat: i64) -> EventLogRecord { return EventLogRecord { event_id: id, severity: 4, category: cat }; }
+pub fn winsys_event_error(id: i64, cat: i64) -> EventLogRecord { return EventLogRecord { event_id: id, severity: 1, category: cat }; }
+pub fn winsys_event_is_error(ev: &EventLogRecord) -> bool { return ev.severity == 1; }
+pub fn winsys_etw_new(hash: i64, level: i64) -> EtwProvider { return EtwProvider { provider_hash: hash, level: level, enabled: true }; }
+pub fn winsys_etw_disable(p: &EtwProvider) -> EtwProvider { return EtwProvider { provider_hash: p.provider_hash, level: p.level, enabled: false }; }
+pub fn winsys_pipe_default() -> NamedPipeConfig { return NamedPipeConfig { buffer_bytes: 65536, max_instances: 16, duplex: true }; }
+pub fn winsys_pipe_total_buf(p: &NamedPipeConfig) -> i64 { return p.buffer_bytes * p.max_instances; }
+pub fn winsys_priv_new(luid: i64, enabled: bool) -> TokenPrivilege { return TokenPrivilege { luid: luid, enabled: enabled }; }
+pub fn winsys_priv_enable(p: &TokenPrivilege) -> TokenPrivilege { return TokenPrivilege { luid: p.luid, enabled: true }; }
+pub fn winsys_mem_new(total_mb: i64, avail_mb: i64) -> SystemMemoryInfo {
+    return SystemMemoryInfo { total_phys_mb: total_mb, avail_phys_mb: avail_mb, page_size_bytes: 4096 };
+}
+pub fn winsys_mem_used_mb(m: &SystemMemoryInfo) -> i64 { return m.total_phys_mb - m.avail_phys_mb; }
+pub fn winsys_mem_used_pct(m: &SystemMemoryInfo) -> i64 {
+    if m.total_phys_mb <= 0 { return 0; }
+    return ((m.total_phys_mb - m.avail_phys_mb) * 100) / m.total_phys_mb;
+}

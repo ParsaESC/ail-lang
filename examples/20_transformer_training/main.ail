@@ -1,0 +1,31 @@
+/// Example 20: Transformer Training Loop with Autodiff & Adam (v3.1.0)
+use std::core;
+use std::nn;
+use std::autodiff;
+use std::tensor;
+
+pub struct TrainStep { step: i64, loss: f64, grad_norm: f64 }
+pub struct TransformerBlockCfg { d_model: i64, d_ff: i64, n_heads: i64 }
+
+pub fn block_params(cfg: &TransformerBlockCfg) -> i64 {
+    return 4 * cfg.d_model * cfg.d_model + 2 * cfg.d_model * cfg.d_ff;
+}
+pub fn run_step(step: i64, pred: f64, target: f64, lr: f64) -> TrainStep {
+    let loss = nn_mse_scalar(pred, target);
+    let grad = grad_clip_value(2.0 * (pred - target), 1.0);
+    let sgd = nn_sgd_new(lr, 0.9, 0.01);
+    let _next_w = nn_sgd_step_scalar(pred, grad, &sgd);
+    return TrainStep { step: step, loss: loss, grad_norm: grad };
+}
+
+fn main() -> i64 {
+    let cfg = TransformerBlockCfg { d_model: 512, d_ff: 2048, n_heads: 8 };
+    let s = run_step(1, 0.8, 1.0, 0.01);
+    let x = dual_var(3.0);
+    let y = dual_square(&x);
+    assert_eq(block_params(&cfg), 3145728);
+    assert_near(y.deriv, 6.0, 0.0001);
+    assert(s.loss < 0.1, "MSE loss small");
+    println("Example 20 (Transformer Training): block params, dual autodiff & step verified");
+    return 0;
+}

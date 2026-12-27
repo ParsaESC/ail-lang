@@ -1,0 +1,27 @@
+[
+  {
+    "case": "syntax",
+    "returncode": 1,
+    "raw_output": "/tmp/ail_agent_v3_rayl62v1/d_js_syntax.js:1\nlet x = (1 + 2;\n              ^\n\nSyntaxError: Unexpected token ';'\n    at internalCompileFunction (node:internal/vm:76:18)\n    at wrapSafe (node:internal/modules/cjs/loader:1283:20)\n    at Module._compile (node:internal/modules/cjs/loader:1328:27)\n    at Module._extensions..js (node:internal/modules/cjs/loader:1422:10)\n    at Module.load (node:internal/modules/cjs/loader:1203:32)\n    at Module._load (node:internal/modules/cjs/loader:1019:12)\n    at Function.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:128:12)\n    at node:internal/main/run_main_module:28:49\n\nNode.js v18.20.4"
+  },
+  {
+    "case": "const",
+    "returncode": 1,
+    "raw_output": "/tmp/ail_agent_v3_rayl62v1/d_js_const.js:1\nconst x = 1; x = 2;\n               ^\n\nTypeError: Assignment to constant variable.\n    at Object.<anonymous> (/tmp/ail_agent_v3_rayl62v1/d_js_const.js:1:16)\n    at Module._compile (node:internal/modules/cjs/loader:1364:14)\n    at Module._extensions..js (node:internal/modules/cjs/loader:1422:10)\n    at Module.load (node:internal/modules/cjs/loader:1203:32)\n    at Module._load (node:internal/modules/cjs/loader:1019:12)\n    at Function.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:128:12)\n    at node:internal/main/run_main_module:28:49\n\nNode.js v18.20.4"
+  },
+  {
+    "case": "ref",
+    "returncode": 1,
+    "raw_output": "/tmp/ail_agent_v3_rayl62v1/d_js_ref.js:1\nconsole.log(nope);\n            ^\n\nReferenceError: nope is not defined\n    at Object.<anonymous> (/tmp/ail_agent_v3_rayl62v1/d_js_ref.js:1:13)\n    at Module._compile (node:internal/modules/cjs/loader:1364:14)\n    at Module._extensions..js (node:internal/modules/cjs/loader:1422:10)\n    at Module.load (node:internal/modules/cjs/loader:1203:32)\n    at Module._load (node:internal/modules/cjs/loader:1019:12)\n    at Function.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:128:12)\n    at node:internal/main/run_main_module:28:49\n\nNode.js v18.20.4"
+  },
+  {
+    "case": "type",
+    "returncode": 1,
+    "raw_output": "/tmp/ail_agent_v3_rayl62v1/d_js_type.js:1\nconst x = null; x.foo();\n                  ^\n\nTypeError: Cannot read properties of null (reading 'foo')\n    at Object.<anonymous> (/tmp/ail_agent_v3_rayl62v1/d_js_type.js:1:19)\n    at Module._compile (node:internal/modules/cjs/loader:1364:14)\n    at Module._extensions..js (node:internal/modules/cjs/loader:1422:10)\n    at Module.load (node:internal/modules/cjs/loader:1203:32)\n    at Module._load (node:internal/modules/cjs/loader:1019:12)\n    at Function.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:128:12)\n    at node:internal/main/run_main_module:28:49\n\nNode.js v18.20.4"
+  },
+  {
+    "case": "syntax2",
+    "returncode": 0,
+    "raw_output": ""
+  }
+]

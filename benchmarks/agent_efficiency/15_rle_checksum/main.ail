@@ -1,0 +1,6 @@
+fn fnv1a_seq(n: i64) -> i64 {
+    let mut h = 2166136261;
+    for i in 0..n { h = ((h ^ i) * 16777619) & 2147483647; }
+    h
+}
+fn main() { println(fnv1a_seq(64)); }

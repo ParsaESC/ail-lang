@@ -1,0 +1,11 @@
+fn main() {
+    let p = "/tmp/ail_bench16.txt";
+    let mut s = string_new("hello ");
+    s.push_str("owned ");
+    s.push_str("ail_string!!");
+    assert(fs_write_string(p, s.as_str()));
+    let got = fs_read_to_string(p);
+    let eq = if got.eq(&s) { 1 } else { 0 };
+    let _rm = fs_remove(p);
+    println(f"len={got.len()} eq={eq}");
+}

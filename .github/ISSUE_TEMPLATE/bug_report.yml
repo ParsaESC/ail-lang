@@ -1,0 +1,41 @@
+name: Bug report
+description: Report a compiler, runtime, MCP, LSP, or CLI bug in AIL
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug in AIL! Please provide a minimal reproducer so we can verify and fix it quickly.
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: What went wrong, and what did you expect instead?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproducer
+      description: Paste the smallest `.ail` snippet and command that reproduces the bug.
+      render: text
+    validations:
+      required: true
+  - type: dropdown
+    id: compiler
+    attributes:
+      label: Compiler
+      options:
+        - ailc-rs (Rust native)
+        - ailc (Python reference)
+        - Both
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      description: OS, architecture, `ailc-rs --version`, `gcc --version`, Python version.
+    validations:
+      required: true

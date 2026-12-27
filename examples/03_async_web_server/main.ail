@@ -1,0 +1,21 @@
+use std::net;
+
+async fn handle_request(method: str, path: str) -> str {
+    if path == "/health" {
+        return http_health_body();
+    }
+    if path == "/version" {
+        return "AIL-HTTP/1.0.0";
+    }
+    return "Hello from AIL Async HTTP Server!";
+}
+
+fn main() -> i64 {
+    let port = 18080;
+    let max_reqs = 5;
+    println("AIL HTTP server listening on 127.0.0.1:18080");
+    let served = http_serve(port, max_reqs, handle_request);
+    print("Served requests: ");
+    println(served);
+    return 0;
+}

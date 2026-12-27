@@ -1,0 +1,9 @@
+use std::interop;
+
+fn main() -> i64 {
+    let det = numpy_eval("np.linalg.det(np.array([[3.0, 1.0], [2.0, 4.0]]))");
+    print("NumPy det([[3,1],[2,4]]) = ");
+    println(det);
+    assert_near(det, 10.0, 1e-6);
+    return 0;
+}

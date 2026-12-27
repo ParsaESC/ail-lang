@@ -1,0 +1,176 @@
+// AIL v4.15.0 Dogfood App 1: Persistent Loopback TCP/JSON Key-Value Server
+// Uses: std::net (ephemeral 127.0.0.1:0), std::fs, std::json, MapI64, String
+
+fn snap_serialize(m: &MapI64) -> String {
+    let ks = m.keys();
+    let mut out = string_new("");
+    let n = ks.len();
+    for i in 0..n {
+        let k = ks.get(i);
+        let v = m.get(k);
+        let esc_k = json_escape(k);
+        out.push_str(f"{{\"k\":\"{esc_k.as_str()}\",\"v\":{v}}}\n");
+    }
+    return out;
+}
+
+fn snap_reload(path: str, m: &mut MapI64) -> i64 {
+    if !fs_exists(path) {
+        return 0;
+    }
+    let content = fs_read_to_string(path);
+    let lines = str_split_lines(content.as_str());
+    m.clear();
+    let mut loaded: i64 = 0;
+    let n = lines.len();
+    for i in 0..n {
+        let line = lines.get(i);
+        if json_is_valid(line) && json_has_key(line, "k") && json_has_key(line, "v") {
+            let k = json_get_str(line, "k");
+            let v = json_get_i64(line, "v");
+            m.set(k.as_str(), v);
+            loaded = loaded + 1;
+        }
+    }
+    return loaded;
+}
+
+fn handle_json_request(req: str, store: &mut MapI64, snap_path: str) -> String {
+    if !json_is_valid(req) || !json_has_key(req, "op") {
+        return string_new("{\"ok\":false,\"err\":\"invalid_json\"}");
+    }
+    let op_s = json_get_str(req, "op");
+    let op = op_s.as_str();
+
+    if str_eq(op, "PUT") {
+        if !json_has_key(req, "key") || !json_has_key(req, "val") {
+            return string_new("{\"ok\":false,\"err\":\"missing_key_or_val\"}");
+        }
+        let k = json_get_str(req, "key");
+        let v = json_get_i64(req, "val");
+        store.set(k.as_str(), v);
+        let esc_k = json_escape(k.as_str());
+        return string_new(f"{{\"ok\":true,\"op\":\"PUT\",\"key\":\"{esc_k.as_str()}\",\"val\":{v}}}");
+    }
+
+    if str_eq(op, "GET") {
+        if !json_has_key(req, "key") {
+            return string_new("{\"ok\":false,\"err\":\"missing_key\"}");
+        }
+        let k = json_get_str(req, "key");
+        if store.has(k.as_str()) {
+            let v = store.get(k.as_str());
+            return string_new(f"{{\"ok\":true,\"found\":true,\"val\":{v}}}");
+        }
+        return string_new("{\"ok\":true,\"found\":false,\"val\":0}");
+    }
+
+    if str_eq(op, "DEL") {
+        if !json_has_key(req, "key") {
+            return string_new("{\"ok\":false,\"err\":\"missing_key\"}");
+        }
+        let k = json_get_str(req, "key");
+        let removed = store.del(k.as_str());
+        if removed {
+            return string_new("{\"ok\":true,\"deleted\":1}");
+        }
+        return string_new("{\"ok\":true,\"deleted\":0}");
+    }
+
+    if str_eq(op, "PERSIST") {
+        let data = snap_serialize(&store);
+        let ok = fs_write_string(snap_path, data.as_str());
+        if ok {
+            return string_new(f"{{\"ok\":true,\"saved\":{store.len()}}}");
+        }
+        return string_new("{\"ok\":false,\"err\":\"persist_failed\"}");
+    }
+
+    if str_eq(op, "RELOAD") {
+        let loaded = snap_reload(snap_path, store);
+        return string_new(f"{{\"ok\":true,\"loaded\":{loaded}}}");
+    }
+
+    return string_new("{\"ok\":false,\"err\":\"unknown_op\"}");
+}
+
+fn tcp_roundtrip(srv: i64, port: i64, payload: str, store: &mut MapI64, snap_path: str) -> String {
+    let cli = net_tcp_connect("127.0.0.1", port, 2000);
+    assert(cli >= 0);
+    let peer = net_tcp_accept(srv, 2000);
+    assert(peer >= 0);
+
+    let sent = net_tcp_send(cli, payload);
+    assert(sent > 0);
+    let req = net_tcp_recv(peer, 4096, 2000);
+    let resp = handle_json_request(req.as_str(), store, snap_path);
+    let sent_r = net_tcp_send(peer, resp.as_str());
+    assert(sent_r > 0);
+    let reply = net_tcp_recv(cli, 4096, 2000);
+
+    net_tcp_close(peer);
+    net_tcp_close(cli);
+    return reply;
+}
+
+fn run_self_test() -> i64 {
+    let snap_path = "/tmp/ail_v415_kv_selftest.snap";
+    let srv = net_tcp_listen("127.0.0.1", 0);
+    assert(srv >= 0);
+    let port = net_tcp_local_port(srv);
+    assert(port > 0);
+
+    let mut store = map_i64_new();
+
+    // 1. PUT alpha=100, beta=250
+    let r1 = tcp_roundtrip(srv, port, "{\"op\":\"PUT\",\"key\":\"alpha\",\"val\":100}", &mut store, snap_path);
+    assert(json_is_valid(r1.as_str()));
+    assert_eq(json_get_i64(r1.as_str(), "val"), 100);
+
+    let r2 = tcp_roundtrip(srv, port, "{\"op\":\"PUT\",\"key\":\"beta\",\"val\":250}", &mut store, snap_path);
+    assert(json_is_valid(r2.as_str()));
+    assert_eq(json_get_i64(r2.as_str(), "val"), 250);
+
+    // 2. GET alpha -> 100
+    let r3 = tcp_roundtrip(srv, port, "{\"op\":\"GET\",\"key\":\"alpha\"}", &mut store, snap_path);
+    assert_eq(json_get_i64(r3.as_str(), "val"), 100);
+
+    // 3. PERSIST snapshot to disk
+    let r4 = tcp_roundtrip(srv, port, "{\"op\":\"PERSIST\"}", &mut store, snap_path);
+    assert_eq(json_get_i64(r4.as_str(), "saved"), 2);
+
+    // 4. DEL alpha -> verify removed
+    let r5 = tcp_roundtrip(srv, port, "{\"op\":\"DEL\",\"key\":\"alpha\"}", &mut store, snap_path);
+    assert_eq(json_get_i64(r5.as_str(), "deleted"), 1);
+    let r6 = tcp_roundtrip(srv, port, "{\"op\":\"GET\",\"key\":\"alpha\"}", &mut store, snap_path);
+    assert_eq(json_get_i64(r6.as_str(), "val"), 0);
+
+    // 5. RELOAD from snapshot -> verify alpha=100 and beta=250 restored
+    let r7 = tcp_roundtrip(srv, port, "{\"op\":\"RELOAD\"}", &mut store, snap_path);
+    assert_eq(json_get_i64(r7.as_str(), "loaded"), 2);
+    let r8 = tcp_roundtrip(srv, port, "{\"op\":\"GET\",\"key\":\"alpha\"}", &mut store, snap_path);
+    let r9 = tcp_roundtrip(srv, port, "{\"op\":\"GET\",\"key\":\"beta\"}", &mut store, snap_path);
+    let alpha_val = json_get_i64(r8.as_str(), "val");
+    let beta_val = json_get_i64(r9.as_str(), "val");
+    assert_eq(alpha_val, 100);
+    assert_eq(beta_val, 250);
+
+    net_tcp_close(srv);
+    let _rm = fs_remove(snap_path);
+
+    println(f"{{\"app\":\"kv_server\",\"ok\":true,\"port_ephemeral\":true,\"alpha\":{alpha_val},\"beta\":{beta_val},\"ops\":9}}");
+    return 0;
+}
+
+fn main() {
+    let args = env_args();
+    let mut self_test = true;
+    if args.len() > 1 {
+        if str_eq(args.get(1), "--self-test") {
+            self_test = true;
+        }
+    }
+    if self_test {
+        let _rc = run_self_test();
+    }
+}

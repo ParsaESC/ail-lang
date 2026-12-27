@@ -1,0 +1,28 @@
+@kernel
+pub fn saxpy_kernel(a: f64, x: *f64, y: *f64, out: *mut f64, n: i64) {
+    let idx = block_idx_x() * block_dim_x() + thread_idx_x();
+    if idx < n {
+        out[idx] = a * x[idx] + y[idx];
+    }
+}
+
+fn main() -> i64 {
+    let n = 256;
+    let x = tensor_fill(1, n, 2.0);
+    let y = tensor_fill(1, n, 3.0);
+    let mut out = tensor_zeros(1, n);
+
+    // Launch 4 blocks x 64 threads = 256 threads (runs on CPU-SIMT or compiles to CUDA .cu)
+    launch saxpy_kernel<<<4, 64>>>(5.0, x.data, y.data, out.data, n);
+
+    // Each element should be 5.0 * 2.0 + 3.0 = 13.0, sum = 256 * 13.0 = 3328.0
+    let s = tensor_sum(out);
+    print("GPU/SIMT saxpy sum: ");
+    println(s);
+    assert_near(s, 3328.0, 1e-6);
+
+    tensor_free(x);
+    tensor_free(y);
+    tensor_free(out);
+    return 0;
+}

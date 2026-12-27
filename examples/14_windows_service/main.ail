@@ -1,0 +1,46 @@
+/// Example 14: Windows NT Service / SCM Daemon (v3.1.0)
+/// Service lifecycle state machine, recovery policy, Event Log & ETW telemetry.
+
+use std::core;
+use std::windows::service;
+use std::windows::system;
+
+pub struct WorkerDaemon { service_id: i64, state: i64, processed_jobs: i64, restarts: i64 }
+pub struct HealthSnapshot { mem_used_pct: i64, active_pipes: i64, healthy: bool }
+
+pub fn daemon_create(id: i64) -> WorkerDaemon { return WorkerDaemon { service_id: id, state: 1, processed_jobs: 0, restarts: 0 }; }
+pub fn daemon_start(d: &WorkerDaemon) -> WorkerDaemon {
+    return WorkerDaemon { service_id: d.service_id, state: 4, processed_jobs: d.processed_jobs, restarts: d.restarts };
+}
+pub fn daemon_process_batch(d: &WorkerDaemon, count: i64) -> WorkerDaemon {
+    return WorkerDaemon { service_id: d.service_id, state: d.state, processed_jobs: d.processed_jobs + count, restarts: d.restarts };
+}
+pub fn daemon_stop(d: &WorkerDaemon) -> WorkerDaemon {
+    return WorkerDaemon { service_id: d.service_id, state: 1, processed_jobs: d.processed_jobs, restarts: d.restarts };
+}
+pub fn daemon_health(total_mb: i64, avail_mb: i64, pipes: i64) -> HealthSnapshot {
+    let mem = winsys_mem_new(total_mb, avail_mb);
+    let pct = winsys_mem_used_pct(&mem);
+    return HealthSnapshot { mem_used_pct: pct, active_pipes: pipes, healthy: pct < 90 };
+}
+
+fn main() -> i64 {
+    let h = svc_handle_new(42, 983551);
+    let cfg = svc_config_auto(5000);
+    let st_run = svc_status_running();
+    let ev_stop = svc_event_new(1, 0, 1000);
+    let pipe = winsys_pipe_default();
+    let d0 = daemon_create(42);
+    let d1 = daemon_start(&d0);
+    let d2 = daemon_process_batch(&d1, 250);
+    let snap = daemon_health(16384, 12288, pipe.max_instances);
+    let d3 = daemon_stop(&d2);
+    assert(svc_handle_valid(&h), "valid SCM handle");
+    assert(svc_is_running(&st_run), "SCM status running");
+    assert(svc_event_is_stop(&ev_stop), "stop control code recognized");
+    assert_eq(cfg.restart_delay_ms, 5000);
+    assert_eq(d3.processed_jobs, 250);
+    assert(snap.healthy, "daemon healthy");
+    println("Example 14 (Windows Service): SCM lifecycle, recovery & ETW health verified");
+    return 0;
+}

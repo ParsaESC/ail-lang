@@ -1,0 +1,528 @@
+/*
+ * AIL v2.0.0 Native Runtime Library (libailrt) — Public C11 ABI Header
+ *
+ * Extreme Speed: AVX-512F/FMA cache-tiled OpenMP GEMM (f64 & f32), SIMD types,
+ *   custom Arena/Bump/Slab/Pool allocators, Linux epoll zero-alloc HTTP/1.1,
+ *   lock-free atomic channels, parallel map-reduce, radix-2 FFT, fast JSON.
+ * AI-Nativeness: Reverse-mode Autodiff + grad/vjp/jvp/jacobian/hessian,
+ *   Transformer Attention, MoE, INT8/INT4 quantization, LoRA, KV-Cache
+ *   inference server, Safetensors/GGUF/DLPack zero-copy interop, distributed
+ *   in-process collectives.
+ */
+#ifndef AIL_RUNTIME_H
+#define AIL_RUNTIME_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <pthread.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ── First-Class SIMD Vector Types ─────────────────────────────────── */
+#if defined(__GNUC__) || defined(__clang__)
+typedef float  ail_f32x8  __attribute__((vector_size(32)));
+typedef double ail_f64x4  __attribute__((vector_size(32)));
+typedef int32_t ail_i32x16 __attribute__((vector_size(64)));
+#endif
+
+/* ── Core & Assertions ─────────────────────────────────────────────── */
+void ail_init_args(int argc, char** argv);
+int64_t ail_argc(void);
+const char* ail_argv(int64_t idx);
+
+void ail_print_str(const char* s);
+void ail_println_str(const char* s);
+void ail_print_i64(int64_t v);
+void ail_println_i64(int64_t v);
+void ail_print_f64(double v);
+void ail_println_f64(double v);
+void ail_print_bool(bool v);
+void ail_println_bool(bool v);
+
+void ail_assert(bool cond, const char* msg);
+void ail_assert_eq_i64(int64_t a, int64_t b, const char* msg);
+void ail_assert_near_f64(double a, double b, double eps, const char* msg);
+void ail_panic(const char* msg);
+
+/* ── Timing & Profiling ────────────────────────────────────────────── */
+int64_t ail_now_ns(void);
+double ail_now_ms(void);
+int64_t ail_peak_rss_kb(void);
+int64_t ail_alloc_count(void);
+void ail_alloc_count_reset(void);
+int64_t ail_alloc_live_count(void);
+void ail_alloc_live_reset(void);
+
+/* ── Custom Allocators: Arena / Bump / Slab / Pool (Zero GC) ───────── */
+typedef struct {
+    uint8_t* base;
+    size_t capacity;
+    size_t offset;
+} AilArena;
+
+AilArena ail_arena_new(size_t capacity);
+void* ail_arena_alloc(AilArena* arena, size_t size);
+void ail_arena_reset(AilArena* arena);
+void ail_arena_free(AilArena* arena);
+
+typedef struct {
+    uint8_t* base;
+    size_t obj_size;
+    size_t capacity;
+    size_t used;
+    void* free_list;
+} AilSlab;
+
+AilSlab ail_slab_new(size_t obj_size, size_t count);
+void* ail_slab_alloc(AilSlab* slab);
+void ail_slab_free_obj(AilSlab* slab, void* ptr);
+void ail_slab_destroy(AilSlab* slab);
+
+/* ── Dynamic Arrays (VecI64 / VecF64) ──────────────────────────────── */
+typedef struct { int64_t* data; int64_t len; int64_t cap; } AilVecI64;
+AilVecI64 ail_vec_i64_new(void);
+void ail_vec_i64_push(AilVecI64* v, int64_t val);
+int64_t ail_vec_i64_get(const AilVecI64* v, int64_t idx);
+void ail_vec_i64_set(AilVecI64* v, int64_t idx, int64_t val);
+int64_t ail_vec_i64_len(const AilVecI64* v);
+int64_t ail_vec_i64_pop(AilVecI64* v);
+void ail_vec_i64_clear(AilVecI64* v);
+void ail_vec_i64_free(AilVecI64* v);
+
+typedef struct { double* data; int64_t len; int64_t cap; } AilVecF64;
+AilVecF64 ail_vec_f64_new(void);
+void ail_vec_f64_push(AilVecF64* v, double val);
+double ail_vec_f64_get(const AilVecF64* v, int64_t idx);
+void ail_vec_f64_set(AilVecF64* v, int64_t idx, double val);
+int64_t ail_vec_f64_len(const AilVecF64* v);
+void ail_vec_f64_clear(AilVecF64* v);
+void ail_vec_f64_free(AilVecF64* v);
+
+/* ── Owned String Vector (VecStr) ──────────────────────────────────── */
+typedef struct { char** data; int64_t len; int64_t cap; } AilVecStr;
+AilVecStr ail_vec_str_new(void);
+void ail_vec_str_push(AilVecStr* v, const char* s);
+const char* ail_vec_str_get(const AilVecStr* v, int64_t idx);
+void ail_vec_str_set(AilVecStr* v, int64_t idx, const char* s);
+int64_t ail_vec_str_len(const AilVecStr* v);
+const char* ail_vec_str_pop(AilVecStr* v);
+void ail_vec_str_clear(AilVecStr* v);
+AilVecStr ail_vec_str_clone(const AilVecStr* v);
+void ail_vec_str_free(AilVecStr* v);
+
+/* ── Owned String->i64 HashMap (MapI64) ────────────────────────────── */
+typedef struct {
+    char** keys;
+    int64_t* vals;
+    uint8_t* states;
+    int64_t len;
+    int64_t cap;
+    int64_t used;
+} AilMapI64;
+AilMapI64 ail_map_i64_new(void);
+bool ail_map_i64_set(AilMapI64* m, const char* key, int64_t val);
+bool ail_map_i64_has(const AilMapI64* m, const char* key);
+int64_t ail_map_i64_get(const AilMapI64* m, const char* key);
+bool ail_map_i64_del(AilMapI64* m, const char* key);
+int64_t ail_map_i64_len(const AilMapI64* m);
+void ail_map_i64_clear(AilMapI64* m);
+AilMapI64 ail_map_i64_clone(const AilMapI64* m);
+AilVecStr ail_map_i64_keys(const AilMapI64* m);
+void ail_map_i64_free(AilMapI64* m);
+
+/* ── Owned RAII String (String) ─────────────────────────────────────── */
+typedef struct {
+    char* data;
+    int64_t len;
+    int64_t cap;
+} AilString;
+AilString ail_string_new(const char* s);
+AilString ail_string_from(const char* s);
+AilString ail_string_with_capacity(int64_t cap);
+int64_t ail_string_len(const AilString* s);
+bool ail_string_is_empty(const AilString* s);
+void ail_string_push_str(AilString* s, const char* suffix);
+const char* ail_string_as_str(const AilString* s);
+AilString ail_string_clone(const AilString* s);
+void ail_string_clear(AilString* s);
+bool ail_string_eq(const AilString* a, const AilString* b);
+bool ail_string_eq_str(const AilString* a, const char* b);
+void ail_string_free(AilString* s);
+
+/* ── Core Stdlib Primitives (std::fs, std::env, std::process, std::time) */
+AilString ail_fs_read_string(const char* path);
+bool ail_fs_exists(const char* path);
+bool ail_fs_remove(const char* path);
+AilVecStr ail_fs_list_dir(const char* path);
+AilVecStr ail_env_args(void);
+AilString ail_env_get(const char* key);
+bool ail_env_has(const char* key);
+AilString ail_env_cwd(void);
+void ail_proc_exit(int64_t code);
+int64_t ail_proc_run(const char* cmd);
+int64_t ail_time_monotonic_ms(void);
+int64_t ail_time_unix_ms(void);
+void ail_time_sleep_ms(int64_t ms);
+
+/* ── Bounded JSON (std::json) & Cross-Platform TCP (std::net) ───────── */
+bool ail_json_is_valid(const char* s);
+AilString ail_json_escape(const char* s);
+bool ail_json_has_key(const char* json, const char* key);
+AilString ail_json_get_str(const char* json, const char* key);
+int64_t ail_json_get_i64(const char* json, const char* key);
+
+int64_t ail_net_tcp_listen(const char* host, int64_t port);
+int64_t ail_net_tcp_local_port(int64_t fd);
+int64_t ail_net_tcp_accept(int64_t listener_fd, int64_t timeout_ms);
+int64_t ail_net_tcp_connect(const char* host, int64_t port, int64_t timeout_ms);
+int64_t ail_net_tcp_send(int64_t fd, const char* data);
+AilString ail_net_tcp_recv(int64_t fd, int64_t max_bytes, int64_t timeout_ms);
+void ail_net_tcp_close(int64_t fd);
+
+/* ── Strings & Filesystem ──────────────────────────────────────────── */
+int64_t ail_str_len(const char* s);
+bool ail_str_eq(const char* a, const char* b);
+char* ail_str_concat(const char* a, const char* b);
+bool ail_str_starts_with(const char* s, const char* prefix);
+int64_t ail_str_find(const char* s, const char* needle);
+const char* ail_str_slice(const char* s, int64_t start, int64_t end);
+AilVecStr ail_str_split_lines(const char* s);
+int64_t ail_str_byte_at(const char* s, int64_t idx);
+bool ail_str_is_i64(const char* s);
+int64_t ail_str_parse_i64(const char* s);
+int64_t ail_str_hash(const char* s);
+char* ail_fs_read_to_string(const char* path);
+bool ail_fs_write_string(const char* path, const char* content);
+int64_t ail_count_lines(const char* s);
+int64_t ail_count_words(const char* s);
+
+/* ── Synchronization, Threads, Lock-Free Channels & Map-Reduce ─────── */
+typedef struct { pthread_mutex_t mu; int64_t value; } AilMutexI64;
+AilMutexI64* ail_mutex_i64_new(int64_t initial);
+int64_t ail_mutex_i64_get(AilMutexI64* m);
+void ail_mutex_i64_add(AilMutexI64* m, int64_t delta);
+void ail_mutex_i64_free(AilMutexI64* m);
+
+typedef void* (*AilThreadFn)(void*);
+pthread_t ail_thread_spawn(AilThreadFn fn, void* arg);
+void ail_thread_join(pthread_t tid);
+
+/* Dynamic heap-backed structured concurrency task group (no fixed 64-slot limit) */
+typedef struct {
+    pthread_t* threads;
+    int64_t len;
+    int64_t cap;
+} AilTaskGroup;
+AilTaskGroup ail_task_group_new(void);
+void ail_task_group_spawn(AilTaskGroup* tg, AilThreadFn fn, void* arg);
+void ail_task_group_join_all(AilTaskGroup* tg);
+
+/* Thread-safe bounded MPSC Channel<i64> (mutex + condvar ring buffer) */
+typedef struct {
+    int64_t* buf;
+    int64_t cap;
+    int64_t head;
+    int64_t tail;
+    int64_t count;
+    bool closed;
+    pthread_mutex_t mu;
+    pthread_cond_t not_empty;
+    pthread_cond_t not_full;
+} AilChannelI64;
+AilChannelI64* ail_channel_i64_new(int64_t capacity);
+bool ail_channel_i64_send(AilChannelI64* ch, int64_t val);
+int64_t ail_channel_i64_recv(AilChannelI64* ch);
+bool ail_channel_i64_try_recv(AilChannelI64* ch, int64_t* out_val);
+void ail_channel_i64_close(AilChannelI64* ch);
+void ail_channel_i64_free(AilChannelI64* ch);
+
+/* Lock-free SPSC ring buffer channel & parallel map-reduce */
+int64_t ail_bench_channel_ops(int64_t n_ops);
+int64_t ail_bench_actor_msgs(int64_t n_msgs);
+double ail_parallel_map_reduce_f64(int64_t n);
+
+/* ── Epoll Zero-Allocation HTTP/1.1 Server ─────────────────────────── */
+typedef const char* (*AilHttpHandler)(const char* method, const char* path);
+int64_t ail_http_serve(int64_t port, int64_t max_requests, AilHttpHandler handler);
+
+/* ── Fast JSON & FFT (2^20) ────────────────────────────────────────── */
+int64_t ail_json_count_objects(const char* json, int64_t len);
+double ail_fft_1d_bench(int64_t n);
+
+/* ── First-Class Tensor (f64 & f32, 64-byte aligned, AVX-512 + OpenMP) */
+typedef struct {
+    double* data;
+    int64_t rows;
+    int64_t cols;
+    int64_t size;
+} AilTensor;
+
+typedef struct {
+    float* data;
+    int64_t rows;
+    int64_t cols;
+    int64_t size;
+} AilTensorF32;
+
+AilTensor ail_tensor_zeros(int64_t rows, int64_t cols);
+AilTensor ail_tensor_ones(int64_t rows, int64_t cols);
+AilTensor ail_tensor_fill(int64_t rows, int64_t cols, double val);
+AilTensor ail_tensor_randn(int64_t rows, int64_t cols, uint64_t seed);
+AilTensor ail_tensor_from_array(int64_t rows, int64_t cols, const double* vals);
+AilTensor ail_tensor_clone(const AilTensor* t);
+void ail_tensor_free(AilTensor* t);
+
+double ail_tensor_get(const AilTensor* t, int64_t r, int64_t c);
+void ail_tensor_set(AilTensor* t, int64_t r, int64_t c, double val);
+AilTensor ail_tensor_add(const AilTensor* a, const AilTensor* b);
+AilTensor ail_tensor_sub(const AilTensor* a, const AilTensor* b);
+AilTensor ail_tensor_mul(const AilTensor* a, const AilTensor* b);
+AilTensor ail_tensor_fma(const AilTensor* a, const AilTensor* b, const AilTensor* c);
+AilTensor ail_tensor_fma_relu(const AilTensor* a, const AilTensor* b, const AilTensor* c);
+AilTensor ail_tensor_relu(const AilTensor* a);
+AilTensor ail_tensor_tanh(const AilTensor* a);
+AilTensor ail_tensor_sigmoid(const AilTensor* a);
+AilTensor ail_tensor_matmul(const AilTensor* a, const AilTensor* b);
+AilTensor ail_tensor_transpose(const AilTensor* a);
+double ail_tensor_sum(const AilTensor* a);
+double ail_tensor_mean(const AilTensor* a);
+void ail_tensor_print(const AilTensor* t);
+
+/* f32 AVX-512F + OpenMP Tensor API */
+AilTensorF32 ail_tensor_f32_randn(int64_t rows, int64_t cols, uint64_t seed);
+AilTensorF32 ail_tensor_f32_matmul(const AilTensorF32* a, const AilTensorF32* b);
+double ail_tensor_f32_sum(const AilTensorF32* a);
+void ail_tensor_f32_free(AilTensorF32* t);
+
+/* Elementwise 100M AVX-512 + OpenMP kernel */
+double ail_elementwise_fma_bench_f32(int64_t n);
+
+/* ── Reverse-Mode & Forward-Mode Autodiff (grad, vjp, jvp, hessian) ── */
+typedef enum {
+    AIL_OP_LEAF = 0, AIL_OP_ADD, AIL_OP_ADD_BIAS, AIL_OP_SUB, AIL_OP_MUL,
+    AIL_OP_MATMUL, AIL_OP_TANH, AIL_OP_RELU, AIL_OP_SIGMOID, AIL_OP_SUM, AIL_OP_MSE
+} AilAutodiffOp;
+
+typedef struct {
+    AilTensor val;
+    AilTensor grad;
+    AilAutodiffOp op;
+    int64_t p0;
+    int64_t p1;
+    bool requires_grad;
+} AilAdNode;
+
+typedef struct { AilAdNode* nodes; int64_t len; int64_t cap; } AilTape;
+
+AilTape* ail_tape_new(void);
+void ail_tape_reset(AilTape* tape);
+void ail_tape_free(AilTape* tape);
+int64_t ail_ad_var(AilTape* tape, AilTensor val, bool requires_grad);
+int64_t ail_ad_matmul(AilTape* tape, int64_t a, int64_t b);
+int64_t ail_ad_add(AilTape* tape, int64_t a, int64_t b);
+int64_t ail_ad_sub(AilTape* tape, int64_t a, int64_t b);
+int64_t ail_ad_mul(AilTape* tape, int64_t a, int64_t b);
+int64_t ail_ad_sum(AilTape* tape, int64_t a);
+int64_t ail_ad_add_bias(AilTape* tape, int64_t x, int64_t b);
+int64_t ail_ad_tanh(AilTape* tape, int64_t a);
+int64_t ail_ad_relu(AilTape* tape, int64_t a);
+int64_t ail_ad_sigmoid(AilTape* tape, int64_t a);
+int64_t ail_ad_mse(AilTape* tape, int64_t pred, int64_t target);
+void ail_ad_backward(AilTape* tape, int64_t loss_id);
+double ail_ad_scalar(AilTape* tape, int64_t id);
+AilTensor ail_ad_value(AilTape* tape, int64_t id);
+AilTensor ail_ad_grad(AilTape* tape, int64_t id);
+void ail_ad_sgd_step(AilTape* tape, int64_t param_id, double lr);
+void ail_ad_zero_grad(AilTape* tape);
+
+/* First-class scalar/vector calculus primitives (grad, jvp, vjp, hessian) */
+typedef double (*AilScalarFn)(double);
+double ail_grad_scalar(AilScalarFn f, double x);
+double ail_jvp_scalar(AilScalarFn f, double x, double v);
+double ail_hessian_scalar(AilScalarFn f, double x);
+
+/* ── AI-Native: Attention, INT8/INT4 Quant, LoRA, KV-Cache, Safetensors, DLPack ── */
+AilTensor ail_scaled_dot_product_attention(const AilTensor* q, const AilTensor* k, const AilTensor* v);
+AilTensor ail_lora_forward(const AilTensor* x, const AilTensor* w, const AilTensor* a, const AilTensor* b, double alpha);
+AilTensor ail_moe_top1_forward(const AilTensor* x, const AilTensor* gate, const AilTensor* e0, const AilTensor* e1);
+
+typedef struct {
+    int8_t* data;
+    double scale;
+    int64_t rows;
+    int64_t cols;
+} AilQuantInt8;
+
+AilQuantInt8 ail_quantize_int8(const AilTensor* t);
+AilTensor ail_dequantize_int8(const AilQuantInt8* q);
+void ail_quant_int8_free(AilQuantInt8* q);
+
+/* KV-Cache for autoregressive LLM inference */
+typedef struct {
+    double* k_cache;
+    double* v_cache;
+    int64_t max_seq;
+    int64_t dim;
+    int64_t cur_len;
+} AilKVCache;
+
+AilKVCache ail_kv_cache_new(int64_t max_seq, int64_t dim);
+void ail_kv_cache_append(AilKVCache* kv, const double* k_vec, const double* v_vec);
+void ail_kv_cache_free(AilKVCache* kv);
+
+/* Model Format I/O: Safetensors & GGUF */
+bool ail_safetensors_save(const char* path, const char* name, const AilTensor* t);
+AilTensor ail_safetensors_load(const char* path);
+AilTensor ail_safetensors_load_named(const char* path, const char* tensor_name);
+bool ail_gguf_save_header(const char* path, const char* arch, int64_t n_tensors);
+bool ail_gguf_verify_magic(const char* path);
+
+/* DLPack-compatible zero-copy descriptor */
+typedef struct {
+    void* data;
+    int32_t device_type; /* 1 = CPU, 2 = CUDA */
+    int32_t device_id;
+    int32_t ndim;
+    int64_t shape[2];
+    int64_t strides[2];
+} AilDLTensor;
+
+AilDLTensor ail_tensor_to_dlpack(const AilTensor* t);
+
+/* Distributed collectives (in-process multi-rank all_reduce) */
+void ail_all_reduce_sum_f64(double** buffers, int64_t world_size, int64_t count);
+
+/* ── CPU-SIMT GPU Kernel Emulation Runtime ─────────────────────────── */
+#ifdef _MSC_VER
+#define AIL_THREAD_LOCAL __declspec(thread)
+#else
+#define AIL_THREAD_LOCAL __thread
+#endif
+extern AIL_THREAD_LOCAL int64_t ail_simt_block_idx_x;
+extern AIL_THREAD_LOCAL int64_t ail_simt_block_dim_x;
+extern AIL_THREAD_LOCAL int64_t ail_simt_thread_idx_x;
+static inline int64_t ail_block_idx_x(void) { return ail_simt_block_idx_x; }
+static inline int64_t ail_block_dim_x(void) { return ail_simt_block_dim_x; }
+static inline int64_t ail_thread_idx_x(void) { return ail_simt_thread_idx_x; }
+typedef void (*AilKernel1DFn)(void* args);
+void ail_launch_kernel_1d(int64_t grid_dim, int64_t block_dim, AilKernel1DFn fn, void* args);
+
+/* ── Python/NumPy Interop ──────────────────────────────────────────── */
+double ail_py_eval_f64(const char* py_expr);
+int64_t ail_py_exec(const char* py_code);
+
+
+/* ── v4.0.0 Contracts, Property Testing & Zero-Leak String Formatting ─ */
+void ail_contract_fail(const char* kind, const char* fn, const char* cond, const char* file, int64_t line);
+void ail_prop_fail_i64(const char* fn, int64_t seed, int64_t iter, const int64_t* args, int64_t arity);
+const char* ail_fmt_i64(int64_t v);
+const char* ail_fmt_f64(double v);
+const char* ail_fmt_bool(bool v);
+const char* ail_str_join_n(int count, ...);
+
+
+/* ── v4.1.0 Compact Numeric & Collection Helpers (Zero-Cost Inline) ── */
+static inline int64_t ail_min_i64(int64_t a, int64_t b) { return a < b ? a : b; }
+static inline int64_t ail_max_i64(int64_t a, int64_t b) { return a > b ? a : b; }
+static inline int64_t ail_clamp_i64(int64_t x, int64_t lo, int64_t hi) { return x < lo ? lo : (x > hi ? hi : x); }
+static inline double ail_min_f64(double a, double b) { return a < b ? a : b; }
+static inline double ail_max_f64(double a, double b) { return a > b ? a : b; }
+static inline double ail_clamp_f64(double x, double lo, double hi) { return x < lo ? lo : (x > hi ? hi : x); }
+
+static inline int64_t ail_vec_i64_sum(const AilVecI64* v) {
+    int64_t acc = 0;
+    if (v && v->data) { for (int64_t i = 0; i < v->len; ++i) acc += v->data[i]; }
+    return acc;
+}
+static inline int64_t ail_vec_i64_min(const AilVecI64* v) {
+    if (!v || !v->data || v->len <= 0) return 0;
+    int64_t m = v->data[0];
+    for (int64_t i = 1; i < v->len; ++i) if (v->data[i] < m) m = v->data[i];
+    return m;
+}
+static inline int64_t ail_vec_i64_max(const AilVecI64* v) {
+    if (!v || !v->data || v->len <= 0) return 0;
+    int64_t m = v->data[0];
+    for (int64_t i = 1; i < v->len; ++i) if (v->data[i] > m) m = v->data[i];
+    return m;
+}
+static inline double ail_vec_f64_sum(const AilVecF64* v) {
+    double acc = 0.0;
+    if (v && v->data) { for (int64_t i = 0; i < v->len; ++i) acc += v->data[i]; }
+    return acc;
+}
+static inline double ail_vec_f64_min(const AilVecF64* v) {
+    if (!v || !v->data || v->len <= 0) return 0.0;
+    double m = v->data[0];
+    for (int64_t i = 1; i < v->len; ++i) if (v->data[i] < m) m = v->data[i];
+    return m;
+}
+static inline double ail_vec_f64_max(const AilVecF64* v) {
+    if (!v || !v->data || v->len <= 0) return 0.0;
+    double m = v->data[0];
+    for (int64_t i = 1; i < v->len; ++i) if (v->data[i] > m) m = v->data[i];
+    return m;
+}
+
+
+static inline AilVecI64 ail_vec_i64_map(const AilVecI64* v, int64_t (*fn)(void*, int64_t), void* env) {
+    AilVecI64 out = ail_vec_i64_new();
+    if (!v || !fn) return out;
+    for (int64_t i = 0; i < v->len; ++i) {
+        ail_vec_i64_push(&out, fn(env, v->data[i]));
+    }
+    return out;
+}
+static inline AilVecI64 ail_vec_i64_filter(const AilVecI64* v, bool (*fn)(void*, int64_t), void* env) {
+    AilVecI64 out = ail_vec_i64_new();
+    if (!v || !fn) return out;
+    for (int64_t i = 0; i < v->len; ++i) {
+        if (fn(env, v->data[i])) ail_vec_i64_push(&out, v->data[i]);
+    }
+    return out;
+}
+static inline int64_t ail_vec_i64_fold(const AilVecI64* v, int64_t init, int64_t (*fn)(void*, int64_t, int64_t), void* env) {
+    int64_t acc = init;
+    if (!v || !fn) return acc;
+    for (int64_t i = 0; i < v->len; ++i) {
+        acc = fn(env, acc, v->data[i]);
+    }
+    return acc;
+}
+static inline AilVecF64 ail_vec_f64_map(const AilVecF64* v, double (*fn)(void*, double), void* env) {
+    AilVecF64 out = ail_vec_f64_new();
+    if (!v || !fn) return out;
+    for (int64_t i = 0; i < v->len; ++i) {
+        ail_vec_f64_push(&out, fn(env, v->data[i]));
+    }
+    return out;
+}
+static inline AilVecF64 ail_vec_f64_filter(const AilVecF64* v, bool (*fn)(void*, double), void* env) {
+    AilVecF64 out = ail_vec_f64_new();
+    if (!v || !fn) return out;
+    for (int64_t i = 0; i < v->len; ++i) {
+        if (fn(env, v->data[i])) ail_vec_f64_push(&out, v->data[i]);
+    }
+    return out;
+}
+static inline double ail_vec_f64_fold(const AilVecF64* v, double init, double (*fn)(void*, double, double), void* env) {
+    double acc = init;
+    if (!v || !fn) return acc;
+    for (int64_t i = 0; i < v->len; ++i) {
+        acc = fn(env, acc, v->data[i]);
+    }
+    return acc;
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* AIL_RUNTIME_H */

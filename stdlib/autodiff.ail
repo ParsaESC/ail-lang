@@ -1,0 +1,34 @@
+/// AIL Standard Library — std::autodiff (v3.1.0)
+/// Forward-mode dual numbers, reverse-mode tape metadata, and gradient clipping.
+
+pub struct DualF64 { val: f64, deriv: f64 }
+pub struct GradNode { node_id: i64, op_code: i64, parent_a: i64, parent_b: i64 }
+pub struct TapeCheckpoint { step_id: i64, node_count: i64, loss_val: f64 }
+
+pub fn new_tape() -> Tape { return tape_new(); }
+pub fn dual_const(v: f64) -> DualF64 { return DualF64 { val: v, deriv: 0.0 }; }
+pub fn dual_var(v: f64) -> DualF64 { return DualF64 { val: v, deriv: 1.0 }; }
+pub fn dual_add(a: &DualF64, b: &DualF64) -> DualF64 { return DualF64 { val: a.val + b.val, deriv: a.deriv + b.deriv }; }
+pub fn dual_sub(a: &DualF64, b: &DualF64) -> DualF64 { return DualF64 { val: a.val - b.val, deriv: a.deriv - b.deriv }; }
+pub fn dual_mul(a: &DualF64, b: &DualF64) -> DualF64 {
+    return DualF64 { val: a.val * b.val, deriv: a.deriv * b.val + a.val * b.deriv };
+}
+pub fn dual_div(a: &DualF64, b: &DualF64) -> DualF64 {
+    return DualF64 { val: a.val / b.val, deriv: (a.deriv * b.val - a.val * b.deriv) / (b.val * b.val) };
+}
+pub fn dual_square(a: &DualF64) -> DualF64 { return DualF64 { val: a.val * a.val, deriv: 2.0 * a.val * a.deriv }; }
+pub fn dual_relu(a: &DualF64) -> DualF64 {
+    if a.val > 0.0 { return DualF64 { val: a.val, deriv: a.deriv }; }
+    return DualF64 { val: 0.0, deriv: 0.0 };
+}
+pub fn grad_node_new(id: i64, op: i64, pa: i64, pb: i64) -> GradNode {
+    return GradNode { node_id: id, op_code: op, parent_a: pa, parent_b: pb };
+}
+pub fn grad_clip_value(g: f64, max_abs: f64) -> f64 {
+    if g > max_abs { return max_abs; }
+    if g < -max_abs { return -max_abs; }
+    return g;
+}
+pub fn tape_checkpoint_new(step: i64, nodes: i64, loss: f64) -> TapeCheckpoint {
+    return TapeCheckpoint { step_id: step, node_count: nodes, loss_val: loss };
+}

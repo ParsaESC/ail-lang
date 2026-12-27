@@ -1,0 +1,12 @@
+[package]
+name = "ailc-lsp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ailc-lexer = { path = "../ailc-lexer" }
+ailc-parser = { path = "../ailc-parser" }
+ailc-hir = { path = "../ailc-hir" }
+ailc-typeck = { path = "../ailc-typeck" }
+ailc-borrow = { path = "../ailc-borrow" }
+ailc-mcp = { path = "../ailc-mcp" }

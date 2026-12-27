@@ -1,0 +1,18 @@
+fn main() {
+    let mut x = tensor_zeros(1, 2);
+    tensor_set(&mut x, 0, 0, 2.0); tensor_set(&mut x, 0, 1, -1.0);
+    let mut w = tensor_zeros(2, 1);
+    tensor_set(&mut w, 0, 0, 0.5); tensor_set(&mut w, 1, 0, 0.25);
+    let mut y = tensor_zeros(1, 1);
+    tensor_set(&mut y, 0, 0, 1.0);
+    let t = ad_tape_new();
+    let vx = ad_var(t, &x, false);
+    let vw = ad_var(t, &w, true);
+    let vy = ad_var(t, &y, false);
+    let loss = ad_mse(t, ad_matmul(t, vx, vw), vy);
+    ad_backward(t, loss);
+    let gw = ad_grad(t, vw);
+    let ok = if abs(tensor_get(&gw, 0, 0) - (-1.0)) < 0.0001 && abs(tensor_get(&gw, 1, 0) - 0.5) < 0.0001 { 1 } else { 0 };
+    ad_tape_free(t);
+    println(f"grad_ok={ok}");
+}

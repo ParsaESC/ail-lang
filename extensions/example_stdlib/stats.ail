@@ -1,0 +1,16 @@
+/// External standard library extension module: stats
+/// Computes mean and variance of two or three f64 observations.
+
+/// Mean of three f64 values.
+pub fn stats_mean3(a: f64, b: f64, c: f64) -> f64 {
+    return (a + b + c) / 3.0;
+}
+
+/// Population variance of three f64 values.
+pub fn stats_var3(a: f64, b: f64, c: f64) -> f64 {
+    let m = stats_mean3(a, b, c);
+    let da = a - m;
+    let db = b - m;
+    let dc = c - m;
+    return (da * da + db * db + dc * dc) / 3.0;
+}

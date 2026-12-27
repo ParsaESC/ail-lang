@@ -1,0 +1,26 @@
+/// AIL Standard Library — std::windows::driver_kmdf (v3.1.0)
+/// KMDF / WDF kernel driver abstractions: DriverObject, DeviceObject, I/O queues, IRPs.
+
+pub struct DriverObject { driver_id: i64, flags: i64, unload_registered: bool }
+pub struct DeviceObject { device_id: i64, device_type: i64, characteristics: i64 }
+pub struct WdfDriverConfig { pool_tag: i64, has_evt_device_add: bool }
+pub struct WdfQueueConfig { dispatch_type: i64, power_managed: bool, max_concurrent: i64 }
+pub struct IoRequest { irp_id: i64, ioctl_code: i64, in_bytes: i64, out_bytes: i64 }
+pub struct NtStatus { code: i64 }
+
+pub fn kmdf_status_success() -> NtStatus { return NtStatus { code: 0 }; }
+pub fn kmdf_status_invalid_param() -> NtStatus { return NtStatus { code: -1073741811 }; }
+pub fn kmdf_nt_success(st: &NtStatus) -> bool { return st.code >= 0; }
+pub fn kmdf_driver_new(id: i64) -> DriverObject { return DriverObject { driver_id: id, flags: 1, unload_registered: true }; }
+pub fn kmdf_device_new(id: i64, dtype: i64) -> DeviceObject { return DeviceObject { device_id: id, device_type: dtype, characteristics: 256 }; }
+pub fn kmdf_driver_config(tag: i64) -> WdfDriverConfig { return WdfDriverConfig { pool_tag: tag, has_evt_device_add: true }; }
+pub fn kmdf_queue_sequential() -> WdfQueueConfig { return WdfQueueConfig { dispatch_type: 1, power_managed: true, max_concurrent: 1 }; }
+pub fn kmdf_queue_parallel(max_c: i64) -> WdfQueueConfig { return WdfQueueConfig { dispatch_type: 2, power_managed: true, max_concurrent: max_c }; }
+pub fn kmdf_queue_is_parallel(q: &WdfQueueConfig) -> bool { return q.dispatch_type == 2; }
+pub fn kmdf_request_new(id: i64, ioctl: i64, in_b: i64, out_b: i64) -> IoRequest {
+    return IoRequest { irp_id: id, ioctl_code: ioctl, in_bytes: in_b, out_bytes: out_b };
+}
+pub fn kmdf_request_valid(r: &IoRequest) -> bool { return r.irp_id > 0 && r.in_bytes >= 0 && r.out_bytes >= 0; }
+pub fn kmdf_ctl_code(dev_type: i64, func_code: i64, method: i64, access: i64) -> i64 {
+    return dev_type * 65536 + access * 16384 + func_code * 4 + method;
+}

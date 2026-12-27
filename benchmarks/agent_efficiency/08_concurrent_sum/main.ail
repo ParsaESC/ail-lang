@@ -1,0 +1,6 @@
+fn sum_range(lo: i64, hi: i64) -> i64 {
+    let mut acc = 0;
+    for i in lo..hi { acc = acc + i; }
+    acc
+}
+fn main() { println(sum_range(0, 500) + sum_range(500, 1000)); }

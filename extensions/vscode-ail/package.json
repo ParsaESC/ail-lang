@@ -1,0 +1,52 @@
+{
+  "name": "ail-lang",
+  "displayName": "AIL Language Support",
+  "description": "Syntax highlighting and native LSP 3.17 language server (`ailc-rs lsp`) for AIL (.ail) files in VS Code and Cursor.",
+  "version": "1.0.0",
+  "publisher": "ail-lang",
+  "license": "MIT OR Apache-2.0",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters"
+  ],
+  "activationEvents": [
+    "onLanguage:ail"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "ail",
+        "aliases": ["AIL", "ail"],
+        "extensions": [".ail"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "ail",
+        "scopeName": "source.ail",
+        "path": "./syntaxes/ail.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "AIL Language Server",
+      "properties": {
+        "ail.server.path": {
+          "type": "string",
+          "default": "ailc-rs",
+          "description": "Path to the native ailc-rs binary (invoked as `<path> lsp`)."
+        },
+        "ail.server.args": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": ["lsp"],
+          "description": "Arguments passed to ailc-rs when starting the stdio language server."
+        }
+      }
+    }
+  }
+}

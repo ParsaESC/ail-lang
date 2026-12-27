@@ -1,0 +1,4 @@
+@pre(attempt >= 0 && base_ms > 0)
+@post(result <= max_ms)
+fn backoff_ms(base_ms: i64, attempt: i64, max_ms: i64) -> i64 = min(max_ms, base_ms * (1 << attempt));
+fn main() { println(backoff_ms(100, 4, 5000)); }

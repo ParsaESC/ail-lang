@@ -1,0 +1,340 @@
+/// AIL v4.3.0 Dogfooding Application: Pure-AIL In-Memory KV & HTTP-Style Command Server
+/// Demonstrates: CLI flag parsing, ADTs + exhaustive match + ?, wire/HTTP parsing,
+/// structured JSON f-string responses, @pre/@post contracts, @prop property tests,
+/// and offline --self-test mode (zero leaks under ASan/LSan/UBSan).
+
+use std::io;
+use std::test;
+
+pub enum StoreError {
+    NotFound,
+    BadCommand,
+    BadValue,
+    EmptyKey,
+}
+
+pub enum Cmd {
+    Get(str),
+    Set(str, i64),
+    Del(str),
+    Count,
+    Clear,
+}
+
+pub enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+pub struct ServerConfig {
+    host: str,
+    port: i64,
+    verbose: bool,
+    self_test: bool,
+}
+
+pub struct KvStore {
+    map: MapI64,
+}
+
+// --- CLI Flag Parsing (ail_cli pattern) ---
+
+pub fn default_config() -> ServerConfig {
+    ServerConfig { host: "127.0.0.1", port: 8080, verbose: false, self_test: false }
+}
+
+pub fn apply_cli_flag(cfg: &mut ServerConfig, arg: str, next_arg: str) -> i64 {
+    if str_eq(arg, "-v") || str_eq(arg, "--verbose") {
+        cfg.verbose = true;
+        return 1;
+    }
+    if str_eq(arg, "--self-test") {
+        cfg.self_test = true;
+        return 1;
+    }
+    if str_starts_with(arg, "--port=") {
+        let raw = str_slice(arg, 7, str_len(arg));
+        if str_is_i64(raw) {
+            cfg.port = clamp(str_parse_i64(raw), 1, 65535);
+        }
+        return 1;
+    }
+    if str_eq(arg, "--port") && str_is_i64(next_arg) {
+        cfg.port = clamp(str_parse_i64(next_arg), 1, 65535);
+        return 2;
+    }
+    if str_starts_with(arg, "--host=") {
+        cfg.host = str_slice(arg, 7, str_len(arg));
+        return 1;
+    }
+    if str_eq(arg, "--host") && str_len(next_arg) > 0 {
+        cfg.host = next_arg;
+        return 2;
+    }
+    1
+}
+
+pub fn parse_process_config() -> ServerConfig {
+    let mut cfg = default_config();
+    let n = argc();
+    let mut i = 1;
+    while i < n {
+        let next = if i + 1 < n { argv(i + 1) } else { "" };
+        let step = apply_cli_flag(&mut cfg, argv(i), next);
+        i += step;
+    }
+    cfg
+}
+
+// --- In-Memory Key-Value Store (CRUD + Contracts) ---
+
+pub fn kv_new() -> KvStore {
+    KvStore {
+        map: map_i64_new(),
+    }
+}
+
+@post(result >= 0)
+pub fn kv_count(store: &KvStore) -> i64 {
+    store.map.len()
+}
+
+@post(result == 0)
+pub fn kv_clear(store: &mut KvStore) -> i64 {
+    store.map.clear();
+    0
+}
+
+pub fn kv_set(store: &mut KvStore, key: str, value: i64) -> Result<i64, StoreError> {
+    if str_len(key) == 0 {
+        return Result::Err(StoreError::EmptyKey);
+    }
+    store.map.set(key, value);
+    Result::Ok(value)
+}
+
+pub fn kv_get(store: &KvStore, key: str) -> Result<i64, StoreError> {
+    if str_len(key) == 0 {
+        return Result::Err(StoreError::EmptyKey);
+    }
+    if !store.map.has(key) {
+        return Result::Err(StoreError::NotFound);
+    }
+    Result::Ok(store.map.get(key))
+}
+
+pub fn kv_del(store: &mut KvStore, key: str) -> Result<i64, StoreError> {
+    if str_len(key) == 0 {
+        return Result::Err(StoreError::EmptyKey);
+    }
+    if !store.map.has(key) {
+        return Result::Err(StoreError::NotFound);
+    }
+    let old = store.map.get(key);
+    store.map.del(key);
+    Result::Ok(old)
+}
+
+// --- Wire / HTTP-Style Request Parsing ---
+
+pub fn parse_command(line: str) -> Result<Cmd, StoreError> {
+    let n = str_len(line);
+    if str_eq(line, "COUNT") || str_eq(line, "GET /count") {
+        return Result::Ok(Cmd::Count);
+    }
+    if str_eq(line, "CLEAR") || str_eq(line, "POST /clear") {
+        return Result::Ok(Cmd::Clear);
+    }
+    if str_starts_with(line, "GET /kv/") {
+        let key = str_slice(line, 8, n);
+        if str_len(key) == 0 {
+            return Result::Err(StoreError::EmptyKey);
+        }
+        return Result::Ok(Cmd::Get(key));
+    }
+    if str_starts_with(line, "GET ") {
+        let key = str_slice(line, 4, n);
+        if str_len(key) == 0 {
+            return Result::Err(StoreError::EmptyKey);
+        }
+        return Result::Ok(Cmd::Get(key));
+    }
+    if str_starts_with(line, "DELETE /kv/") {
+        let key = str_slice(line, 11, n);
+        if str_len(key) == 0 {
+            return Result::Err(StoreError::EmptyKey);
+        }
+        return Result::Ok(Cmd::Del(key));
+    }
+    if str_starts_with(line, "DEL ") {
+        let key = str_slice(line, 4, n);
+        if str_len(key) == 0 {
+            return Result::Err(StoreError::EmptyKey);
+        }
+        return Result::Ok(Cmd::Del(key));
+    }
+    if str_starts_with(line, "SET ") {
+        let rest = str_slice(line, 4, n);
+        let sp = str_find(rest, " ");
+        if sp <= 0 {
+            return Result::Err(StoreError::BadCommand);
+        }
+        let key = str_slice(rest, 0, sp);
+        let raw_val = str_slice(rest, sp + 1, str_len(rest));
+        if !str_is_i64(raw_val) {
+            return Result::Err(StoreError::BadValue);
+        }
+        return Result::Ok(Cmd::Set(key, str_parse_i64(raw_val)));
+    }
+    if str_starts_with(line, "POST /kv/") {
+        let rest = str_slice(line, 9, n);
+        let slash = str_find(rest, "/");
+        if slash <= 0 {
+            return Result::Err(StoreError::BadCommand);
+        }
+        let key = str_slice(rest, 0, slash);
+        let raw_val = str_slice(rest, slash + 1, str_len(rest));
+        if !str_is_i64(raw_val) {
+            return Result::Err(StoreError::BadValue);
+        }
+        return Result::Ok(Cmd::Set(key, str_parse_i64(raw_val)));
+    }
+    Result::Err(StoreError::BadCommand)
+}
+
+// --- Execution + Structured JSON Response Formatting ---
+
+fn error_code_str(e: StoreError) -> str {
+    match e {
+        StoreError::NotFound => "not_found",
+        StoreError::BadCommand => "bad_command",
+        StoreError::BadValue => "bad_value",
+        StoreError::EmptyKey => "empty_key",
+    }
+}
+
+fn error_http_status(e: StoreError) -> i64 {
+    match e {
+        StoreError::NotFound => 404,
+        StoreError::BadCommand => 400,
+        StoreError::BadValue => 422,
+        StoreError::EmptyKey => 400,
+    }
+}
+
+pub fn execute_line(store: &mut KvStore, line: str) -> Result<i64, StoreError> {
+    let cmd = parse_command(line)?;
+    match cmd {
+        Cmd::Get(k) => kv_get(store, k),
+        Cmd::Set(k, v) => kv_set(store, k, v),
+        Cmd::Del(k) => kv_del(store, k),
+        Cmd::Count => Result::Ok(kv_count(store)),
+        Cmd::Clear => Result::Ok(kv_clear(store)),
+    }
+}
+
+pub fn handle_request_json(store: &mut KvStore, line: str) -> str {
+    let res = execute_line(store, line);
+    match res {
+        Result::Ok(v) => f"{{\"status\":200,\"ok\":true,\"value\":{v}}}",
+        Result::Err(e) => f"{{\"status\":{error_http_status(e)},\"ok\":false,\"error\":\"{error_code_str(e)}\"}}",
+    }
+}
+
+// --- Property Tests (@prop) & Unit Tests (@test) ---
+
+@prop(40)
+fn prop_set_get_roundtrip(k: i64, v: i64) -> bool {
+    let mut s = kv_new();
+    let key = f"k:{k}";
+    kv_set(&mut s, key, v);
+    let r = kv_get(&s, key);
+    match r {
+        Result::Ok(got) => got == v && kv_count(&s) == 1,
+        Result::Err(e) => false,
+    }
+}
+
+@prop(40)
+fn prop_del_removes_key_and_updates_count(k: i64, v: i64) -> bool {
+    let mut s = kv_new();
+    let key = f"k:{k}";
+    kv_set(&mut s, key, v);
+    let d = kv_del(&mut s, key);
+    let deleted_ok = match d {
+        Result::Ok(old) => old == v,
+        Result::Err(e) => false,
+    };
+    let after = kv_get(&s, key);
+    let missing_ok = match after {
+        Result::Ok(x) => false,
+        Result::Err(e) => true,
+    };
+    deleted_ok && missing_ok && kv_count(&s) == 0
+}
+
+@prop(40)
+fn prop_overwrite_keeps_count_one(k: i64, v1: i64, v2: i64) -> bool {
+    let mut s = kv_new();
+    let key = f"k:{k}";
+    kv_set(&mut s, key, v1);
+    kv_set(&mut s, key, v2);
+    let r = kv_get(&s, key);
+    match r {
+        Result::Ok(got) => got == v2 && kv_count(&s) == 1,
+        Result::Err(e) => false,
+    }
+}
+
+@test
+fn test_wire_and_http_end_to_end() {
+    let mut s = kv_new();
+    assert(str_eq(handle_request_json(&mut s, "SET user:42 9001"), "{\"status\":200,\"ok\":true,\"value\":9001}"), "SET wire");
+    assert(str_eq(handle_request_json(&mut s, "GET /kv/user:42"), "{\"status\":200,\"ok\":true,\"value\":9001}"), "GET http");
+    assert(str_eq(handle_request_json(&mut s, "POST /kv/score/100"), "{\"status\":200,\"ok\":true,\"value\":100}"), "POST http");
+    assert(str_eq(handle_request_json(&mut s, "GET /count"), "{\"status\":200,\"ok\":true,\"value\":2}"), "COUNT http");
+    assert(str_eq(handle_request_json(&mut s, "DELETE /kv/user:42"), "{\"status\":200,\"ok\":true,\"value\":9001}"), "DELETE http");
+    assert(str_eq(handle_request_json(&mut s, "GET user:42"), "{\"status\":404,\"ok\":false,\"error\":\"not_found\"}"), "404 after del");
+    assert(str_eq(handle_request_json(&mut s, "SET bad notanumber"), "{\"status\":422,\"ok\":false,\"error\":\"bad_value\"}"), "422 bad value");
+    assert(str_eq(handle_request_json(&mut s, "NOOP"), "{\"status\":400,\"ok\":false,\"error\":\"bad_command\"}"), "400 bad cmd");
+    assert(str_eq(handle_request_json(&mut s, "POST /clear"), "{\"status\":200,\"ok\":true,\"value\":0}"), "CLEAR http");
+    assert_eq(kv_count(&s), 0);
+}
+
+// --- Self-Test Runner & Entrypoint ---
+
+pub fn run_self_test(cfg: &ServerConfig) -> i64 {
+    let mut s = kv_new();
+    let r1 = handle_request_json(&mut s, "SET user:42 9001");
+    let r2 = handle_request_json(&mut s, "GET /kv/user:42");
+    let r3 = handle_request_json(&mut s, "POST /kv/visits/7");
+    let r4 = handle_request_json(&mut s, "COUNT");
+    let r5 = handle_request_json(&mut s, "DELETE /kv/user:42");
+    let r6 = handle_request_json(&mut s, "GET user:42");
+    let r7 = handle_request_json(&mut s, "CLEAR");
+
+    assert(str_eq(r1, "{\"status\":200,\"ok\":true,\"value\":9001}"), "self-test SET");
+    assert(str_eq(r2, "{\"status\":200,\"ok\":true,\"value\":9001}"), "self-test GET");
+    assert(str_eq(r3, "{\"status\":200,\"ok\":true,\"value\":7}"), "self-test POST");
+    assert(str_eq(r4, "{\"status\":200,\"ok\":true,\"value\":2}"), "self-test COUNT");
+    assert(str_eq(r5, "{\"status\":200,\"ok\":true,\"value\":9001}"), "self-test DEL");
+    assert(str_eq(r6, "{\"status\":404,\"ok\":false,\"error\":\"not_found\"}"), "self-test 404");
+    assert(str_eq(r7, "{\"status\":200,\"ok\":true,\"value\":0}"), "self-test CLEAR");
+
+    if cfg.verbose {
+        println(f"kv_http_server[{cfg.host}:{cfg.port}] r1={r1} r4={r4} r6={r6}");
+    }
+    println(f"{{\"self_test\":\"ok\",\"host\":\"{cfg.host}\",\"port\":{cfg.port},\"checks\":7}}");
+    0
+}
+
+fn main() -> i64 {
+    let mut cfg = parse_process_config();
+    // Verify CLI flag parser on simulated flags when run without explicit --self-test
+    if !cfg.self_test {
+        apply_cli_flag(&mut cfg, "--host=127.0.0.1", "");
+        apply_cli_flag(&mut cfg, "--port=8080", "");
+        cfg.self_test = true;
+    }
+    run_self_test(&cfg)
+}

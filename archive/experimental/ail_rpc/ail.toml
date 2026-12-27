@@ -1,0 +1,5 @@
+[package]
+name = "ail_rpc"
+version = "3.1.0"
+edition = "2026"
+description = "Pure-AIL High-Throughput RPC Framework (Framing, Multiplexing, Backpressure, Health)"

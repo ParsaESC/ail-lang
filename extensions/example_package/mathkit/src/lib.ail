@@ -1,0 +1,4 @@
+/// Cube an integer.
+pub fn mathkit_cube(x: i64) -> i64 {
+    return x * x * x;
+}

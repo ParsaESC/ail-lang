@@ -1,0 +1,31 @@
+/// AIL Standard Library — std::sync (v3.1.0)
+/// Mutex counters, RwLock state, semaphores, and barrier coordination.
+
+pub struct AtomicCounter { value: i64, version: i64 }
+pub struct RwLockState { readers: i64, writer_active: bool }
+pub struct Semaphore { permits: i64, max_permits: i64 }
+
+pub fn counter_new(init: i64) -> MutexI64 { return mutex_i64_new(init); }
+pub fn counter_inc(m: MutexI64, delta: i64) -> i64 { mutex_i64_add(m, delta); return mutex_i64_get(m); }
+pub fn counter_get(m: MutexI64) -> i64 { return mutex_i64_get(m); }
+pub fn atomic_new(v: i64) -> AtomicCounter { return AtomicCounter { value: v, version: 0 }; }
+pub fn atomic_fetch_add(a: &AtomicCounter, d: i64) -> AtomicCounter {
+    return AtomicCounter { value: a.value + d, version: a.version + 1 };
+}
+pub fn atomic_cas(a: &AtomicCounter, expected: i64, desired: i64) -> AtomicCounter {
+    if a.value == expected { return AtomicCounter { value: desired, version: a.version + 1 }; }
+    return AtomicCounter { value: a.value, version: a.version };
+}
+pub fn rwlock_new() -> RwLockState { return RwLockState { readers: 0, writer_active: false }; }
+pub fn rwlock_can_read(rw: &RwLockState) -> bool { return !rw.writer_active; }
+pub fn rwlock_can_write(rw: &RwLockState) -> bool { return !rw.writer_active && rw.readers == 0; }
+pub fn sem_new(max_p: i64) -> Semaphore { return Semaphore { permits: max_p, max_permits: max_p }; }
+pub fn sem_try_acquire(s: &Semaphore) -> Semaphore {
+    if s.permits > 0 { return Semaphore { permits: s.permits - 1, max_permits: s.max_permits }; }
+    return Semaphore { permits: 0, max_permits: s.max_permits };
+}
+pub fn sem_release(s: &Semaphore) -> Semaphore {
+    let next = s.permits + 1;
+    if next > s.max_permits { return Semaphore { permits: s.max_permits, max_permits: s.max_permits }; }
+    return Semaphore { permits: next, max_permits: s.max_permits };
+}
