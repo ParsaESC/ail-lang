@@ -1,5 +1,5 @@
 // AIL v4.15.0 Dogfood App 2: High-Speed CLI JSON-Lines Log Analyzer
-// Uses: std::fs, std::json, VecStr, VecI64, MapI64, String, capturing closures, @pre/@post
+// Uses: std::fs, std::json, VecStr, VecI64, HashMap<str, LevelStat>, String, capturing closures, @pre/@post
 
 @pre(count > 0)
 @post(result >= 0)
@@ -9,9 +9,22 @@ fn avg_ms(total: i64, count: i64) -> i64 = total / count;
 @post(result >= 0)
 fn clamp_nonneg(n: i64) -> i64 = if n < 0 { 0 } else { n };
 
-fn inc_level(counts: &mut MapI64, lvl: str) {
-    let cur = if counts.has(lvl) { counts.get(lvl) } else { 0 };
-    counts.set(lvl, cur + 1);
+@derive(Clone)
+struct LevelStat { count: i64, total_ms: i64 }
+
+fn inc_level(counts: &mut HashMap<str, LevelStat>, lvl: str, ms: i64) {
+    let cur = match counts.get(lvl) {
+        Some(st) => st.clone(),
+        None => LevelStat { count: 0, total_ms: 0 },
+    };
+    counts.insert(lvl, LevelStat { count: cur.count + 1, total_ms: cur.total_ms + ms });
+}
+
+fn level_count(counts: &HashMap<str, LevelStat>, lvl: str) -> i64 {
+    match counts.get(lvl) {
+        Some(st) => st.count,
+        None => 0,
+    }
 }
 
 fn build_sample_jsonl() -> String {
@@ -37,7 +50,7 @@ fn run_self_test() -> i64 {
     let content = fs_read_to_string(log_path);
     let lines = str_split_lines(content.as_str());
 
-    let mut level_counts = map_i64_new();
+    let mut level_counts: HashMap<str, LevelStat> = HashMap::new();
     let mut latencies = vec_i64_new();
     let mut valid: i64 = 0;
     let mut malformed: i64 = 0;
@@ -47,7 +60,7 @@ fn run_self_test() -> i64 {
         if json_is_valid(ln) && json_has_key(ln, "level") && json_has_key(ln, "ms") {
             let lvl = json_get_str(ln, "level");
             let ms = clamp_nonneg(json_get_i64(ln, "ms"));
-            inc_level(&mut level_counts, lvl.as_str());
+            inc_level(&mut level_counts, lvl.as_str(), ms);
             latencies.push(ms);
             valid = valid + 1;
         } else {
@@ -64,9 +77,9 @@ fn run_self_test() -> i64 {
     let all_sum = latencies.fold(0, |acc, x| acc + x);
     let mean_ms = avg_ms(all_sum, valid);
 
-    let info_c = level_counts.get("INFO");
-    let warn_c = level_counts.get("WARN");
-    let err_c = level_counts.get("ERROR");
+    let info_c = level_count(&level_counts, "INFO");
+    let warn_c = level_count(&level_counts, "WARN");
+    let err_c = level_count(&level_counts, "ERROR");
     let slow_c = slow_reqs.len();
 
     assert_eq(total_lines, 10);

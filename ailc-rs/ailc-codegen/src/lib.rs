@@ -390,6 +390,44 @@ fn vec_iter_parts(ty: &str) -> Option<(&'static str, &'static str, &'static str)
     }
 }
 
+/// Generic collection shape: `Vec<T>` / `HashMap<K, V>` (Phase 3 slice 2).
+#[derive(Debug, Clone)]
+enum CollKind {
+    Vec(String),
+    Map(String, String),
+}
+
+fn coll_parts(ty: &str) -> Option<CollKind> {
+    let (_, _, inner) = strip_ref(ty);
+    let (base, args) = split_generic(inner)?;
+    match (base.as_str(), args.len()) {
+        ("Vec", 1) => Some(CollKind::Vec(args[0].clone())),
+        ("HashMap", 2) => Some(CollKind::Map(args[0].clone(), args[1].clone())),
+        _ => None,
+    }
+}
+
+fn is_generic_coll(ty: &str) -> bool {
+    coll_parts(ty).is_some()
+}
+
+/// Element types that copy by value in iteration/get contexts. Owned
+/// elements (String, structs, enums, collections) yield `&T` instead.
+fn is_copy_elem(ty: &str) -> bool {
+    matches!(
+        strip_ref(ty).2,
+        "i64" | "i32" | "u64" | "usize" | "f64" | "f32" | "bool" | "str"
+    )
+}
+
+fn item_ty_of(elem: &str) -> String {
+    if is_copy_elem(elem) {
+        elem.to_string()
+    } else {
+        format!("&{}", elem)
+    }
+}
+
 // ── Closure Metadata ────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
@@ -416,6 +454,12 @@ struct MonoEnum {
     is_c_like: bool,
     variants: Vec<(String, Vec<String>)>, // (variant_name, concrete_payload_ail_types)
     discriminants: Vec<i64>, // C-like explicit/auto values, parallel to variants
+}
+
+#[derive(Debug, Clone)]
+struct MonoColl {
+    c_name: String,
+    kind: CollKind,
 }
 
 #[derive(Debug, Clone)]
@@ -447,6 +491,11 @@ struct Codegen<'a> {
     mono_struct_map: HashMap<String, usize>, // c_name -> index
     mono_enums: Vec<MonoEnum>,
     mono_enum_map: HashMap<String, usize>,   // c_name -> index
+    mono_colls: Vec<MonoColl>,
+    mono_coll_map: HashMap<String, usize>,   // c_name -> index
+    registering: HashSet<String>,            // cycle guard for ensure_type_registered
+    clone_needed: Vec<String>,               // ail types needing __ail_clone_* helpers
+    eq_needed: Vec<String>,                  // ail types needing __ail_eq_* helpers
 
     // Monomorphized generic functions: (base_name, concrete_type_args) -> (mangled_c_name, FnDecl, subst_map)
     mono_fns: Vec<(String, FnDecl, HashMap<String, String>)>,
@@ -532,6 +581,11 @@ impl<'a> Codegen<'a> {
             mono_struct_map: HashMap::new(),
             mono_enums: Vec::new(),
             mono_enum_map: HashMap::new(),
+            mono_colls: Vec::new(),
+            mono_coll_map: HashMap::new(),
+            registering: HashSet::new(),
+            clone_needed: Vec::new(),
+            eq_needed: Vec::new(),
             mono_fns: Vec::new(),
             mono_fn_seen: HashSet::new(),
             closures: Vec::new(),
@@ -649,7 +703,18 @@ impl<'a> Codegen<'a> {
     }
 
     fn ensure_type_registered(&mut self, ty: &str) {
-        let (_, _, inner) = strip_ref(ty);
+        let resolved = self.resolve_ty(ty);
+        let (_, _, inner_owned) = strip_ref(&resolved);
+        let inner = inner_owned;
+        // Cycle guard: struct S { v: Vec<S> } registers S -> Vec<S> -> S.
+        if !self.registering.insert(inner.to_string()) {
+            return;
+        }
+        self.ensure_type_registered_inner(inner);
+        self.registering.remove(inner);
+    }
+
+    fn ensure_type_registered_inner(&mut self, inner: &str) {
         if inner.starts_with("*mut") || inner.starts_with("*const") {
             return;
         }
@@ -664,6 +729,30 @@ impl<'a> Codegen<'a> {
             let _ = self.c_type(inner);
             for e in &elems {
                 self.ensure_type_registered(e);
+            }
+            return;
+        }
+        // Generic collections Vec<T> / HashMap<K, V>: monomorphized
+        // C structs with generated ops (Phase 3 slice 2).
+        if let Some(kind) = coll_parts(inner) {
+            let c_name = mangle_type_name(inner);
+            if self.mono_coll_map.contains_key(&c_name) {
+                return;
+            }
+            let idx = self.mono_colls.len();
+            self.mono_coll_map.insert(c_name.clone(), idx);
+            self.mono_colls.push(MonoColl {
+                c_name,
+                kind: kind.clone(),
+            });
+            match &kind {
+                CollKind::Vec(e) => self.ensure_type_registered(e),
+                CollKind::Map(k, v) => {
+                    self.ensure_type_registered(k);
+                    self.ensure_type_registered(v);
+                    // keys() returns Vec<K>
+                    self.ensure_type_registered(&format!("Vec<{}>", k));
+                }
             }
             return;
         }
@@ -806,7 +895,7 @@ impl<'a> Codegen<'a> {
         if is_ref {
             return false;
         }
-        if is_builtin_owned_type(inner) {
+        if is_builtin_owned_type(inner) || is_generic_coll(inner) {
             return true;
         }
         if is_primitive_type(inner) {
@@ -854,6 +943,9 @@ impl<'a> Codegen<'a> {
             // params are excluded in emit_function (caller keeps ownership).
             "MutexI64" => Some(format!("ail_mutex_i64_free(*({}));", ptr_expr)),
             "ChannelI64" => Some(format!("ail_channel_i64_free(*({}));", ptr_expr)),
+            t if is_generic_coll(t) => {
+                Some(format!("__ail_coll_{}_drop({});", mangle_type_name(t), ptr_expr))
+            }
             _ => {
                 if self.is_owned_type(inner) {
                     Some(format!("__ail_drop_{}({});", mangle_type_name(inner), ptr_expr))
@@ -865,6 +957,626 @@ impl<'a> Codegen<'a> {
     }
 
     // ── Top-Level Generation ────────────────────────────────────────────
+
+    // ── Generic collection helpers (Phase 3 slice 2) ────────────────────
+
+    fn need_clone(&mut self, ty: &str) {
+        let t = self.resolve_ty(ty);
+        if !self.clone_needed.contains(&t) {
+            self.clone_needed.push(t);
+        }
+    }
+
+    fn need_eq(&mut self, ty: &str) {
+        let t = self.resolve_ty(ty);
+        if !self.eq_needed.contains(&t) {
+            self.eq_needed.push(t);
+        }
+    }
+
+    /// Deep-clone expression for `*ptr` of type `ty`. Errors when an
+    /// owned struct/enum has no clone method (typeck reports E0205;
+    /// this is the codegen backstop so we never emit a shallow copy).
+    fn clone_expr(&mut self, ty: &str, ptr: &str) -> Result<String, String> {
+        let t = self.resolve_ty(ty);
+        let (_, _, inner) = strip_ref(&t);
+        let inner = inner.to_string();
+        match inner.as_str() {
+            "String" => return Ok(format!("ail_string_clone({})", ptr)),
+            "VecI64" => return Ok(format!("ail_vec_i64_clone({})", ptr)),
+            "VecF64" => return Ok(format!("ail_vec_f64_clone({})", ptr)),
+            "VecStr" => return Ok(format!("ail_vec_str_clone({})", ptr)),
+            "MapI64" => return Ok(format!("ail_map_i64_clone({})", ptr)),
+            "Tensor" => return Ok(format!("ail_tensor_clone({})", ptr)),
+            _ => {}
+        }
+        if is_generic_coll(&inner) {
+            self.ensure_type_registered(&inner);
+            return Ok(format!(
+                "__ail_coll_{}_clone({})",
+                mangle_type_name(&inner),
+                ptr
+            ));
+        }
+        if is_copy_elem(&inner) || parse_fn_ty(&inner).is_some() {
+            return Ok(format!("(*({}))", ptr));
+        }
+        if let Some((base, args)) = split_generic(&inner) {
+            if base == "Option" || base == "Result" || self.struct_defs.contains_key(&base)
+                || self.enum_defs.contains_key(&base)
+            {
+                let _ = args;
+                self.ensure_type_registered(&inner);
+                self.need_clone(&inner);
+                return Ok(format!("__ail_clone_{}({})", mangle_type_name(&inner), ptr));
+            }
+        }
+        if parse_tuple_ty(&inner).is_some() {
+            self.need_clone(&inner);
+            return Ok(format!("__ail_clone_{}({})", mangle_type_name(&inner), ptr));
+        }
+        if self.struct_defs.contains_key(&inner) || self.enum_defs.contains_key(&inner) {
+            if self
+                .method_defs
+                .contains_key(&(inner.clone(), "clone".to_string()))
+            {
+                return Ok(format!(
+                    "__ail_fn_{}__clone({})",
+                    sanitize_ident(&inner),
+                    ptr
+                ));
+            }
+            if !self.is_owned_type(&inner) {
+                return Ok(format!("(*({}))", ptr));
+            }
+            return Err(format!(
+                "E0205: {} clone needs @derive(Clone) on {}",
+                inner, inner
+            ));
+        }
+        Ok(format!("(*({}))", ptr))
+    }
+
+    /// Equality expression comparing `*a` and `*b` of type `ty`.
+    fn eq_expr(&mut self, ty: &str, a: &str, b: &str) -> String {
+        let t = self.resolve_ty(ty);
+        let (_, _, inner) = strip_ref(&t);
+        let inner = inner.to_string();
+        match inner.as_str() {
+            "str" => return format!("ail_str_eq(*({}), *({}))", a, b),
+            "String" => return format!("ail_string_eq({}, {})", a, b),
+            _ => {}
+        }
+        if is_copy_elem(&inner) {
+            return format!("(*({}) == *({}))", a, b);
+        }
+        self.ensure_type_registered(&inner);
+        self.need_eq(&inner);
+        format!("__ail_eq_{}({}, {})", mangle_type_name(&inner), a, b)
+    }
+
+    /// Transitive closure of clone/eq helper needs, run after body
+    /// emission and before assembly so prototypes cover every helper
+    /// a definition may call.
+    fn expand_clone_eq_needed(&mut self) {
+        // Generated collection ops reference element clone/eq helpers
+        // (contains/clone) even when user code never calls them.
+        for mc in &self.mono_colls.clone() {
+            match &mc.kind {
+                CollKind::Vec(elem) => {
+                    let _ = self.clone_expr(elem, "p");
+                    let _ = self.eq_expr(elem, "a", "b");
+                }
+                CollKind::Map(_, v) => {
+                    let _ = self.clone_expr(v, "p");
+                    let _ = self.eq_expr(v, "a", "b");
+                }
+            }
+        }
+        let mut i = 0;
+        while i < self.clone_needed.len() {
+            let ty = self.clone_needed[i].clone();
+            i += 1;
+            let mut subs: Vec<String> = Vec::new();
+            if let Some((base, args)) = split_generic(&ty) {
+                if base == "Option" || base == "Result" {
+                    subs.extend(args);
+                } else if let Some(&idx) = self.mono_struct_map.get(&mangle_type_name(&ty)) {
+                    subs.extend(self.mono_structs[idx].fields.iter().map(|(_, f)| f.clone()));
+                } else if let Some(&idx) = self.mono_enum_map.get(&mangle_type_name(&ty)) {
+                    for (_, pts) in &self.mono_enums[idx].variants {
+                        subs.extend(pts.iter().cloned());
+                    }
+                }
+            } else if let Some(elems) = parse_tuple_ty(&ty) {
+                subs.extend(elems);
+            }
+            for st in subs {
+                // Register nested helpers only where clone_expr would.
+                let _ = self.clone_expr(&st, "p");
+            }
+        }
+        let mut i = 0;
+        while i < self.eq_needed.len() {
+            let ty = self.eq_needed[i].clone();
+            i += 1;
+            let mut subs: Vec<String> = Vec::new();
+            match coll_parts(&ty) {
+                Some(CollKind::Vec(e)) => subs.push(e),
+                Some(CollKind::Map(_, v)) => subs.push(v),
+                None => {}
+            }
+            if let Some((base, args)) = split_generic(&ty) {
+                if base == "Option" || base == "Result" {
+                    subs.extend(args);
+                } else if let Some(&idx) = self.mono_struct_map.get(&mangle_type_name(&ty)) {
+                    subs.extend(self.mono_structs[idx].fields.iter().map(|(_, f)| f.clone()));
+                } else if let Some(&idx) = self.mono_enum_map.get(&mangle_type_name(&ty)) {
+                    for (_, pts) in &self.mono_enums[idx].variants {
+                        subs.extend(pts.iter().cloned());
+                    }
+                }
+            } else if let Some(elems) = parse_tuple_ty(&ty) {
+                subs.extend(elems);
+            } else if let Some(&idx) = self.mono_struct_map.get(&mangle_type_name(&ty)) {
+                subs.extend(self.mono_structs[idx].fields.iter().map(|(_, f)| f.clone()));
+            } else if let Some(&idx) = self.mono_enum_map.get(&mangle_type_name(&ty)) {
+                for (_, pts) in &self.mono_enums[idx].variants {
+                    subs.extend(pts.iter().cloned());
+                }
+            }
+            for st in subs {
+                let _ = self.eq_expr(&st, "a", "b");
+            }
+        }
+    }
+
+    fn coll_prefix(mc: &MonoColl) -> String {
+        format!("__ail_coll_{}", mc.c_name)
+    }
+
+    fn emit_coll_protos(&mut self) -> String {
+        let mut out = String::new();
+        for mc in &self.mono_colls.clone() {
+            let p = Self::coll_prefix(mc);
+            let c = &mc.c_name;
+            match &mc.kind {
+                CollKind::Vec(elem) => {
+                    let ect = self.c_type(elem);
+                    let opt = format!("Option<{}>", elem);
+                    self.ensure_type_registered(&opt);
+                    let oct = self.c_type(&opt);
+                    out.push_str(&format!("static inline {} {}_new(void);\n", c, p));
+                    out.push_str(&format!("static inline void {}_push({}* v, {} x);\n", p, c, ect));
+                    out.push_str(&format!("static inline {}* {}_get(const {}* v, int64_t i);\n", ect, p, c));
+                    out.push_str(&format!("static inline {} {}_pop({}* v);\n", oct, p, c));
+                    out.push_str(&format!("static inline void {}_set({}* v, int64_t i, {} x);\n", p, c, ect));
+                    out.push_str(&format!("static inline void {}_clear({}* v);\n", p, c));
+                    out.push_str(&format!("static inline void {}_drop({}* v);\n", p, c));
+                    let xct = if ect.starts_with("const ") { format!("{}*", ect) } else { format!("const {}*", ect) };
+                    out.push_str(&format!("static inline bool {}_contains(const {}* v, {} x);\n", p, c, xct));
+                    out.push_str(&format!("static inline void {}_sort({}* v);\n", p, c));
+                    out.push_str(&format!("static inline {} {}_clone(const {}* v);\n", c, p, c));
+                }
+                CollKind::Map(k, v) => {
+                    let kct = if k == "str" { "const char*".to_string() } else { self.c_type(k) };
+                    let vct = self.c_type(v);
+                    let opt = format!("Option<&{}>", v);
+                    self.ensure_type_registered(&opt);
+                    let oct = self.c_type(&opt);
+                    let keys_ty = if k == "str" {
+                        "Vec<String>".to_string()
+                    } else {
+                        format!("Vec<{}>", k)
+                    };
+                    self.ensure_type_registered(&keys_ty);
+                    let keys_ct = self.c_type(&keys_ty);
+                    out.push_str(&format!("static inline {} {}_new(void);\n", c, p));
+                    out.push_str(&format!("static inline bool {}_insert({}* m, {} key, {} val);\n", p, c, kct, vct));
+                    out.push_str(&format!("static inline {} {}_get(const {}* m, {} key);\n", oct, p, c, kct));
+                    out.push_str(&format!("static inline bool {}_has(const {}* m, {} key);\n", p, c, kct));
+                    out.push_str(&format!("static inline bool {}_del({}* m, {} key);\n", p, c, kct));
+                    out.push_str(&format!("static inline void {}_clear({}* m);\n", p, c));
+                    out.push_str(&format!("static inline {} {}_keys(const {}* m);\n", keys_ct, p, c));
+                    out.push_str(&format!("static inline void {}_drop({}* m);\n", p, c));
+                    out.push_str(&format!("static inline {} {}_clone(const {}* m);\n", c, p, c));
+                }
+            }
+        }
+        for ty in &self.clone_needed.clone() {
+            let ct = self.c_type(ty);
+            out.push_str(&format!(
+                "static inline {} __ail_clone_{}(const {}* p);\n",
+                ct,
+                mangle_type_name(ty),
+                ct
+            ));
+        }
+        for ty in &self.eq_needed.clone() {
+            let ct = self.c_type(ty);
+            out.push_str(&format!(
+                "static inline bool __ail_eq_{}(const {}* a, const {}* b);\n",
+                mangle_type_name(ty),
+                ct,
+                ct
+            ));
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out
+    }
+
+    fn emit_coll_defs(&mut self) -> Result<String, String> {
+        let mut out = String::new();
+        for mc in &self.mono_colls.clone() {
+            let p = Self::coll_prefix(mc);
+            let c = mc.c_name.clone();
+            match &mc.kind {
+                CollKind::Vec(elem) => {
+                    let ect = self.c_type(elem);
+                    let opt = format!("Option<{}>", elem);
+                    let oct = self.c_type(&opt);
+                    let otag = mangle_type_name(&opt);
+                    let drop_elem = self
+                        .drop_call_for_type(elem, "&v->data[i]")
+                        .unwrap_or_default();
+                    // Clone op is generated for every Vec<T>; when T is
+                    // not Clone the op panics (typeck E0205 rejects the
+                    // call site) instead of breaking the whole build.
+                    let clone_elem = self.clone_expr(elem, "&v->data[i]").unwrap_or_else(|_| {
+                        format!("(ail_panic(\"E0205: element type is not Clone\"), ({}){{0}})", ect)
+                    });
+                    let eq_elem = self.eq_expr(elem, "&v->data[i]", "x");
+                    out.push_str(&format!(
+                        "static inline {c} {p}_new(void) {{ {c} v = {{ NULL, 0, 0 }}; return v; }}\n"
+                    ));
+                    out.push_str(&format!(
+                        "static inline void {p}_push({c}* v, {ect} x) {{\n    if (v->len == v->cap) {{\n        int64_t nc = v->cap > 0 ? v->cap * 2 : 8;\n        {ect}* nd = ({ect}*)realloc(v->data, (size_t)nc * sizeof({ect}));\n        if (!nd) ail_panic(\"Vec OOM\");\n        v->data = nd; v->cap = nc;\n    }}\n    v->data[v->len++] = x;\n}}\n"
+                    ));
+                    out.push_str(&format!(
+                        "static inline {ect}* {p}_get(const {c}* v, int64_t i) {{\n    if (i < 0 || i >= v->len) ail_panic(\"Vec index out of bounds\");\n    return &v->data[i];\n}}\n"
+                    ));
+                    out.push_str(&format!(
+                        "static inline {oct} {p}_pop({c}* v) {{\n    {oct} o = {{0}};\n    if (v->len > 0) {{ v->len--; o.tag = {otag}_TAG_Some; o.data.v_Some.f0 = v->data[v->len]; }} else {{ o.tag = {otag}_TAG_None; }}\n    return o;\n}}\n"
+                    ));
+                    let drop_old = self
+                        .drop_call_for_type(elem, "&v->data[i]")
+                        .unwrap_or_default();
+                    out.push_str(&format!(
+                        "static inline void {p}_set({c}* v, int64_t i, {ect} x) {{\n    if (i < 0 || i >= v->len) ail_panic(\"Vec index out of bounds\");\n    {drop_old}\n    v->data[i] = x;\n}}\n"
+                    ));
+                    out.push_str(&format!(
+                        "static inline void {p}_clear({c}* v) {{\n    for (int64_t i = 0; i < v->len; i++) {{ {drop_elem} }}\n    v->len = 0;\n}}\n"
+                    ));
+                    out.push_str(&format!(
+                        "static inline void {p}_drop({c}* v) {{\n    if (!v) return;\n    {p}_clear(v);\n    free(v->data);\n    v->data = NULL; v->len = 0; v->cap = 0;\n}}\n"
+                    ));
+                    let xct = if ect.starts_with("const ") {
+                        format!("{}*", ect)
+                    } else {
+                        format!("const {}*", ect)
+                    };
+                    out.push_str(&format!(
+                        "static inline bool {p}_contains(const {c}* v, {xct} x) {{\n    for (int64_t i = 0; i < v->len; i++) {{ if ({eq_elem}) return true; }}\n    return false;\n}}\n"
+                    ));
+                    // sort: scalar/str/String only (typeck enforces)
+                    match elem.as_str() {
+                        "i64" | "i32" | "u64" | "usize" | "bool" | "f64" | "f32" => {
+                            out.push_str(&format!(
+                                "static int {p}_cmp(const void* a, const void* b) {{ {ect} x = *(const {ect}*)a; {ect} y = *(const {ect}*)b; return (x > y) - (x < y); }}\n"
+                            ));
+                            out.push_str(&format!(
+                                "static inline void {p}_sort({c}* v) {{ if (v->len > 1) qsort(v->data, (size_t)v->len, sizeof({ect}), {p}_cmp); }}\n"
+                            ));
+                        }
+                        "str" => {
+                            out.push_str(&format!(
+                                "static int {p}_cmp(const void* a, const void* b) {{ return strcmp(*(const char* const*)a, *(const char* const*)b); }}\n"
+                            ));
+                            out.push_str(&format!(
+                                "static inline void {p}_sort({c}* v) {{ if (v->len > 1) qsort(v->data, (size_t)v->len, sizeof({ect}), {p}_cmp); }}\n"
+                            ));
+                        }
+                        "String" => {
+                            out.push_str(&format!(
+                                "static int {p}_cmp(const void* a, const void* b) {{ return strcmp(ail_string_as_str((const AilString*)a), ail_string_as_str((const AilString*)b)); }}\n"
+                            ));
+                            out.push_str(&format!(
+                                "static inline void {p}_sort({c}* v) {{ if (v->len > 1) qsort(v->data, (size_t)v->len, sizeof({ect}), {p}_cmp); }}\n"
+                            ));
+                        }
+                        _ => {
+                            out.push_str(&format!(
+                                "static inline void {p}_sort({c}* v) {{ (void)v; ail_panic(\"Vec sort needs scalar/str/String elements\"); }}\n"
+                            ));
+                        }
+                    }
+                    out.push_str(&format!(
+                        "static inline {c} {p}_clone(const {c}* v) {{\n    {c} out = {p}_new();\n    for (int64_t i = 0; i < v->len; i++) {p}_push(&out, {clone_elem});\n    return out;\n}}\n\n"
+                    ));
+                }
+                CollKind::Map(k, v) => {
+                    let is_str = k == "str";
+                    let kct = if is_str { "const char*".to_string() } else { self.c_type(k) };
+                    let vct = self.c_type(v);
+                    let opt = format!("Option<&{}>", v);
+                    let oct = self.c_type(&opt);
+                    let otag = mangle_type_name(&opt);
+                    let hash = if is_str {
+                        "(uint64_t)ail_str_hash(key ? key : \"\")".to_string()
+                    } else {
+                        "((uint64_t)key * UINT64_C(0x9e3779b97f4a7c15)) >> 33".to_string()
+                    };
+                    let key_eq = if is_str {
+                        "strcmp(m->entries[idx].key, key ? key : \"\") == 0".to_string()
+                    } else {
+                        "m->entries[idx].key == key".to_string()
+                    };
+                    let key_store = if is_str {
+                        "{ const char* ks = key ? key : \"\"; size_t kn = strlen(ks) + 1; char* kd = (char*)malloc(kn); if (!kd) ail_panic(\"HashMap OOM\"); memcpy(kd, ks, kn); m->entries[dst].key = kd; }"
+                            .to_string()
+                    } else {
+                        "m->entries[dst].key = key;".to_string()
+                    };
+                    let key_free = if is_str {
+                        "free(m->entries[i].key); m->entries[i].key = NULL;"
+                    } else {
+                        ""
+                    };
+                    let key_free_slot = if is_str {
+                        "free(m->entries[slot].key); m->entries[slot].key = NULL;"
+                    } else {
+                        ""
+                    };
+                    let drop_val = self
+                        .drop_call_for_type(v, "&m->entries[i].val")
+                        .unwrap_or_default();
+                    let drop_val_slot = self
+                        .drop_call_for_type(v, "&m->entries[slot].val")
+                        .unwrap_or_default();
+                    let clone_val = self.clone_expr(v, "&m->entries[i].val").unwrap_or_else(|_| {
+                        format!("(ail_panic(\"E0205: value type is not Clone\"), ({}){{0}})", vct)
+                    });
+                    out.push_str(&format!(
+                        "static inline {c} {p}_new(void) {{ {c} m = {{ NULL, 0, 0, 0 }}; return m; }}\n"
+                    ));
+                    out.push_str(&format!(
+                        "static inline int64_t {p}_find(const {c}* m, {kct} key) {{\n    if (!m || m->cap == 0 || m->len == 0) return -1;\n    uint64_t mask = (uint64_t)(m->cap - 1);\n    uint64_t idx = {hash} & mask;\n    for (int64_t step = 0; step < m->cap; step++) {{\n        uint8_t st = m->entries[idx].state;\n        if (st == 0) return -1;\n        if (st == 1 && {key_eq}) return (int64_t)idx;\n        idx = (idx + 1) & mask;\n    }}\n    return -1;\n}}\n"
+                    ));
+                    out.push_str(&format!(
+                        "static inline void {p}_rehash({c}* m, int64_t ncap) {{\n    {c}_entry* ne = ({c}_entry*)calloc((size_t)ncap, sizeof({c}_entry));\n    if (!ne) ail_panic(\"HashMap OOM\");\n    uint64_t mask = (uint64_t)(ncap - 1);\n    for (int64_t i = 0; i < m->cap; i++) {{\n        if (m->entries[i].state == 1) {{\n            {kct} key = m->entries[i].key;\n            uint64_t idx = {hash} & mask;\n            while (ne[idx].state == 1) idx = (idx + 1) & mask;\n            ne[idx] = m->entries[i];\n        }}\n    }}\n    free(m->entries);\n    m->entries = ne; m->cap = ncap; m->used = m->len;\n}}\n"
+                    ));
+                    out.push_str(&format!(
+                        "static inline bool {p}_insert({c}* m, {kct} key, {vct} val) {{\n    if (m->cap == 0) {p}_rehash(m, 16);\n    else if ((m->used + 1) * 10 >= m->cap * 7) {p}_rehash(m, m->len * 2 >= m->cap ? m->cap * 2 : m->cap);\n    int64_t slot = {p}_find(m, key);\n    if (slot >= 0) {{ {drop_val_slot} m->entries[slot].val = val; return false; }}\n    uint64_t mask = (uint64_t)(m->cap - 1);\n    uint64_t idx = {hash} & mask;\n    int64_t first_tomb = -1;\n    while (true) {{\n        uint8_t st = m->entries[idx].state;\n        if (st == 0) {{\n            int64_t dst = first_tomb >= 0 ? first_tomb : (int64_t)idx;\n            if (m->entries[dst].state == 0) m->used++;\n            {key_store}\n            m->entries[dst].val = val;\n            m->entries[dst].state = 1;\n            m->len++;\n            return true;\n        }}\n        if (st == 2 && first_tomb < 0) first_tomb = (int64_t)idx;\n        idx = (idx + 1) & mask;\n    }}\n}}\n"
+                    ));
+                    out.push_str(&format!(
+                        "static inline {oct} {p}_get(const {c}* m, {kct} key) {{\n    {oct} o = {{0}};\n    int64_t slot = {p}_find(m, key);\n    if (slot >= 0) {{ o.tag = {otag}_TAG_Some; o.data.v_Some.f0 = &m->entries[slot].val; }} else {{ o.tag = {otag}_TAG_None; }}\n    return o;\n}}\n"
+                    ));
+                    out.push_str(&format!(
+                        "static inline bool {p}_has(const {c}* m, {kct} key) {{ return {p}_find(m, key) >= 0; }}\n"
+                    ));
+                    out.push_str(&format!(
+                        "static inline bool {p}_del({c}* m, {kct} key) {{\n    int64_t slot = {p}_find(m, key);\n    if (slot < 0) return false;\n    {key_free_slot}\n    {drop_val_slot}\n    m->entries[slot].state = 2;\n    m->len--;\n    return true;\n}}\n"
+                    ));
+                    out.push_str(&format!(
+                        "static inline void {p}_clear({c}* m) {{\n    if (!m || !m->entries) return;\n    for (int64_t i = 0; i < m->cap; i++) {{\n        if (m->entries[i].state == 1) {{ {key_free} {drop_val} }}\n        m->entries[i].state = 0;\n    }}\n    m->len = 0; m->used = 0;\n}}\n"
+                    ));
+                    // keys(): Vec<String> for str keys (owned snapshot),
+                    // Vec<i64> for i64 keys.
+                    if is_str {
+                        let keys_ct = self.c_type("Vec<String>");
+                        let keys_p = format!("__ail_coll_{}", mangle_type_name("Vec<String>"));
+                        out.push_str(&format!(
+                            "static inline {keys_ct} {p}_keys(const {c}* m) {{\n    {keys_ct} out = {keys_p}_new();\n    for (int64_t i = 0; i < m->cap; i++) if (m->entries[i].state == 1) {keys_p}_push(&out, ail_string_from(m->entries[i].key));\n    return out;\n}}\n"
+                        ));
+                    } else {
+                        let keys_ty = format!("Vec<{}>", k);
+                        let keys_ct = self.c_type(&keys_ty);
+                        let keys_p = format!("__ail_coll_{}", mangle_type_name(&keys_ty));
+                        out.push_str(&format!(
+                            "static inline {keys_ct} {p}_keys(const {c}* m) {{\n    {keys_ct} out = {keys_p}_new();\n    for (int64_t i = 0; i < m->cap; i++) if (m->entries[i].state == 1) {keys_p}_push(&out, m->entries[i].key);\n    return out;\n}}\n"
+                        ));
+                    }
+                    out.push_str(&format!(
+                        "static inline void {p}_drop({c}* m) {{\n    if (!m) return;\n    {p}_clear(m);\n    free(m->entries);\n    m->entries = NULL; m->len = 0; m->cap = 0; m->used = 0;\n}}\n"
+                    ));
+                    out.push_str(&format!(
+                        "static inline {c} {p}_clone(const {c}* m) {{\n    {c} out = {p}_new();\n    for (int64_t i = 0; i < m->cap; i++) if (m->entries[i].state == 1) {p}_insert(&out, m->entries[i].key, {clone_val});\n    return out;\n}}\n\n"
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn emit_clone_eq_defs(&mut self) -> Result<String, String> {
+        let mut out = String::new();
+        for ty in &self.clone_needed.clone() {
+            let ct = self.c_type(ty);
+            let name = format!("__ail_clone_{}", mangle_type_name(ty));
+            out.push_str(&format!(
+                "static inline {} {}(const {}* p) {{\n    {} out = {{0}};\n",
+                ct, name, ct, ct
+            ));
+            if let Some((base, _)) = split_generic(ty) {
+                if base == "Option" || base == "Result" {
+                    if let Some(&idx) = self.mono_enum_map.get(&mangle_type_name(ty)) {
+                        let me = self.mono_enums[idx].clone();
+                        out.push_str("    out.tag = p->tag;\n    switch (p->tag) {\n");
+                        for (vname, pts) in &me.variants {
+                            if pts.is_empty() {
+                                continue;
+                            }
+                            out.push_str(&format!(
+                                "        case {}_TAG_{}:\n",
+                                me.c_name, vname
+                            ));
+                            for (fi, pt) in pts.iter().enumerate() {
+                                let ce = self.clone_expr(
+                                    pt,
+                                    &format!("&p->data.v_{}.f{}", vname, fi),
+                                )?;
+                                out.push_str(&format!(
+                                    "            out.data.v_{}.f{} = {};\n",
+                                    vname, fi, ce
+                                ));
+                            }
+                            out.push_str("            break;\n");
+                        }
+                        out.push_str("        default: break;\n    }\n");
+                    }
+                } else if let Some(&idx) = self.mono_struct_map.get(&mangle_type_name(ty)) {
+                    let ms = self.mono_structs[idx].clone();
+                    for (fnm, fty) in &ms.fields {
+                        let ce = self.clone_expr(fty, &format!("&p->{}", c_var_name(fnm)))?;
+                        out.push_str(&format!(
+                            "    out.{} = {};\n",
+                            c_var_name(fnm),
+                            ce
+                        ));
+                    }
+                } else if let Some(&idx) = self.mono_enum_map.get(&mangle_type_name(ty)) {
+                    let me = self.mono_enums[idx].clone();
+                    out.push_str("    out.tag = p->tag;\n    switch (p->tag) {\n");
+                    for (vname, pts) in &me.variants {
+                        if pts.is_empty() {
+                            continue;
+                        }
+                        out.push_str(&format!("        case {}_TAG_{}:\n", me.c_name, vname));
+                        for (fi, pt) in pts.iter().enumerate() {
+                            let ce =
+                                self.clone_expr(pt, &format!("&p->data.v_{}.f{}", vname, fi))?;
+                            out.push_str(&format!(
+                                "            out.data.v_{}.f{} = {};\n",
+                                vname, fi, ce
+                            ));
+                        }
+                        out.push_str("            break;\n");
+                    }
+                    out.push_str("        default: break;\n    }\n");
+                }
+            } else if let Some(elems) = parse_tuple_ty(ty) {
+                for (i, et) in elems.iter().enumerate() {
+                    let ce = self.clone_expr(et, &format!("&p->_{}", i))?;
+                    out.push_str(&format!("    out._{} = {};\n", i, ce));
+                }
+            }
+            out.push_str("    return out;\n}\n\n");
+        }
+        for ty in &self.eq_needed.clone() {
+            let ct = self.c_type(ty);
+            let name = format!("__ail_eq_{}", mangle_type_name(ty));
+            out.push_str(&format!(
+                "static inline bool {}(const {}* a, const {}* b) {{\n",
+                name, ct, ct
+            ));
+            match coll_parts(ty) {
+                Some(CollKind::Vec(elem)) => {
+                    let ee = self.eq_expr(&elem, "&a->data[i]", "&b->data[i]");
+                    out.push_str(&format!(
+                        "    if (a->len != b->len) return false;\n    for (int64_t i = 0; i < a->len; i++) if (!({})) return false;\n    return true;\n",
+                        ee
+                    ));
+                }
+                Some(CollKind::Map(k, v)) => {
+                    let p = format!("__ail_coll_{}", mangle_type_name(ty));
+                    let ve = self.eq_expr(&v, "&a->entries[i].val", "&b->entries[slot].val");
+                    let _ = k;
+                    out.push_str(&format!(
+                        "    if (a->len != b->len) return false;\n    for (int64_t i = 0; i < a->cap; i++) {{\n        if (a->entries[i].state != 1) continue;\n        int64_t slot = {}_find(b, a->entries[i].key);\n        if (slot < 0) return false;\n        if (!({})) return false;\n    }}\n    return true;\n",
+                        p, ve
+                    ));
+                }
+                None => {
+                    if ty == "VecI64" || ty == "VecF64" {
+                        let elem = if ty == "VecI64" { "i64" } else { "f64" };
+                        let ee = self.eq_expr(elem, "&a->data[i]", "&b->data[i]");
+                        out.push_str(&format!(
+                            "    if (a->len != b->len) return false;\n    for (int64_t i = 0; i < a->len; i++) if (!({})) return false;\n    return true;\n",
+                            ee
+                        ));
+                    } else if ty == "VecStr" {
+                        out.push_str(
+                            "    if (a->len != b->len) return false;\n    for (int64_t i = 0; i < a->len; i++) if (!ail_str_eq(a->data[i], b->data[i])) return false;\n    return true;\n",
+                        );
+                    } else if ty == "MapI64" {
+                        out.push_str(
+                            "    if (a->len != b->len) return false;\n    for (int64_t i = 0; i < a->cap; i++) {\n        if (a->states[i] != 1) continue;\n        if (!ail_map_i64_has(b, a->keys[i])) return false;\n        if (ail_map_i64_get(b, a->keys[i]) != a->vals[i]) return false;\n    }\n    return true;\n",
+                        );
+                    } else if let Some(&idx) = self.mono_struct_map.get(&mangle_type_name(ty)) {
+                        let ms = self.mono_structs[idx].clone();
+                        let base = split_generic(ty)
+                            .map(|(b, _)| b)
+                            .unwrap_or_else(|| ty.clone());
+                        if split_generic(ty).is_none()
+                            && self.method_defs.contains_key(&(base.clone(), "eq".to_string()))
+                        {
+                            out.push_str(&format!(
+                                "    return __ail_fn_{}__eq(a, b);\n",
+                                sanitize_ident(&base)
+                            ));
+                        } else if ms.fields.is_empty() {
+                            out.push_str("    (void)a; (void)b; return true;\n");
+                        } else {
+                            let mut conds = Vec::new();
+                            for (fnm, fty) in &ms.fields {
+                                conds.push(self.eq_expr(
+                                    fty,
+                                    &format!("&a->{}", c_var_name(fnm)),
+                                    &format!("&b->{}", c_var_name(fnm)),
+                                ));
+                            }
+                            out.push_str(&format!("    return {};\n", conds.join(" && ")));
+                        }
+                    } else if let Some(&idx) = self.mono_enum_map.get(&mangle_type_name(ty)) {
+                        let me = self.mono_enums[idx].clone();
+                        if me.is_c_like {
+                            out.push_str("    return *a == *b;\n");
+                        } else {
+                            out.push_str(
+                                "    if (a->tag != b->tag) return false;\n    switch (a->tag) {\n",
+                            );
+                            for (vname, pts) in &me.variants {
+                                if pts.is_empty() {
+                                    continue;
+                                }
+                                let mut conds = Vec::new();
+                                for (fi, pt) in pts.iter().enumerate() {
+                                    conds.push(self.eq_expr(
+                                        pt,
+                                        &format!("&a->data.v_{}.f{}", vname, fi),
+                                        &format!("&b->data.v_{}.f{}", vname, fi),
+                                    ));
+                                }
+                                out.push_str(&format!(
+                                    "        case {}_TAG_{}: return {};\n",
+                                    me.c_name,
+                                    vname,
+                                    conds.join(" && ")
+                                ));
+                            }
+                            out.push_str("        default: return true;\n    }\n");
+                        }
+                    } else if let Some(elems) = parse_tuple_ty(ty) {
+                        let mut conds = Vec::new();
+                        for (i, et) in elems.iter().enumerate() {
+                            conds.push(self.eq_expr(
+                                et,
+                                &format!("&a->_{}", i),
+                                &format!("&b->_{}", i),
+                            ));
+                        }
+                        out.push_str(&format!("    return {};\n", conds.join(" && ")));
+                    } else {
+                        out.push_str("    return *a == *b;\n");
+                    }
+                }
+            }
+            out.push_str("}\n\n");
+        }
+        Ok(out)
+    }
 
     fn generate(&mut self) -> Result<String, String> {
         // 1. Pre-register all non-generic structs, enums, and concrete types referenced in signatures
@@ -955,6 +1667,32 @@ impl<'a> Codegen<'a> {
             fn_bodies.push(body);
         }
 
+        // Generic collections: register Option<T>/Option<&V>/Vec<K>
+        // shapes the generated ops reference, then close clone/eq
+        // helper needs transitively (new colls may appear via keys()).
+        loop {
+            let before = self.mono_colls.len();
+            for mc in &self.mono_colls.clone() {
+                match &mc.kind {
+                    CollKind::Vec(elem) => {
+                        self.ensure_type_registered(&format!("Option<{}>", elem));
+                    }
+                    CollKind::Map(k, v) => {
+                        self.ensure_type_registered(&format!("Option<&{}>", v));
+                        if k == "str" {
+                            self.ensure_type_registered("Vec<String>");
+                        } else {
+                            self.ensure_type_registered(&format!("Vec<{}>", k));
+                        }
+                    }
+                }
+            }
+            if self.mono_colls.len() == before {
+                break;
+            }
+        }
+        self.expand_clone_eq_needed();
+
         // 3. Assemble final strict ISO C11 file in dependency order
         let mut out = String::with_capacity(16384);
         out.push_str("/* Generated by ailc-rs v1.0.0 — strict ISO C11 */\n");
@@ -1003,10 +1741,33 @@ impl<'a> Codegen<'a> {
             out.push_str(&format!("}} {};\n\n", me.c_name));
         }
 
-        // Topologically emit structs and tagged enums
+        // Forward typedefs so recursive types (struct S { v: Vec<S> })
+        // and collection element pointers resolve in any order.
+        for ms in &self.mono_structs.clone() {
+            out.push_str(&format!("typedef struct __ail_t_{} {};\n", ms.c_name, ms.c_name));
+        }
+        for me in &self.mono_enums.clone() {
+            if !me.is_c_like {
+                out.push_str(&format!("typedef struct __ail_t_{} {};\n", me.c_name, me.c_name));
+            }
+        }
+        for mc in &self.mono_colls.clone() {
+            out.push_str(&format!("typedef struct __ail_t_{} {};\n", mc.c_name, mc.c_name));
+            if let CollKind::Map(_, _) = mc.kind {
+                out.push_str(&format!(
+                    "typedef struct __ail_t_{}_entry {}_entry;\n",
+                    mc.c_name, mc.c_name
+                ));
+            }
+        }
+        if !self.mono_structs.is_empty() || !self.mono_colls.is_empty() {
+            out.push('\n');
+        }
+
+        // Topologically emit structs, tagged enums, and collections
         let type_order = self.topo_sort_types();
-        for (is_enum, idx) in type_order {
-            if is_enum {
+        for (kind, idx) in type_order {
+            if kind == 1 {
                 let me = self.mono_enums[idx].clone();
                 if me.is_c_like {
                     continue;
@@ -1014,7 +1775,7 @@ impl<'a> Codegen<'a> {
                 for (i, (vname, _)) in me.variants.iter().enumerate() {
                     out.push_str(&format!("#define {}_TAG_{} {}\n", me.c_name, vname, i));
                 }
-                out.push_str("typedef struct {\n");
+                out.push_str(&format!("struct __ail_t_{} {{\n", me.c_name));
                 out.push_str("    int32_t tag;\n");
                 let has_any_payload = me.variants.iter().any(|(_, pts)| !pts.is_empty());
                 if has_any_payload {
@@ -1032,10 +1793,37 @@ impl<'a> Codegen<'a> {
                     }
                     out.push_str("    } data;\n");
                 }
-                out.push_str(&format!("}} {};\n\n", me.c_name));
+                out.push_str("};\n\n");
+            } else if kind == 2 {
+                let mc = self.mono_colls[idx].clone();
+                match &mc.kind {
+                    CollKind::Vec(elem) => {
+                        let ect = self.c_type(elem);
+                        out.push_str(&format!(
+                            "struct __ail_t_{} {{ {}* data; int64_t len; int64_t cap; }};\n\n",
+                            mc.c_name, ect
+                        ));
+                    }
+                    CollKind::Map(k, v) => {
+                        let kct = if k == "str" {
+                            "char*".to_string()
+                        } else {
+                            self.c_type(k)
+                        };
+                        let vct = self.c_type(v);
+                        out.push_str(&format!(
+                            "struct __ail_t_{}_entry {{ {} key; {} val; uint8_t state; }};\n",
+                            mc.c_name, kct, vct
+                        ));
+                        out.push_str(&format!(
+                            "struct __ail_t_{} {{ {}_entry* entries; int64_t len; int64_t cap; int64_t used; }};\n\n",
+                            mc.c_name, mc.c_name
+                        ));
+                    }
+                }
             } else {
                 let ms = self.mono_structs[idx].clone();
-                out.push_str("typedef struct {\n");
+                out.push_str(&format!("struct __ail_t_{} {{\n", ms.c_name));
                 if ms.fields.is_empty() {
                     out.push_str("    int32_t _empty;\n");
                 } else {
@@ -1044,7 +1832,7 @@ impl<'a> Codegen<'a> {
                         out.push_str(&format!("    {} {};\n", ct, c_var_name(fnm)));
                     }
                 }
-                out.push_str(&format!("}} {};\n\n", ms.c_name));
+                out.push_str("};\n\n");
             }
         }
 
@@ -1139,6 +1927,32 @@ impl<'a> Codegen<'a> {
             }
         }
 
+        // Collection op + clone/eq prototypes (definitions below,
+        // after drop helpers they may call)
+        let coll_protos = self.emit_coll_protos();
+        out.push_str(&coll_protos);
+        // Drop helper prototypes (mutual recursion via collections)
+        for ms in &self.mono_structs.clone() {
+            let base = split_generic(&ms.ail_name).map(|(b, _)| b).unwrap_or_else(|| ms.ail_name.clone());
+            if self.is_owned_type(&ms.ail_name)
+                || self.method_defs.contains_key(&(base, "drop".to_string()))
+            {
+                out.push_str(&format!(
+                    "static inline void __ail_drop_{}({}* p);\n",
+                    ms.c_name, ms.c_name
+                ));
+            }
+        }
+        for me in &self.mono_enums.clone() {
+            if !me.is_c_like && self.is_owned_type(&me.ail_name) {
+                out.push_str(&format!(
+                    "static inline void __ail_drop_{}({}* p);\n",
+                    me.c_name, me.c_name
+                ));
+            }
+        }
+        out.push('\n');
+
         // Recursive RAII drop helpers for structs and tagged enums containing owned fields
         for ms in &self.mono_structs.clone() {
             let base = split_generic(&ms.ail_name).map(|(b, _)| b).unwrap_or_else(|| ms.ail_name.clone());
@@ -1185,6 +1999,12 @@ impl<'a> Codegen<'a> {
                 out.push_str("}\n\n");
             }
         }
+
+        // Generic collection op + clone/eq helper definitions
+        let coll_defs = self.emit_coll_defs()?;
+        out.push_str(&coll_defs);
+        let clone_eq_defs = self.emit_clone_eq_defs()?;
+        out.push_str(&clone_eq_defs);
 
         // Top-level constants
         for c in &self.prog.consts.clone() {
@@ -1569,38 +2389,50 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    fn topo_sort_types(&self) -> Vec<(bool, usize)> {
-        // Nodes: (is_enum, idx) for non-c-like enums and structs
-        let mut nodes: Vec<(bool, usize)> = Vec::new();
+    /// Nodes: (kind, idx) kind 0=struct 1=enum 2=collection.
+    fn topo_sort_types(&self) -> Vec<(u8, usize)> {
+        let mut nodes: Vec<(u8, usize)> = Vec::new();
         for i in 0..self.mono_structs.len() {
-            nodes.push((false, i));
+            nodes.push((0, i));
         }
         for i in 0..self.mono_enums.len() {
             if !self.mono_enums[i].is_c_like {
-                nodes.push((true, i));
+                nodes.push((1, i));
             }
         }
-        let mut visited: HashSet<(bool, usize)> = HashSet::new();
-        let mut order: Vec<(bool, usize)> = Vec::new();
+        for i in 0..self.mono_colls.len() {
+            nodes.push((2, i));
+        }
+        let mut visited: HashSet<(u8, usize)> = HashSet::new();
+        let mut order: Vec<(u8, usize)> = Vec::new();
 
         fn visit(
             cg: &Codegen,
-            node: (bool, usize),
-            visited: &mut HashSet<(bool, usize)>,
-            order: &mut Vec<(bool, usize)>,
+            node: (u8, usize),
+            visited: &mut HashSet<(u8, usize)>,
+            order: &mut Vec<(u8, usize)>,
         ) {
             if !visited.insert(node) {
                 return;
             }
-            let dep_tys: Vec<String> = if node.0 {
-                let me = &cg.mono_enums[node.1];
-                me.variants
-                    .iter()
-                    .flat_map(|(_, pts)| pts.iter().cloned())
-                    .collect()
-            } else {
-                let ms = &cg.mono_structs[node.1];
-                ms.fields.iter().map(|(_, fty)| fty.clone()).collect()
+            let dep_tys: Vec<String> = match node.0 {
+                1 => {
+                    let me = &cg.mono_enums[node.1];
+                    me.variants
+                        .iter()
+                        .flat_map(|(_, pts)| pts.iter().cloned())
+                        .collect()
+                }
+                2 => match &cg.mono_colls[node.1].kind {
+                    // Vec data is a pointer: no complete-type dependency.
+                    CollKind::Vec(_) => Vec::new(),
+                    // Map entries embed key+value by value.
+                    CollKind::Map(k, v) => vec![k.clone(), v.clone()],
+                },
+                _ => {
+                    let ms = &cg.mono_structs[node.1];
+                    ms.fields.iter().map(|(_, fty)| fty.clone()).collect()
+                }
             };
             for dt in dep_tys {
                 let (is_ref, _, inner) = strip_ref(&dt);
@@ -1609,11 +2441,13 @@ impl<'a> Codegen<'a> {
                 }
                 let cn = mangle_type_name(inner);
                 if let Some(&si) = cg.mono_struct_map.get(&cn) {
-                    visit(cg, (false, si), visited, order);
+                    visit(cg, (0, si), visited, order);
                 } else if let Some(&ei) = cg.mono_enum_map.get(&cn) {
                     if !cg.mono_enums[ei].is_c_like {
-                        visit(cg, (true, ei), visited, order);
+                        visit(cg, (1, ei), visited, order);
                     }
+                } else if let Some(&ci) = cg.mono_coll_map.get(&cn) {
+                    visit(cg, (2, ci), visited, order);
                 }
             }
             order.push(node);
@@ -1841,6 +2675,28 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    /// Ownership of an owned argument value transfers to the callee
+    /// (collection push/set/insert): clear the source live flag so
+    /// scope-exit drop does not double-free. Covers idents and tracked
+    /// owned temporaries (struct literals, clone results, ...).
+    fn consume_owned(&mut self, e: &Expr, c_expr: &str, ty: &str) {
+        if !self.is_owned_type(ty) {
+            return;
+        }
+        self.mark_moved_if_ident(e, true);
+        let mut lf_found = None;
+        for sc in self.scopes.iter().rev() {
+            if let Some(loc) = sc.iter().rev().find(|l| l.c_name == c_expr) {
+                lf_found = Some(loc.live_flag.clone());
+                break;
+            }
+        }
+        if let Some(lf) = lf_found {
+            let pad = self.pad();
+            self.stmts_buf.push(format!("{}{} = false;\n", pad, lf));
+        }
+    }
+
     fn register_owned_tmp(&mut self, ty: &str, init_expr: String) -> String {
         let tmp = self.fresh_tmp("own");
         let ct = self.c_type(ty);
@@ -2006,6 +2862,29 @@ impl<'a> Codegen<'a> {
         Ok((tmp, ty))
     }
 
+    /// (len_expr, item_ty, item_init_template with {idx}) for vec-like
+    /// iteration: builtin vecs and generic Vec<T>.
+    fn iter_side_parts(&mut self, ty: &str, addr: &str) -> Option<(String, String, String)> {
+        let inner = strip_ref(ty).2;
+        if let Some((len_fn, get_fn, elem)) = vec_iter_parts(inner) {
+            return Some((
+                format!("{}({})", len_fn, addr),
+                elem.to_string(),
+                format!("{}({}, {{idx}})", get_fn, addr),
+            ));
+        }
+        if let Some(CollKind::Vec(elem)) = coll_parts(inner) {
+            self.ensure_type_registered(inner);
+            let init = if is_copy_elem(&elem) {
+                format!("({})->data[{{idx}}]", addr)
+            } else {
+                format!("&({})->data[{{idx}}]", addr)
+            };
+            return Some((format!("({})->len", addr), item_ty_of(&elem), init));
+        }
+        None
+    }
+
     fn emit_foreach(
         &mut self,
         vars: &[String],
@@ -2079,17 +2958,19 @@ impl<'a> Codegen<'a> {
         if let Some((a_expr, b_expr)) = zip_sides {
             let (a_c, a_ty) = self.materialize_iter_base(a_expr, out)?;
             let (b_c, b_ty) = self.materialize_iter_base(b_expr, out)?;
-            let (a_len, a_get, a_elem) = vec_iter_parts(strip_ref(&a_ty).2)
-                .ok_or_else(|| format!("E0201: zip side {} is not a vec", a_ty))?;
-            let (b_len, b_get, b_elem) = vec_iter_parts(strip_ref(&b_ty).2)
-                .ok_or_else(|| format!("E0201: zip side {} is not a vec", b_ty))?;
             let a_addr = iter_addr(&a_c, &a_ty);
             let b_addr = iter_addr(&b_c, &b_ty);
+            let (a_len_e, a_elem, a_init) = self
+                .iter_side_parts(&a_ty, &a_addr)
+                .ok_or_else(|| format!("E0201: zip side {} is not a vec", a_ty))?;
+            let (b_len_e, b_elem, b_init) = self
+                .iter_side_parts(&b_ty, &b_addr)
+                .ok_or_else(|| format!("E0201: zip side {} is not a vec", b_ty))?;
             let end = self.fresh_tmp("end");
             let ipad = self.pad();
             out.push_str(&format!(
-                "{}int64_t {} = {}({}); {{ int64_t __bl = {}({}); if (__bl < {}) {} = __bl; }}\n",
-                ipad, end, a_len, a_addr, b_len, b_addr, end, end
+                "{}int64_t {} = {}; {{ int64_t __bl = {}; if (__bl < {}) {} = __bl; }}\n",
+                ipad, end, a_len_e, b_len_e, end, end
             ));
             if let Some(t) = &take_c {
                 out.push_str(&format!(
@@ -2104,8 +2985,8 @@ impl<'a> Codegen<'a> {
             if enumerate {
                 item_decls.push(("i64".to_string(), format!("{} - ({})", idx, skip_c)));
             }
-            item_decls.push((a_elem.to_string(), format!("{}({}, {})", a_get, a_addr, idx)));
-            item_decls.push((b_elem.to_string(), format!("{}({}, {})", b_get, b_addr, idx)));
+            item_decls.push((a_elem, a_init.replace("{idx}", &idx)));
+            item_decls.push((b_elem, b_init.replace("{idx}", &idx)));
         } else {
             let (base_c, base_ty) = self.materialize_iter_base(cur, out)?;
             let (_, _, inner_ty) = strip_ref(&base_ty);
@@ -2130,6 +3011,87 @@ impl<'a> Codegen<'a> {
                         item_decls.push(("i64".to_string(), format!("{} - ({})", idx, skip_c)));
                     }
                     item_decls.push((elem.to_string(), format!("{}({}, {})", get_fn, base_addr, idx)));
+                }
+                other if matches!(coll_parts(other), Some(CollKind::Vec(_))) => {
+                    let (len_e, elem, init) =
+                        self.iter_side_parts(inner_ty, &base_addr).unwrap();
+                    let end = self.fresh_tmp("end");
+                    out.push_str(&format!("{}int64_t {} = {};\n", ipad, end, len_e));
+                    if let Some(t) = &take_c {
+                        out.push_str(&format!(
+                            "{}if ({} + {} < {}) {} = {} + {};\n",
+                            ipad, skip_c, t, end, end, skip_c, t
+                        ));
+                    }
+                    loop_head = format!(
+                        "{}for (int64_t {} = {}; {} < {}; {}++) {{\n",
+                        ipad, idx, skip_c, idx, end, idx
+                    );
+                    if enumerate {
+                        item_decls.push(("i64".to_string(), format!("{} - ({})", idx, skip_c)));
+                    }
+                    item_decls.push((elem, init.replace("{idx}", &idx)));
+                }
+                other if matches!(coll_parts(other), Some(CollKind::Map(_, _))) => {
+                    // Snapshot keys (owned Vec<String>/Vec<i64>); values
+                    // are read live per key via the get op.
+                    let (k_ty, v_ty) = match coll_parts(other).unwrap() {
+                        CollKind::Map(k, v) => (k, v),
+                        _ => unreachable!(),
+                    };
+                    self.ensure_type_registered(inner_ty);
+                    let keys_ty = if k_ty == "str" {
+                        "Vec<String>".to_string()
+                    } else {
+                        format!("Vec<{}>", k_ty)
+                    };
+                    self.ensure_type_registered(&keys_ty);
+                    let keys_ct = self.c_type(&keys_ty);
+                    let p = format!("__ail_coll_{}", mangle_type_name(inner_ty));
+                    let keys = self.fresh_tmp("keys");
+                    out.push_str(&format!(
+                        "{}{} {} = {}_keys({});\n",
+                        ipad, keys_ct, keys, p, base_addr
+                    ));
+                    let lf = format!("__ail_live_{}", keys);
+                    out.push_str(&format!("{}bool {} = true;\n", ipad, lf));
+                    if let Some(sc) = self.scopes.last_mut() {
+                        sc.push(OwnedLocal {
+                            c_name: keys.clone(),
+                            live_flag: lf,
+                            ail_ty: keys_ty.clone(),
+                        });
+                    }
+                    let end = self.fresh_tmp("end");
+                    out.push_str(&format!("{}int64_t {} = {}.len;\n", ipad, end, keys));
+                    if let Some(t) = &take_c {
+                        out.push_str(&format!(
+                            "{}if ({} + {} < {}) {} = {} + {};\n",
+                            ipad, skip_c, t, end, end, skip_c, t
+                        ));
+                    }
+                    loop_head = format!(
+                        "{}for (int64_t {} = {}; {} < {}; {}++) {{\n",
+                        ipad, idx, skip_c, idx, end, idx
+                    );
+                    if enumerate {
+                        item_decls.push(("i64".to_string(), format!("{} - ({})", idx, skip_c)));
+                    }
+                    if k_ty == "str" {
+                        item_decls.push((
+                            "str".to_string(),
+                            format!("ail_string_as_str(&{}.data[{}])", keys, idx),
+                        ));
+                    } else {
+                        item_decls.push((
+                            k_ty.clone(),
+                            format!("{}.data[{}]", keys, idx),
+                        ));
+                    }
+                    item_decls.push((
+                        item_ty_of(&v_ty),
+                        format!("\u{1}genmapval:{}:{}", p, base_addr),
+                    ));
                 }
                 "MapI64" => {
                     // Snapshot keys once; values are read live per key.
@@ -2230,12 +3192,17 @@ impl<'a> Codegen<'a> {
         // Bind item vars (unique C names; restore outer bindings after).
         let mut saved: Vec<(String, Option<String>, Option<String>)> = Vec::new();
         let mut key_cv: Option<String> = None;
+        let mut last_cv: Option<String> = None;
         for (i, (var, (ty, init))) in vars.iter().zip(item_decls.iter()).enumerate() {
             let cv = format!("{}_{}", c_var_name(var), self.fresh_tmp("it"));
             let init_c = if let Some(rest) = init.strip_prefix('\u{1}') {
                 if let Some(map_c) = rest.strip_prefix("mapval:") {
                     let k = key_cv.clone().unwrap_or_default();
                     format!("ail_map_i64_get({}, {})", map_c, k)
+                } else if let Some(gm) = rest.strip_prefix("genmapval:") {
+                    let (p, addr) = gm.split_once(':').unwrap_or((gm, ""));
+                    let k = last_cv.clone().unwrap_or_default();
+                    format!("{}_get({}, {}).data.v_Some.f0", p, addr, k)
                 } else if let Some(parts) = rest.strip_prefix("charslice:") {
                     let p: Vec<&str> = parts.split(':').collect();
                     format!("ail_str_slice({}, {}, {} + {})", p[0], p[1], p[1], p[2])
@@ -2248,6 +3215,7 @@ impl<'a> Codegen<'a> {
             if ty == "str" && key_cv.is_none() {
                 key_cv = Some(cv.clone());
             }
+            last_cv = Some(cv.clone());
             let ct = self.c_type(ty);
             out.push_str(&format!("{}{} {} = {};\n", self.pad(), ct, cv, init_c));
             out.push_str(&format!("{}(void){};\n", self.pad(), cv));
@@ -2421,6 +3389,14 @@ impl<'a> Codegen<'a> {
                     }
                     if let Some(lf) = rhs_lf {
                         self.stmts_buf.push(format!("{}{} = false;\n", pad, lf));
+                    }
+                    // Drop old element on v[i] = x (owned element)
+                    if matches!(target_expr, Expr::Index { .. }) {
+                        if let Some(dc) =
+                            self.drop_call_for_type(&lhs_ty, &format!("&{}", lhs_c))
+                        {
+                            self.stmts_buf.push(format!("{}{}\n", pad, dc));
+                        }
                     }
                     // Drop old value if target is an owned local
                     if let Expr::Ident(nm) = target_expr {
@@ -2726,12 +3702,21 @@ impl<'a> Codegen<'a> {
                     let elem_ty = if elem_ty.is_empty() { "i64" } else { elem_ty };
                     return Ok((format!("({}[{}])", oc, ic), elem_ty.to_string()));
                 }
+                if let Some(CollKind::Vec(elem)) = coll_parts(inner) {
+                    self.ensure_type_registered(inner);
+                    let p = format!("__ail_coll_{}", mangle_type_name(inner));
+                    return Ok((
+                        format!("(*{}_get({}, {}))", p, addr_of(&oc, &oty), ic),
+                        elem,
+                    ));
+                }
                 let elem_ty = match inner {
                     "VecF64" => "f64",
                     "VecStr" => "str",
                     _ => "i64",
                 };
-                Ok((format!("{}.data[{}]", oc, ic), elem_ty.to_string()))
+                let acc = if strip_ref(&oty).0 { "->" } else { "." };
+                Ok((format!("{}{}data[{}]", oc, acc, ic), elem_ty.to_string()))
             }
             _ => {
                 let cv = self.var_c_names.get(target).cloned().unwrap_or_else(|| c_var_name(target));
@@ -2959,6 +3944,25 @@ impl<'a> Codegen<'a> {
                     let res = if op == "!=" { format!("(!{})", eq) } else { eq };
                     return Ok((res, "bool".to_string()));
                 }
+                if op == "==" || op == "!=" {
+                    let li = strip_ref(&lty).2.to_string();
+                    let ri = strip_ref(&rty).2.to_string();
+                    let structural = li == ri
+                        && (is_generic_coll(&li)
+                            || matches!(li.as_str(), "VecI64" | "VecF64" | "VecStr" | "MapI64")
+                            || li.starts_with('(')
+                            || split_generic(&li).map_or(false, |(b, _)| {
+                                matches!(b.as_str(), "Option" | "Result")
+                            })
+                            || self.struct_defs.contains_key(split_generic(&li).map(|(b, _)| b).unwrap_or_else(|| li.clone()).as_str())
+                            || self.enum_defs.contains_key(split_generic(&li).map(|(b, _)| b).unwrap_or_else(|| li.clone()).as_str()));
+                    if structural {
+                        self.ensure_type_registered(&li);
+                        let eq = self.eq_expr(&li, &addr_of(&lc, &lty), &addr_of(&rc, &rty));
+                        let res = if op == "!=" { format!("(!{})", eq) } else { eq };
+                        return Ok((res, "bool".to_string()));
+                    }
+                }
                 if is_tensor_ty(&lty) && is_tensor_ty(&rty) {
                     let f = match op.as_str() {
                         "+" => Some("ail_tensor_add"),
@@ -3005,8 +4009,29 @@ impl<'a> Codegen<'a> {
             }
             Expr::Index { object, index } => {
                 let (oc, oty) = self.emit_expr(object, None)?;
-                let (ic, _) = self.emit_expr(index, Some("i64"))?;
                 let (_, _, inner) = strip_ref(&oty);
+                if let Some(kind) = coll_parts(inner) {
+                    self.ensure_type_registered(inner);
+                    let p = format!("__ail_coll_{}", mangle_type_name(inner));
+                    return match kind {
+                        CollKind::Vec(elem) => {
+                            let (ic, _) = self.emit_expr(index, Some("i64"))?;
+                            Ok((
+                                format!("{}_get({}, {})", p, addr_of(&oc, &oty), ic),
+                                format!("&{}", elem),
+                            ))
+                        }
+                        CollKind::Map(k, v) => {
+                            let (kc, kt) = self.emit_expr(index, Some(&k))?;
+                            let kc = self.coerce_str_arg(kc, &kt, &k);
+                            Ok((
+                                format!("{}_get({}, {})", p, addr_of(&oc, &oty), kc),
+                                format!("Option<&{}>", v),
+                            ))
+                        }
+                    };
+                }
+                let (ic, _) = self.emit_expr(index, Some("i64"))?;
                 match inner {
                     "VecI64" => Ok((format!("ail_vec_i64_get({}, {})", addr_of(&oc, &oty), ic), "i64".to_string())),
                     "VecF64" => Ok((format!("ail_vec_f64_get({}, {})", addr_of(&oc, &oty), ic), "f64".to_string())),
@@ -3103,7 +4128,17 @@ impl<'a> Codegen<'a> {
                 Ok((tmp, target_ty))
             }
             Expr::ArrayLit(elems) => {
+                let expected_vec = expected_ty.and_then(|t| match coll_parts(t) {
+                    Some(CollKind::Vec(e)) => Some((t.to_string(), e)),
+                    _ => None,
+                });
                 if elems.is_empty() {
+                    if let Some((vty, _)) = expected_vec {
+                        self.ensure_type_registered(&vty);
+                        let init = format!("__ail_coll_{}_new()", mangle_type_name(&vty));
+                        let tmp = self.register_owned_tmp(&vty, init);
+                        return Ok((tmp, vty));
+                    }
                     let ty = expected_ty.unwrap_or("VecI64");
                     let init = match ty {
                         "VecF64" => "ail_vec_f64_new()".to_string(),
@@ -3118,14 +4153,32 @@ impl<'a> Codegen<'a> {
                     let tmp = self.register_owned_tmp(vty, init);
                     return Ok((tmp, vty.to_string()));
                 }
+                let hint = expected_vec.as_ref().map(|(_, e)| e.clone());
                 let mut lowered = Vec::new();
                 let mut elem_ty = String::new();
                 for el in elems {
-                    let (ec, et) = self.emit_expr(el, None)?;
+                    let (ec, et) = self.emit_expr(el, hint.as_deref())?;
                     if elem_ty.is_empty() {
-                        elem_ty = et;
+                        elem_ty = et.clone();
                     }
-                    lowered.push(ec);
+                    lowered.push((ec, et));
+                }
+                let generic = expected_vec.is_some()
+                    || !matches!(elem_ty.as_str(), "i64" | "f64" | "f32" | "str");
+                if generic {
+                    let elem = hint.unwrap_or_else(|| elem_ty.clone());
+                    let vty = format!("Vec<{}>", elem);
+                    self.ensure_type_registered(&vty);
+                    let p = format!("__ail_coll_{}", mangle_type_name(&vty));
+                    let tmp = self.register_owned_tmp(&vty, format!("{}_new()", p));
+                    let pad = self.pad();
+                    for (i, (ec, et)) in lowered.into_iter().enumerate() {
+                        let ec = self.coerce_str_arg(ec, &et, &elem);
+                        self.consume_owned(&elems[i], &ec, &et);
+                        self.stmts_buf
+                            .push(format!("{}{}_push(&{}, {});\n", pad, p, tmp, ec));
+                    }
+                    return Ok((tmp, vty));
                 }
                 let (vty, init_fn, push_fn) = match elem_ty.as_str() {
                     "f64" | "f32" => ("VecF64", "ail_vec_f64_new()", "ail_vec_f64_push"),
@@ -3134,7 +4187,7 @@ impl<'a> Codegen<'a> {
                 };
                 let tmp = self.register_owned_tmp(vty, init_fn.to_string());
                 let pad = self.pad();
-                for ec in lowered {
+                for (ec, _) in lowered {
                     self.stmts_buf.push(format!("{}{}(&{}, {});\n", pad, push_fn, tmp, ec));
                 }
                 Ok((tmp, vty.to_string()))
@@ -3466,6 +4519,11 @@ impl<'a> Codegen<'a> {
         self.stmts_buf
             .push(format!("{}{} {} = {};\n", pad, scrut_c_ty, scrut_tmp, sc));
         self.stmts_buf.push(format!("{}(void){};\n", pad, scrut_tmp));
+        // Matching moves an owned scrutinee: bindings take ownership
+        // of payloads, unbound payloads drop in the arm.
+        if self.is_owned_type(&sty) {
+            self.consume_owned(scrutinee, &sc, &sty);
+        }
 
         let (_, _, inner_sty) = strip_ref(&sty);
         let c_enum = mangle_type_name(inner_sty);
@@ -3526,8 +4584,23 @@ impl<'a> Codegen<'a> {
                     let cv = format!("{}_{}", c_var_name(b), idx);
                     arm_out.push_str(&format!("{}{} {} = {};\n", self.pad(), scrut_c_ty, cv, scrut_tmp));
                     arm_out.push_str(&format!("{}(void){};\n", self.pad(), cv));
+                    if self.is_owned_type(&sty) {
+                        let lf = format!("__ail_live_{}", cv);
+                        arm_out.push_str(&format!("{}bool {} = true;\n", self.pad(), lf));
+                        if let Some(sc) = self.scopes.last_mut() {
+                            sc.push(OwnedLocal {
+                                c_name: cv.clone(),
+                                live_flag: lf,
+                                ail_ty: sty.clone(),
+                            });
+                        }
+                    }
                     self.var_types.insert(b.clone(), sty.clone());
                     self.var_c_names.insert(b.clone(), cv);
+                } else if self.is_owned_type(&sty) {
+                    if let Some(dc) = self.drop_call_for_type(&sty, &format!("&{}", scrut_tmp)) {
+                        arm_out.push_str(&format!("{}{}\n", self.pad(), dc));
+                    }
                 }
             } else if let (Some(ref vn), Some(ref me)) = (&pat.variant_name, &mono_enum) {
                 if !me.is_c_like {
@@ -3537,12 +4610,20 @@ impl<'a> Codegen<'a> {
                         .find(|(n, _)| n == vn)
                         .map(|(_, ps)| ps.clone())
                         .unwrap_or_default();
-                    for (bi, b) in pat.bindings.iter().enumerate() {
+                    for (bi, bty) in pts.iter().enumerate() {
+                        let b = pat.bindings.get(bi).map(|s| s.as_str()).unwrap_or("_");
                         if b == "_" {
+                            if self.is_owned_type(bty) {
+                                if let Some(dc) = self.drop_call_for_type(
+                                    bty,
+                                    &format!("&{}.data.v_{}.f{}", scrut_tmp, vn, bi),
+                                ) {
+                                    arm_out.push_str(&format!("{}{}\n", self.pad(), dc));
+                                }
+                            }
                             continue;
                         }
-                        let bty = pts.get(bi).cloned().unwrap_or_else(|| "i64".to_string());
-                        let bct = self.c_type(&bty);
+                        let bct = self.c_type(bty);
                         let cv = format!("{}_{}_{}", c_var_name(b), idx, bi);
                         arm_out.push_str(&format!(
                             "{}{} {} = {}.data.v_{}.f{};\n",
@@ -3554,8 +4635,19 @@ impl<'a> Codegen<'a> {
                             bi
                         ));
                         arm_out.push_str(&format!("{}(void){};\n", self.pad(), cv));
-                        self.var_types.insert(b.clone(), bty);
-                        self.var_c_names.insert(b.clone(), cv);
+                        if self.is_owned_type(bty) {
+                            let lf = format!("__ail_live_{}", cv);
+                            arm_out.push_str(&format!("{}bool {} = true;\n", self.pad(), lf));
+                            if let Some(sc) = self.scopes.last_mut() {
+                                sc.push(OwnedLocal {
+                                    c_name: cv.clone(),
+                                    live_flag: lf,
+                                    ail_ty: bty.clone(),
+                                });
+                            }
+                        }
+                        self.var_types.insert(b.to_string(), bty.clone());
+                        self.var_c_names.insert(b.to_string(), cv);
                     }
                 }
             }
@@ -3570,9 +4662,13 @@ impl<'a> Codegen<'a> {
                         self.flush_hoisted(&mut arm_out);
                         if ety != "void" && !ec.is_empty() {
                             if inferred_res_ty.is_none() {
-                                inferred_res_ty = Some(ety);
+                                inferred_res_ty = Some(ety.clone());
                             }
                             arm_out.push_str(&format!("{}{} = {};\n", self.pad(), res_tmp, ec));
+                            if self.is_owned_type(&ety) {
+                                self.consume_owned(e, &ec, &ety);
+                                self.flush_hoisted(&mut arm_out);
+                            }
                         }
                         continue;
                     }
@@ -3627,6 +4723,30 @@ impl<'a> Codegen<'a> {
     ) -> Result<(String, String), String> {
         // Path call: `Enum::Variant(args)` or `Type::method(args)`
         if let Expr::Path(segs) = callee {
+            if segs.len() == 2 && segs[1] == "new" && (segs[0] == "Vec" || segs[0] == "HashMap") {
+                let want = segs[0].clone();
+                let ty = expected_ty
+                    .map(|t| self.resolve_ty(t))
+                    .filter(|t| {
+                        coll_parts(t).map_or(false, |k| match (&want[..], &k) {
+                            ("Vec", CollKind::Vec(_)) => true,
+                            ("HashMap", CollKind::Map(_, _)) => true,
+                            _ => false,
+                        })
+                    })
+                    .ok_or_else(|| {
+                        format!(
+                            "E0201: {}::new() needs a type annotation, e.g. let mut v: {} = {}::new();",
+                            want,
+                            if want == "Vec" { "Vec<T>" } else { "HashMap<K, V>" },
+                            want
+                        )
+                    })?;
+                self.ensure_type_registered(&ty);
+                let call = format!("__ail_coll_{}_new()", mangle_type_name(&ty));
+                let tmp = self.register_owned_tmp(&ty, call);
+                return Ok((tmp, ty));
+            }
             if segs.len() == 2 {
                 let en = &segs[0];
                 let vn = &segs[1];
@@ -4213,6 +5333,14 @@ impl<'a> Codegen<'a> {
 
     // ── Method Calls & HOF Combinators ──────────────────────────────────
 
+    fn coerce_str_arg(&self, c: String, ty: &str, expected: &str) -> String {
+        if expected == "str" && strip_ref(ty).2 == "String" {
+            format!("ail_string_as_str({})", addr_of(&c, ty))
+        } else {
+            c
+        }
+    }
+
     fn emit_method_call(
         &mut self,
         receiver: &Expr,
@@ -4227,6 +5355,168 @@ impl<'a> Codegen<'a> {
         // HOF combinators on VecI64 / VecF64: .map(), .filter(), .fold()
         if (inner == "VecI64" || inner == "VecF64") && matches!(method, "map" | "filter" | "fold") {
             return self.emit_vec_hof(&rc, is_ref, inner, method, args);
+        }
+
+        // Generic Vec<T> / HashMap<K, V> methods (Phase 3 slice 2)
+        if let Some(kind) = coll_parts(inner) {
+            self.ensure_type_registered(inner);
+            let p = format!("__ail_coll_{}", mangle_type_name(inner));
+            let acc = if is_ref { "->" } else { "." };
+            match &kind {
+                CollKind::Vec(elem) => {
+                    if matches!(method, "map" | "filter" | "fold") {
+                        return self.emit_generic_vec_hof(&rc, is_ref, inner, elem, method, args, expected_ty);
+                    }
+                    let (call, ret): (String, String) = match method {
+                        "len" => (format!("{}{}len", rc, acc), "i64".to_string()),
+                        "is_empty" => (format!("({}{}len == 0)", rc, acc), "bool".to_string()),
+                        "push" => {
+                            let (a0, at0) = self.emit_expr(&args[0], Some(elem))?;
+                            let a0 = self.coerce_str_arg(a0, &at0, elem);
+                            self.consume_owned(&args[0], &a0, &at0);
+                            (format!("{}_push({}, {})", p, rptr, a0), "void".to_string())
+                        }
+                        "get" => {
+                            let (a0, _) = self.emit_expr(&args[0], Some("i64"))?;
+                            (
+                                format!("{}_get({}, {})", p, rptr, a0),
+                                format!("&{}", elem),
+                            )
+                        }
+                        "pop" => {
+                            self.ensure_type_registered(&format!("Option<{}>", elem));
+                            (
+                                format!("{}_pop({})", p, rptr),
+                                format!("Option<{}>", elem),
+                            )
+                        }
+                        "set" => {
+                            let (a0, _) = self.emit_expr(&args[0], Some("i64"))?;
+                            let (a1, at1) = self.emit_expr(&args[1], Some(elem))?;
+                            let a1 = self.coerce_str_arg(a1, &at1, elem);
+                            self.consume_owned(&args[1], &a1, &at1);
+                            (format!("{}_set({}, {}, {})", p, rptr, a0, a1), "void".to_string())
+                        }
+                        "clear" => (format!("{}_clear({})", p, rptr), "void".to_string()),
+                        "sort" => (format!("{}_sort({})", p, rptr), "void".to_string()),
+                        "contains" => {
+                            // Accept &T or T (auto-ref, materializing
+                            // temporaries so &literal works).
+                            let arg = &args[0];
+                            let inner_arg = match arg {
+                                Expr::Unary { op, operand } if op == "&" || op == "&mut" => {
+                                    operand.as_ref()
+                                }
+                                other => other,
+                            };
+                            let (a0, at0) = self.emit_expr(inner_arg, Some(elem))?;
+                            let aptr = if strip_ref(&at0).0 {
+                                a0
+                            } else if matches!(inner_arg, Expr::Ident(_)) {
+                                format!("&{}", a0)
+                            } else {
+                                let tmp = self.fresh_tmp("needle");
+                                let ct = self.c_type(elem);
+                                let pad = self.pad();
+                                self.stmts_buf
+                                    .push(format!("{}{} {} = {};\n", pad, ct, tmp, a0));
+                                self.consume_owned(inner_arg, &a0, &at0);
+                                if self.is_owned_type(elem) {
+                                    // Temporary needle: drop at scope exit.
+                                    let lf = format!("__ail_live_{}", tmp);
+                                    self.stmts_buf
+                                        .push(format!("{}bool {} = true;\n", pad, lf));
+                                    if let Some(sc) = self.scopes.last_mut() {
+                                        sc.push(OwnedLocal {
+                                            c_name: tmp.clone(),
+                                            live_flag: lf,
+                                            ail_ty: elem.clone(),
+                                        });
+                                    }
+                                }
+                                format!("&{}", tmp)
+                            };
+                            (format!("{}_contains({}, {})", p, rptr, aptr), "bool".to_string())
+                        }
+                        "clone" => {
+                            // Validate cloneability now (E0205 backstop).
+                            let _ = self.clone_expr(elem, "p")?;
+                            (format!("{}_clone({})", p, rptr), inner.to_string())
+                        }
+                        _ => {
+                            return Err(format!(
+                                "E0202: unknown method {} on {}",
+                                method, inner
+                            ))
+                        }
+                    };
+                    if self.is_owned_type(&ret) {
+                        let tmp = self.register_owned_tmp(&ret, call);
+                        return Ok((tmp, ret));
+                    }
+                    return Ok((call, ret));
+                }
+                CollKind::Map(k, v) => {
+                    let (call, ret): (String, String) = match method {
+                        "len" => (format!("{}{}len", rc, acc), "i64".to_string()),
+                        "is_empty" => (format!("({}{}len == 0)", rc, acc), "bool".to_string()),
+                        "insert" | "set" => {
+                            let (kc, kt) = self.emit_expr(&args[0], Some(k))?;
+                            let kc = self.coerce_str_arg(kc, &kt, k);
+                            let (vc, vt) = self.emit_expr(&args[1], Some(v))?;
+                            self.consume_owned(&args[1], &vc, &vt);
+                            (
+                                format!("{}_insert({}, {}, {})", p, rptr, kc, vc),
+                                "bool".to_string(),
+                            )
+                        }
+                        "get" => {
+                            let (kc, kt) = self.emit_expr(&args[0], Some(k))?;
+                            let kc = self.coerce_str_arg(kc, &kt, k);
+                            self.ensure_type_registered(&format!("Option<&{}>", v));
+                            (
+                                format!("{}_get({}, {})", p, rptr, kc),
+                                format!("Option<&{}>", v),
+                            )
+                        }
+                        "has" => {
+                            let (kc, kt) = self.emit_expr(&args[0], Some(k))?;
+                            let kc = self.coerce_str_arg(kc, &kt, k);
+                            (format!("{}_has({}, {})", p, rptr, kc), "bool".to_string())
+                        }
+                        "del" => {
+                            let (kc, kt) = self.emit_expr(&args[0], Some(k))?;
+                            let kc = self.coerce_str_arg(kc, &kt, k);
+                            (format!("{}_del({}, {})", p, rptr, kc), "bool".to_string())
+                        }
+                        "clear" => (format!("{}_clear({})", p, rptr), "void".to_string()),
+                        "keys" => {
+                            let keys_ty = if k == "str" {
+                                "Vec<String>".to_string()
+                            } else {
+                                format!("Vec<{}>", k)
+                            };
+                            self.ensure_type_registered(&keys_ty);
+                            (format!("{}_keys({})", p, rptr), keys_ty)
+                        }
+                        "clone" => {
+                            let _ = self.clone_expr(v, "p")?;
+                            (format!("{}_clone({})", p, rptr), inner.to_string())
+                        }
+                        _ => {
+                            return Err(format!(
+                                "E0202: unknown method {} on {}",
+                                method, inner
+                            ))
+                        }
+                    };
+                    if self.is_owned_type(&ret) {
+                        let tmp = self.register_owned_tmp(&ret, call);
+                        return Ok((tmp, ret));
+                    }
+                    return Ok((call, ret));
+                }
+            }
         }
 
         // Builtin methods on Tensor (v2 slice 5: previously fell through
@@ -4534,6 +5824,149 @@ impl<'a> Codegen<'a> {
 
         let _ = expected_ty;
         Ok(("0".to_string(), "i64".to_string()))
+    }
+
+    /// map/filter/fold on Vec<T>: closure receives T for Copy elements,
+    /// &T for owned elements. map returns Vec<U>; filter clones kept
+    /// elements; fold threads the accumulator by value.
+    fn emit_generic_vec_hof(
+        &mut self,
+        rc: &str,
+        is_ref: bool,
+        vec_ty: &str,
+        elem: &str,
+        method: &str,
+        args: &[Expr],
+        expected_ty: Option<&str>,
+    ) -> Result<(String, String), String> {
+        let acc = if is_ref { "->" } else { "." };
+        let pad = self.pad();
+        let idx_v = self.fresh_tmp("i");
+        let item_hint = item_ty_of(elem);
+        let item_arg = if is_copy_elem(elem) {
+            format!("{}{}data[{}]", rc, acc, idx_v)
+        } else {
+            format!("&{}{}data[{}]", rc, acc, idx_v)
+        };
+        let env_setup = |cg: &mut Self, cl: &ClosureInfo| -> String {
+            let env_v = cg.fresh_tmp("envvar");
+            cg.stmts_buf
+                .push(format!("{}{} {} = {{0}};\n", pad, cl.env_struct, env_v));
+            for (cn, _) in &cl.captures {
+                let cv = cg
+                    .var_c_names
+                    .get(cn)
+                    .cloned()
+                    .unwrap_or_else(|| c_var_name(cn));
+                cg.stmts_buf
+                    .push(format!("{}{}.{} = {};\n", pad, env_v, c_var_name(cn), cv));
+            }
+            env_v
+        };
+        match method {
+            "map" => {
+                // Closure return type is inferred from its body when no
+                // annotation: lower with elem hint, read cl.ret_ty.
+                let ret_hint = expected_ty
+                    .and_then(|t| coll_parts(t))
+                    .and_then(|k| match k {
+                        CollKind::Vec(e) => Some(e),
+                        _ => None,
+                    })
+                    .or_else(|| match &args[0] {
+                        Expr::Closure { body, .. } => match body.last() {
+                            Some(Stmt::Expr(e)) => {
+                                let (known, t) = self.peek_expr_type(e);
+                                if known { Some(t) } else { None }
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    });
+                let cid = self.lower_closure(
+                    &args[0],
+                    Some(vec![item_hint.clone()]),
+                    ret_hint,
+                )?;
+                let cl = self.closures[cid - 1].clone();
+                let out_elem = cl.ret_ty.clone();
+                let out_ty = format!("Vec<{}>", out_elem);
+                self.ensure_type_registered(&out_ty);
+                let out_p = format!("__ail_coll_{}", mangle_type_name(&out_ty));
+                let env_v = env_setup(self, &cl);
+                let out_v = self.register_owned_tmp(&out_ty, format!("{}_new()", out_p));
+                self.stmts_buf.push(format!(
+                    "{}for (int64_t {} = 0; {} < {}{}len; {}++) {{\n",
+                    pad, idx_v, idx_v, rc, acc, idx_v
+                ));
+                self.stmts_buf.push(format!(
+                    "{}    {}_push(&{}, {}(&{}, {}));\n",
+                    pad, out_p, out_v, cl.fn_name, env_v, item_arg
+                ));
+                self.stmts_buf.push(format!("{}}}\n", pad));
+                Ok((out_v, out_ty))
+            }
+            "filter" => {
+                let cid = self.lower_closure(
+                    &args[0],
+                    Some(vec![item_hint.clone()]),
+                    Some("bool".to_string()),
+                )?;
+                let cl = self.closures[cid - 1].clone();
+                let env_v = env_setup(self, &cl);
+                let p = format!("__ail_coll_{}", mangle_type_name(vec_ty));
+                let clone_elem = self.clone_expr(elem, &format!("&{}{}data[{}]", rc, acc, idx_v))?;
+                let out_v = self.register_owned_tmp(vec_ty, format!("{}_new()", p));
+                self.stmts_buf.push(format!(
+                    "{}for (int64_t {} = 0; {} < {}{}len; {}++) {{\n",
+                    pad, idx_v, idx_v, rc, acc, idx_v
+                ));
+                self.stmts_buf.push(format!(
+                    "{}    if ({}(&{}, {})) {{ {}_push(&{}, {}); }}\n",
+                    pad, cl.fn_name, env_v, item_arg, p, out_v, clone_elem
+                ));
+                self.stmts_buf.push(format!("{}}}\n", pad));
+                Ok((out_v, vec_ty.to_string()))
+            }
+            "fold" => {
+                let (init_c, acc_ty) = self.emit_expr(&args[0], None)?;
+                let cid = self.lower_closure(
+                    &args[1],
+                    Some(vec![acc_ty.clone(), item_hint.clone()]),
+                    Some(acc_ty.clone()),
+                )?;
+                let cl = self.closures[cid - 1].clone();
+                let env_v = env_setup(self, &cl);
+                let acc_v = self.fresh_tmp("acc");
+                let acc_ct = self.c_type(&acc_ty);
+                self.stmts_buf
+                    .push(format!("{}{} {} = {};\n", pad, acc_ct, acc_v, init_c));
+                if self.is_owned_type(&acc_ty) {
+                    self.consume_owned(&args[0], &init_c, &acc_ty);
+                    let lf = format!("__ail_live_{}", acc_v);
+                    self.stmts_buf
+                        .push(format!("{}bool {} = true;\n", pad, lf));
+                    if let Some(sc) = self.scopes.last_mut() {
+                        sc.push(OwnedLocal {
+                            c_name: acc_v.clone(),
+                            live_flag: lf,
+                            ail_ty: acc_ty.clone(),
+                        });
+                    }
+                }
+                self.stmts_buf.push(format!(
+                    "{}for (int64_t {} = 0; {} < {}{}len; {}++) {{\n",
+                    pad, idx_v, idx_v, rc, acc, idx_v
+                ));
+                self.stmts_buf.push(format!(
+                    "{}    {} = {}(&{}, {}, {});\n",
+                    pad, acc_v, cl.fn_name, env_v, acc_v, item_arg
+                ));
+                self.stmts_buf.push(format!("{}}}\n", pad));
+                Ok((acc_v, acc_ty))
+            }
+            _ => Err(format!("E0202: unknown method {} on {}", method, vec_ty)),
+        }
     }
 
     fn emit_vec_hof(

@@ -91,6 +91,11 @@ impl Ty {
     }
 
     pub fn is_non_copy(&self) -> bool {
+        if let Ty::Struct(n, _) = self {
+            if n == "Vec" || n == "HashMap" {
+                return true;
+            }
+        }
         matches!(
             self,
             Ty::OwnedString
@@ -103,6 +108,25 @@ impl Ty {
                 | Ty::Mutex
                 | Ty::Channel
         )
+    }
+
+    /// Generic collection views: `Vec<T>` / `HashMap<K, V>` are carried
+    /// as `Struct(name, args)` so substitution/unification/compat work.
+    pub fn vec_elem(&self) -> Option<Ty> {
+        if let Ty::Struct(n, a) = self {
+            if n == "Vec" && a.len() == 1 {
+                return Some(a[0].clone());
+            }
+        }
+        None
+    }
+    pub fn map_kv(&self) -> Option<(Ty, Ty)> {
+        if let Ty::Struct(n, a) = self {
+            if n == "HashMap" && a.len() == 2 {
+                return Some((a[0].clone(), a[1].clone()));
+            }
+        }
+        None
     }
 
     pub fn substitute(&self, env: &HashMap<String, Ty>) -> Ty {
@@ -252,6 +276,8 @@ fn parse_ty(
         "str" => Ty::Str,
         "String" => Ty::OwnedString,
         "void" | "()" | "" => Ty::Void,
+        "Vec" => Ty::Struct("Vec".to_string(), generic_args),
+        "HashMap" => Ty::Struct("HashMap".to_string(), generic_args),
         "VecI64" => Ty::VecI64,
         "VecF64" => Ty::VecF64,
         "VecStr" => Ty::VecStr,
@@ -930,7 +956,7 @@ impl<'a> TypeChecker<'a> {
             "i64", "i32", "i16", "i8", "u64", "u32", "u16", "u8", "isize", "usize",
             "f64", "f32", "bool", "str", "String", "char", "void", "Self", "any",
             "Tensor", "VecI64", "VecF64", "VecStr", "MapI64", "Tape", "MutexI64",
-            "ChannelI64", "Option", "Result", "Vec", "Map", "Box", "Arena",
+            "ChannelI64", "Option", "Result", "Vec", "HashMap", "Map", "Box", "Arena",
             "Counter", "FileHandle", "TcpStream", "TcpListener", "HttpServer",
             "HttpRequest", "WsServer", "WsConn", "Process", "TaskGroup", "Rng",
         ];
@@ -948,6 +974,36 @@ impl<'a> TypeChecker<'a> {
                 "declare type or fix name",
             );
             return;
+        }
+        if base == "Vec" || base == "HashMap" {
+            let parts: Vec<String> = match &args {
+                Some(a) => split_top_level_commas(a),
+                None => Vec::new(),
+            };
+            let want = if base == "Vec" { 1 } else { 2 };
+            if parts.len() != want {
+                self.err("E0201", line, col,
+                    format!("{} expects {} type argument(s), got {}", base, want, parts.len()),
+                    if base == "Vec" { "write Vec<T>" } else { "write HashMap<K, V>" });
+            } else {
+                if base == "HashMap" {
+                    let k = parts[0].trim();
+                    if !matches!(k, "str" | "i64" | "i32" | "u64" | "usize" | "isize") {
+                        self.err("E0201", line, col,
+                            format!("HashMap key must be str or i64, got {}", k),
+                            "use HashMap<str, V> or HashMap<i64, V>");
+                    }
+                }
+                for part in &parts {
+                    let pb = part.trim().split('<').next().unwrap_or("").trim();
+                    let pb = pb.trim_start_matches('&').trim();
+                    if matches!(pb, "Tensor" | "Arena" | "Tape" | "MutexI64" | "ChannelI64" | "void" | "fn") {
+                        self.err("E0201", line, col,
+                            format!("{} element type {} is not supported", base, part.trim()),
+                            "use scalar, String, struct, enum, Vec, or HashMap elements");
+                    }
+                }
+            }
         }
         if let Some(args) = args {
             if base != "Tensor" {
@@ -1070,6 +1126,48 @@ impl<'a> TypeChecker<'a> {
         Ty::Fn(resolved_params, Box::new(final_ret))
     }
 
+    /// Can values of this type be deep-cloned by generated code?
+    /// Scalars/str copy; String and builtin/generic collections clone
+    /// recursively; structs/enums need a `clone` method (@derive(Clone)
+    /// or hand-written), except C-like enums which copy.
+    fn cloneable(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::OwnedString
+            | Ty::VecI64 | Ty::VecF64 | Ty::VecStr | Ty::MapI64 | Ty::Any
+            | Ty::TypeParam(_) => true,
+            Ty::Struct(n, a) if n == "Vec" => a.first().map_or(false, |e| self.cloneable(e)),
+            Ty::Struct(n, a) if n == "HashMap" => {
+                a.get(1).map_or(false, |v| self.cloneable(v))
+            }
+            Ty::Struct(n, _) => self.method_sigs.contains_key(&(n.clone(), "clone".to_string())),
+            Ty::Enum(n, a) => {
+                if self.c_like_enums.contains(n) {
+                    true
+                } else if n == "Option" || n == "Result" {
+                    a.iter().all(|e| self.cloneable(e))
+                } else {
+                    self.method_sigs.contains_key(&(n.clone(), "clone".to_string()))
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn check_arg_ty(&mut self, expected: &Ty, arg: &Expr, what: &str, line: usize, col: usize) -> Ty {
+        let at = self.infer_expr(arg, line, col);
+        // `&T` where T expected (contains(&x)) and String where str
+        // expected are accepted spellings.
+        let ok = expected.compat_with(&at, &self.c_like_enums)
+            || matches!(at, Ty::Any)
+            || (matches!(expected, Ty::Str) && matches!(at, Ty::OwnedString));
+        if !ok {
+            self.err("E0201", line, col,
+                format!("{} expected {}, got {}", what, expected.label(), at.label()),
+                "fix element type");
+        }
+        at
+    }
+
     fn infer_expr(&mut self, e: &Expr, line: usize, col: usize) -> Ty {
         match e {
             Expr::Int(_) => Ty::Int,
@@ -1185,6 +1283,7 @@ impl<'a> TypeChecker<'a> {
                             Ty::VecI64 => Ty::Int,
                             Ty::VecF64 => Ty::Float,
                             Ty::VecStr => Ty::Str,
+                            ref t if t.vec_elem().is_some() => t.vec_elem().unwrap(),
                             _ => Ty::Any,
                         };
                         if fname == "vec_fold" && args.len() == 3 {
@@ -1312,6 +1411,142 @@ impl<'a> TypeChecker<'a> {
             }
             Expr::MethodCall { receiver, method, args } => {
                 let rty = self.infer_expr(receiver, line, col);
+                // Generic Vec<T> / HashMap<K, V> methods (Phase 3 slice 2).
+                // get yields &T / Option<&V> (ref-erased in Ty, as with
+                // &T params); pop moves out as Option<T>.
+                if let Some(elem) = rty.vec_elem() {
+                    match method.as_str() {
+                        "len" => return Ty::Int,
+                        "is_empty" => return Ty::Bool,
+                        "push" if args.len() == 1 => {
+                            self.check_arg_ty(&elem, &args[0], "Vec push", line, col);
+                            return Ty::Void;
+                        }
+                        "set" if args.len() == 2 => {
+                            self.check_arg_ty(&Ty::Int, &args[0], "Vec set index", line, col);
+                            self.check_arg_ty(&elem, &args[1], "Vec set", line, col);
+                            return Ty::Void;
+                        }
+                        "get" if args.len() == 1 => {
+                            self.check_arg_ty(&Ty::Int, &args[0], "Vec get index", line, col);
+                            return elem;
+                        }
+                        "pop" if args.is_empty() => {
+                            return Ty::Enum("Option".to_string(), vec![elem]);
+                        }
+                        "clear" | "sort" if args.is_empty() => {
+                            if method == "sort"
+                                && !matches!(elem, Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::OwnedString)
+                            {
+                                self.err("E0201", line, col,
+                                    format!("Vec<{}> sort needs scalar/str/String elements", elem.label()),
+                                    "sort by key manually");
+                            }
+                            return Ty::Void;
+                        }
+                        "contains" if args.len() == 1 => {
+                            self.check_arg_ty(&elem, &args[0], "Vec contains", line, col);
+                            return Ty::Bool;
+                        }
+                        "clone" if args.is_empty() => {
+                            if !self.cloneable(&elem) {
+                                self.err("E0205", line, col,
+                                    format!("Vec<{}> clone needs {}: Clone", elem.label(), elem.label()),
+                                    "add @derive(Clone)");
+                            }
+                            return rty;
+                        }
+                        "map" if args.len() == 1 => {
+                            let cty = if let Expr::Closure { param_types, return_type, body, line: cll, col: clc, .. } = &args[0] {
+                                self.check_closure_expr(param_types, return_type, body, Some(&[elem.clone()]), *cll, *clc)
+                            } else {
+                                self.infer_expr(&args[0], line, col)
+                            };
+                            let out_elem = match cty {
+                                Ty::Fn(_, ref r) => (**r).clone(),
+                                _ => Ty::Any,
+                            };
+                            return Ty::Struct("Vec".to_string(), vec![out_elem]);
+                        }
+                        "filter" if args.len() == 1 => {
+                            let cty = if let Expr::Closure { param_types, return_type, body, line: cll, col: clc, .. } = &args[0] {
+                                self.check_closure_expr(param_types, return_type, body, Some(&[elem.clone()]), *cll, *clc)
+                            } else {
+                                self.infer_expr(&args[0], line, col)
+                            };
+                            if let Ty::Fn(_, ref crt) = cty {
+                                if !crt.compat_with(&Ty::Bool, &self.c_like_enums) {
+                                    self.err("E0201", line, col,
+                                        format!("filter closure must return bool, got {}", crt.label()),
+                                        "return bool");
+                                }
+                            }
+                            if !self.cloneable(&elem) {
+                                self.err("E0205", line, col,
+                                    format!("Vec<{}> filter clones kept elements, needs Clone", elem.label()),
+                                    "add @derive(Clone)");
+                            }
+                            return rty;
+                        }
+                        "fold" if args.len() == 2 => {
+                            let acc_ty = self.infer_expr(&args[0], line, col);
+                            if let Expr::Closure { param_types, return_type, body, line: cll, col: clc, .. } = &args[1] {
+                                self.check_closure_expr(param_types, return_type, body, Some(&[acc_ty.clone(), elem.clone()]), *cll, *clc);
+                            } else {
+                                self.infer_expr(&args[1], line, col);
+                            }
+                            return acc_ty;
+                        }
+                        _ => {
+                            for a in args { self.infer_expr(a, line, col); }
+                            self.err("E0202", line, col,
+                                format!("unknown method {} on {}", method, rty.label()),
+                                "use len/push/pop/get/set/clear/clone/contains/sort/map/filter/fold");
+                            return Ty::Any;
+                        }
+                    }
+                }
+                if let Some((kty, vty)) = rty.map_kv() {
+                    match method.as_str() {
+                        "len" => return Ty::Int,
+                        "is_empty" => return Ty::Bool,
+                        "insert" | "set" if args.len() == 2 => {
+                            self.check_arg_ty(&kty, &args[0], "HashMap key", line, col);
+                            self.check_arg_ty(&vty, &args[1], "HashMap value", line, col);
+                            return Ty::Bool;
+                        }
+                        "get" if args.len() == 1 => {
+                            self.check_arg_ty(&kty, &args[0], "HashMap key", line, col);
+                            return Ty::Enum("Option".to_string(), vec![vty]);
+                        }
+                        "has" | "del" if args.len() == 1 => {
+                            self.check_arg_ty(&kty, &args[0], "HashMap key", line, col);
+                            return Ty::Bool;
+                        }
+                        "keys" if args.is_empty() => {
+                            // Owned snapshot: str keys become String so
+                            // they cannot dangle after map mutation.
+                            let kt = if kty == Ty::Str { Ty::OwnedString } else { kty };
+                            return Ty::Struct("Vec".to_string(), vec![kt]);
+                        }
+                        "clear" if args.is_empty() => return Ty::Void,
+                        "clone" if args.is_empty() => {
+                            if !self.cloneable(&vty) {
+                                self.err("E0205", line, col,
+                                    format!("HashMap clone needs {}: Clone", vty.label()),
+                                    "add @derive(Clone)");
+                            }
+                            return rty;
+                        }
+                        _ => {
+                            for a in args { self.infer_expr(a, line, col); }
+                            self.err("E0202", line, col,
+                                format!("unknown method {} on {}", method, rty.label()),
+                                "use len/insert/set/get/has/del/keys/clear/clone");
+                            return Ty::Any;
+                        }
+                    }
+                }
                 // Contextual closure parameter inference for `.map` / `.filter` / `.fold`
                 let elem_ty = match rty {
                     Ty::VecI64 => Some(Ty::Int),
@@ -1412,6 +1647,10 @@ impl<'a> TypeChecker<'a> {
                     Ty::VecF64 => Ty::Float,
                     Ty::VecStr => Ty::Str,
                     Ty::Ptr(inner) => *inner,
+                    ref t if t.vec_elem().is_some() => t.vec_elem().unwrap(),
+                    ref t if t.map_kv().is_some() => {
+                        Ty::Enum("Option".to_string(), vec![t.map_kv().unwrap().1])
+                    }
                     _ => Ty::Any,
                 }
             }
@@ -1425,7 +1664,8 @@ impl<'a> TypeChecker<'a> {
                     Ty::Int => Ty::VecI64,
                     Ty::Float => Ty::VecF64,
                     Ty::Str => Ty::VecStr,
-                    _ => Ty::Any,
+                    Ty::Any => Ty::Any,
+                    other => Ty::Struct("Vec".to_string(), vec![other]),
                 }
             }
             Expr::TupleLit(els) => {
@@ -1638,6 +1878,20 @@ impl<'a> TypeChecker<'a> {
             let is_tail = idx + 1 == len;
             match st {
                 Stmt::Let { name, ty, value, line, col, .. } => {
+                    if ty.is_none() {
+                        if let Expr::Call { callee, .. } = value {
+                            if let Expr::Path(segs) = callee.as_ref() {
+                                if segs.len() == 2
+                                    && segs[1] == "new"
+                                    && (segs[0] == "Vec" || segs[0] == "HashMap")
+                                {
+                                    self.err("E0201", *line, *col,
+                                        format!("{}::new() needs a type annotation", segs[0]),
+                                        "let mut v: Vec<T> = Vec::new();");
+                                }
+                            }
+                        }
+                    }
                     let is_cl = matches!(value, Expr::Closure { .. });
                     let vt = self.infer_expr(value, *line, *col);
                     if let Some(ref raw_ty) = ty {
@@ -1893,11 +2147,16 @@ impl<'a> TypeChecker<'a> {
             Ty::VecStr => vec![Ty::Str],
             Ty::Str | Ty::OwnedString => vec![Ty::Str],
             Ty::MapI64 => vec![Ty::Str, Ty::Int],
+            ref t if t.vec_elem().is_some() => vec![t.vec_elem().unwrap()],
+            ref t if t.map_kv().is_some() => {
+                let (k, v) = t.map_kv().unwrap();
+                vec![k, v]
+            }
             Ty::Any => vec![Ty::Any],
             other => {
                 self.err("E0201", line, col,
                     format!("{} is not iterable", other.label()),
-                    "iterate VecI64/VecF64/VecStr/String/str/MapI64");
+                    "iterate Vec<T>/HashMap<K,V>/VecI64/VecF64/VecStr/String/str/MapI64");
                 vec![Ty::Any]
             }
         }

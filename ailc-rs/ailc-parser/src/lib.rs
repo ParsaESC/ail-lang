@@ -314,11 +314,14 @@ fn derive_is_owned_ty(ty: &str) -> bool {
     matches!(
         t,
         "String" | "VecI64" | "VecF64" | "VecStr" | "MapI64" | "Tensor" | "Arena" | "Tape"
-    ) || t.starts_with("Tensor<")
+    ) || t.starts_with("Tensor<") || t.starts_with("Vec<") || t.starts_with("HashMap<")
 }
 
 fn derive_is_collection_ty(ty: &str) -> bool {
-    matches!(ty.trim(), "VecI64" | "VecF64" | "VecStr" | "MapI64")
+    let t = ty.trim();
+    matches!(t, "VecI64" | "VecF64" | "VecStr" | "MapI64")
+        || t.starts_with("Vec<")
+        || t.starts_with("HashMap<")
 }
 
 fn self_field(field: &str) -> Expr {
@@ -500,7 +503,7 @@ fn expand_derives(st: &StructDecl, line: usize, col: usize) -> Vec<FnDecl> {
                 let mut body: Vec<Stmt> = Vec::new();
                 let mut cond: Option<Expr> = None;
                 for (fname, fty) in &st.fields {
-                    if derive_is_collection_ty(fty) && fty.trim() != "MapI64" {
+                    if derive_is_collection_ty(fty) && fty.trim() != "MapI64" && !fty.trim().starts_with("HashMap<") {
                         // Length + element-wise compare via early returns.
                         body.push(Stmt::If {
                             cond: Expr::Binary {
@@ -908,6 +911,7 @@ impl<'a> Parser<'a> {
                 while d > 0 && self.cur().kind != "EOF" {
                     if self.cur().kind == "LT" { d += 1; }
                     else if self.cur().kind == "GT" { d -= 1; }
+                    else if self.cur().kind == "SHR" { d = d.saturating_sub(2); }
                     s.push_str(&self.advance().value);
                 }
             }
@@ -920,8 +924,8 @@ impl<'a> Parser<'a> {
         let mut d = 0usize;
         while self.cur().kind != "EOF" {
             if self.cur().kind == "LT" { d += 1; }
-            else if self.cur().kind == "GT" {
-                d -= 1;
+            else if self.cur().kind == "GT" || self.cur().kind == "SHR" {
+                d -= if self.cur().kind == "SHR" { 2 } else { 1 };
                 self.advance();
                 if d == 0 { return; }
                 continue;
@@ -2651,6 +2655,8 @@ enum SimpleTy {
     VecStr,
     MapI64,
     OwnedString,
+    GenVec(Box<SimpleTy>),
+    GenMap(Box<SimpleTy>, Box<SimpleTy>),
     Struct(String),
     Enum(String),
     Any,
@@ -2669,6 +2675,8 @@ impl SimpleTy {
             SimpleTy::VecStr => "VecStr".to_string(),
             SimpleTy::MapI64 => "MapI64".to_string(),
             SimpleTy::OwnedString => "String".to_string(),
+            SimpleTy::GenVec(e) => format!("Vec<{}>", e.label()),
+            SimpleTy::GenMap(k, v) => format!("HashMap<{},{}>", k.label(), v.label()),
             SimpleTy::Struct(s) => s.clone(),
             SimpleTy::Enum(e) => e.clone(),
             SimpleTy::Any => "any".to_string(),
@@ -2689,6 +2697,27 @@ impl SimpleTy {
     }
 }
 
+fn split_simple_args(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    for ch in s.chars() {
+        match ch {
+            '<' | '(' | '[' => { depth += 1; cur.push(ch); }
+            '>' | ')' | ']' => { depth -= 1; cur.push(ch); }
+            ',' if depth == 0 => {
+                let t = cur.trim().to_string();
+                if !t.is_empty() { out.push(t); }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let t = cur.trim().to_string();
+    if !t.is_empty() { out.push(t); }
+    out
+}
+
 fn parse_simple_ty(raw: &str, structs: &HashSet<String>, enums: &HashSet<String>, self_ty: Option<&str>) -> SimpleTy {
     let mut s = raw.trim();
     // Strip leading & / &mut / * / *mut / *const
@@ -2706,6 +2735,26 @@ fn parse_simple_ty(raw: &str, structs: &HashSet<String>, enums: &HashSet<String>
         Some(idx) => s[..idx].trim(),
         None => s,
     };
+    if (base == "Vec" || base == "HashMap") && s.ends_with('>') {
+        if let Some(lt) = s.find('<') {
+            let args = split_simple_args(&s[lt + 1..s.len() - 1]);
+            let parsed: Vec<SimpleTy> = args
+                .iter()
+                .map(|a| parse_simple_ty(a, structs, enums, self_ty))
+                .collect();
+            if base == "Vec" && parsed.len() == 1 {
+                return SimpleTy::GenVec(Box::new(parsed.into_iter().next().unwrap()));
+            }
+            if base == "HashMap" && parsed.len() == 2 {
+                let mut it = parsed.into_iter();
+                return SimpleTy::GenMap(
+                    Box::new(it.next().unwrap()),
+                    Box::new(it.next().unwrap()),
+                );
+            }
+            return SimpleTy::Any;
+        }
+    }
     if base == "Self" {
         if let Some(st) = self_ty {
             if structs.contains(st) { return SimpleTy::Struct(st.to_string()); }
@@ -2984,6 +3033,26 @@ impl<'a> Stage4Checker<'a> {
                         "push_str" | "clear" | "free" => SimpleTy::Void,
                         _ => SimpleTy::Any,
                     },
+                    SimpleTy::GenVec(ref elem) => match method.as_str() {
+                        "len" => SimpleTy::Int,
+                        "is_empty" | "contains" => SimpleTy::Bool,
+                        "get" => (**elem).clone(),
+                        "pop" => SimpleTy::Enum("Option".to_string()),
+                        "clone" | "map" | "filter" => SimpleTy::GenVec(elem.clone()),
+                        "push" | "set" | "clear" | "sort" | "free" => SimpleTy::Void,
+                        _ => SimpleTy::Any,
+                    },
+                    SimpleTy::GenMap(ref k, ref v) => match method.as_str() {
+                        "len" => SimpleTy::Int,
+                        "is_empty" | "insert" | "set" | "has" | "del" => SimpleTy::Bool,
+                        "get" => SimpleTy::Enum("Option".to_string()),
+                        "keys" => SimpleTy::GenVec(Box::new(
+                            if **k == SimpleTy::Str { SimpleTy::OwnedString } else { (**k).clone() },
+                        )),
+                        "clone" => SimpleTy::GenMap(k.clone(), v.clone()),
+                        "clear" | "free" => SimpleTy::Void,
+                        _ => SimpleTy::Any,
+                    },
                     SimpleTy::Struct(ref sname) => {
                         if let Some((_, ret)) = self.method_sigs.get(&(sname.clone(), method.clone())) {
                             ret.clone()
@@ -3001,6 +3070,8 @@ impl<'a> Stage4Checker<'a> {
                     SimpleTy::VecI64 => SimpleTy::Int,
                     SimpleTy::VecF64 => SimpleTy::Float,
                     SimpleTy::VecStr => SimpleTy::Str,
+                    SimpleTy::GenVec(ref e) => (**e).clone(),
+                    SimpleTy::GenMap(_, _) => SimpleTy::Enum("Option".to_string()),
                     _ => SimpleTy::Any,
                 }
             }
@@ -3093,6 +3164,8 @@ impl<'a> Stage4Checker<'a> {
             SimpleTy::VecF64 => vec![SimpleTy::Float],
             SimpleTy::VecStr | SimpleTy::Str | SimpleTy::OwnedString => vec![SimpleTy::Str],
             SimpleTy::MapI64 => vec![SimpleTy::Str, SimpleTy::Int],
+            SimpleTy::GenVec(ref e) => vec![(**e).clone()],
+            SimpleTy::GenMap(ref k, ref v) => vec![(**k).clone(), (**v).clone()],
             _ => vec![SimpleTy::Any],
         }
     }

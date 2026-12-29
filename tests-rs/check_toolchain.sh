@@ -422,5 +422,95 @@ printf 'fn main() { let mut v = vec_i64_new(); v.push(1); for x in v { let s: st
 out=$("$BIN" check --compact-json "$TMP/iter_ty.ail" 2>&1); code=$?
 [ "$code" -eq 1 ] && contains iter_item_type "$out" 'let s expected str, got i64' || bad iter_item_type "exit=$code: $out"
 
+
+# --- Phase 3 slice 2: generic Vec<T> / HashMap<K,V> ---
+out=$("$BIN" run tests-rs/fixtures/generics.ail 2>&1); code=$?
+[ "$code" -eq 0 ] && ok generics_fixture_exit || bad generics_fixture_exit "exit=$code: $out"
+expected='3
+2
+2
+3
+6
+0=1
+1=2
+2=3
+3
+4
+true
+false
+6
+2
+10
+0
+-2
+10
+20
+30
+20
+40
+60
+2
+60
+fig
+pear
+true
+5
+1
+1
+4
+true
+false
+2
+true
+false
+37
+-4
+78
+6
+2
+true
+2
+1
+0
+100
+n42
+50
+true
+false
+2
+fn
+main'
+[ "$out" = "$expected" ] && ok generics_fixture_output || bad generics_fixture_output "got: $out"
+printf 'struct Pt { x: i64, name: String }\nfn main() { let mut v: Vec<Pt> = Vec::new(); v.push(1); }\n' > "$TMP/gen_wrong_elem.ail"
+out=$("$BIN" check --compact-json "$TMP/gen_wrong_elem.ail" 2>&1); code=$?
+[ "$code" -eq 1 ] && contains gen_wrong_elem_rejected "$out" '"c":"E0201"' || bad gen_wrong_elem_rejected "exit=$code: $out"
+printf 'struct Pt { x: i64, name: String }\nfn main() { let mut m: HashMap<str, Pt> = HashMap::new(); m.insert("a", 1); }\n' > "$TMP/gen_wrong_val.ail"
+out=$("$BIN" check --compact-json "$TMP/gen_wrong_val.ail" 2>&1); code=$?
+[ "$code" -eq 1 ] && contains gen_wrong_val_rejected "$out" '"c":"E0201"' || bad gen_wrong_val_rejected "exit=$code: $out"
+printf 'struct Pt { x: i64, name: String }\nfn main() { let mut v: Vec<Pt> = Vec::new(); for p in v { v.push(Pt { x: 1, name: string_new("a") }); } }\n' > "$TMP/gen_mut_iter.ail"
+out=$("$BIN" check --compact-json "$TMP/gen_mut_iter.ail" 2>&1); code=$?
+[ "$code" -eq 1 ] && contains gen_mutate_iter_rejected "$out" '"c":"E0402"' || bad gen_mutate_iter_rejected "exit=$code: $out"
+printf 'struct Pt { x: i64, name: String }\nfn main() { let mut v: Vec<Pt> = Vec::new(); let p = Pt { x: 1, name: string_new("a") }; v.push(p); println(p.x); }\n' > "$TMP/gen_use_after_move.ail"
+out=$("$BIN" check --compact-json "$TMP/gen_use_after_move.ail" 2>&1); code=$?
+[ "$code" -eq 1 ] && contains gen_use_after_move_rejected "$out" '"c":"E0401"' || bad gen_use_after_move_rejected "exit=$code: $out"
+printf 'fn main() { let mut v = Vec::new(); v.push(1); }\n' > "$TMP/gen_no_annot.ail"
+out=$("$BIN" check --compact-json "$TMP/gen_no_annot.ail" 2>&1); code=$?
+[ "$code" -eq 1 ] && contains gen_no_annot_rejected "$out" 'needs a type annotation' || bad gen_no_annot_rejected "exit=$code: $out"
+printf 'struct Pt { x: i64, name: String }\nfn main() { let mut v: Vec<Pt> = Vec::new(); let w = v.clone(); println(w.len()); }\n' > "$TMP/gen_nonclone.ail"
+out=$("$BIN" check --compact-json "$TMP/gen_nonclone.ail" 2>&1); code=$?
+[ "$code" -eq 1 ] && contains gen_nonclone_rejected "$out" '"c":"E0205"' || bad gen_nonclone_rejected "exit=$code: $out"
+if command -v gcc >/dev/null 2>&1; then
+    "$BIN" emit-c tests-rs/fixtures/generics.ail -o "$TMP/generics.c" >/dev/null 2>&1
+    if gcc -std=c11 -Wall -Wextra -Werror -Wno-unknown-pragmas -O1 -g \
+        -fsanitize=address,undefined -Iruntime/include \
+        "$TMP/generics.c" runtime/src/ail_runtime.c \
+        -o "$TMP/generics_asan" -lm -lpthread 2>"$TMP/generics_cc.log"; then
+        out=$(ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 "$TMP/generics_asan" 2>&1); code=$?
+        [ "$code" -eq 0 ] && ok generics_asan_clean || bad generics_asan_clean "exit=$code: $out"
+    else
+        bad generics_asan_build "$(cat "$TMP/generics_cc.log")"
+    fi
+fi
+
 if [ "$fail" -ne 0 ]; then echo "TOOLCHAIN TESTS FAILED"; exit 1; fi
 echo "ALL TOOLCHAIN TESTS PASSED"

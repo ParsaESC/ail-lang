@@ -66,7 +66,7 @@ fn strip_ref_prefix(raw: &str) -> (&str, bool, bool) {
 fn is_builtin_non_copy(base: &str) -> bool {
     matches!(
         base,
-        "VecI64" | "VecF64" | "VecStr" | "MapI64" | "String" | "Tensor" | "Arena"
+        "VecI64" | "VecF64" | "VecStr" | "MapI64" | "Vec" | "HashMap" | "String" | "Tensor" | "Arena"
     )
 }
 
@@ -74,7 +74,7 @@ fn is_builtin_non_send(base: &str) -> bool {
     // Mutex and Channel are Send/Sync; raw heap collections, String, Tensor, Arena, Tape are non-Send.
     matches!(
         base,
-        "VecI64" | "VecF64" | "VecStr" | "MapI64" | "String" | "Tensor" | "Arena" | "Tape"
+        "VecI64" | "VecF64" | "VecStr" | "MapI64" | "Vec" | "HashMap" | "String" | "Tensor" | "Arena" | "Tape"
     )
 }
 
@@ -113,7 +113,7 @@ fn is_free_builtin(name: &str) -> bool {
 }
 
 fn is_mutating_method(name: &str) -> bool {
-    matches!(name, "push" | "push_str" | "clear" | "set" | "del" | "pop")
+    matches!(name, "push" | "push_str" | "clear" | "set" | "del" | "pop" | "insert" | "sort")
 }
 
 fn infer_expr_type_name(e: &Expr, scopes: &[HashMap<String, VarInfo>], fn_rets: &HashMap<String, String>) -> String {
@@ -437,7 +437,7 @@ struct BorrowChecker {
 impl BorrowChecker {
     fn new(prog: &ProgramSummary) -> Self {
         let mut non_copy_types: HashSet<String> = [
-            "VecI64", "VecF64", "VecStr", "MapI64", "String", "Tensor", "Arena",
+            "VecI64", "VecF64", "VecStr", "MapI64", "Vec", "HashMap", "String", "Tensor", "Arena",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -697,7 +697,17 @@ impl BorrowChecker {
                 } else {
                     self.check_expr(receiver, line, col, active_borrows);
                 }
-                for a in args {
+                for (ai, a) in args.iter().enumerate() {
+                    // Generic collection value arguments move into the
+                    // collection: push(v), set(i, v), insert(k, v).
+                    let moves = matches!(method.as_str(), "push")
+                        || (matches!(method.as_str(), "set" | "insert") && ai == 1);
+                    if moves {
+                        if let Expr::Ident(ref aname) = a {
+                            self.move_var_if_non_copy(aname, line, col);
+                            continue;
+                        }
+                    }
                     self.check_expr(a, line, col, active_borrows);
                 }
             }

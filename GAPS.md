@@ -545,3 +545,53 @@ This document separates what is **implemented & verified by execution**, **emitt
   `apps/log_analyzer` line loop migrated; behavior identical.
 - `AIL_SPEC_MINI.md` documents iteration at 2,589 chars (~647
   BPE-proxy tokens, under the 650 budget).
+
+## v2 Phase 3 Slice 2 — Generic Collections
+
+- **Shipped**: monomorphized `Vec<T>` and `HashMap<K, V>` (generated C11
+  structs + ops per instantiation, no runtime changes). `Vec<T>` for
+  scalars, `str`, `String`, user structs/enums (owned elements RAII-drop
+  on clear/pop/set/index-assign/scope exit), nested `Vec<Vec<T>>`, and
+  struct fields. Methods: `new/push/get/set/pop/len/is_empty/clear/
+  clone/contains/sort`, for-in iteration (Copy items by value, owned
+  items as `&T`), `.enumerate/.zip/.take/.skip`, `.map/.filter/.fold`
+  (closure gets `T` for Copy, `&T` for owned; filter clones kept
+  elements). `get(i)`/`v[i]` return `&T` and panic out of bounds;
+  `pop()` returns `Option<T>`; `contains(&x)` also accepts `x`.
+  `sort()` is scalar/`str`/`String` only (E0201 otherwise); `clone()`/
+  `filter()` need `T: Clone` (`@derive(Clone)` or hand-written, E0205
+  otherwise). `Vec<str>` elements are borrowed pointers, not owned.
+- **HashMap**: `K` is `str` (keys strdup-owned by the map) or i64-family;
+  `V` scalars/`String`/structs/enums/collections. Open addressing,
+  linear probing, tombstones, rehash at 0.7 load (MapI64 parity).
+  `insert`/`set` return bool is-new and drop replaced values;
+  `get(k)`/`m[k]` return `Option<&V>`; `has`/`del` bool (`del` drops
+  value + key); `keys()` is an owned snapshot (`Vec<String>` for str
+  keys, `Vec<i64>` for i64 keys); `clone()` needs `V: Clone`; for
+  `(k, v)` iteration snapshots keys, reads values live, hash order
+  unspecified. Structural `==`/`!=` now works on collections, structs,
+  enums, `Option`/`Result`, tuples (generated eq helpers; derive-Eq
+  `Vec<T>`/`HashMap` fields included). Match bindings now own and drop
+  payloads; unbound owned payloads drop in the arm.
+- **Annotation required**: `Vec::new()`/`HashMap::new()` need an expected
+  type (`let mut v: Vec<Pt> = Vec::new();`, field/return/argument type);
+  inference from later `push` is not implemented. Unannotated `let` is
+  E0201 at `check`; other unannotated positions error at codegen.
+  Array literals infer `Vec<T>` for non-scalar elements.
+- **Borrow/move**: push/set/insert move owned arguments (use-after-move
+  E0401); mutating the iterated collection is E0402; same rules as
+  VecI64/MapI64, which keep working unchanged.
+- **Deferred/limits**: no `HashMap<String, V>` or struct keys; element
+  types Tensor/Arena/Tape/MutexI64/ChannelI64/void/fn rejected (E0201);
+  no `get_mut`/entry API; `get` references have no lifetime tracking
+  beyond existing borrow rules; first-class iterators and escaping
+  closures remain Phase 3 slices 3+. Map `keys()` snapshot + live value
+  reads mean deleting during iteration is E0402-banned for ident roots
+  (field-root mutation during iteration is a pre-existing limitation).
+- **Dogfood**: `apps/log_analyzer` level counts migrated from `MapI64`
+  to `HashMap<str, LevelStat>` (count + total_ms), output identical;
+  fixture `tests-rs/fixtures/generics.ail` covers the symbol-table shape
+  `HashMap<str, Vec<Token>>`, nested vecs, clone independence, rehash
+  churn (100 inserts, delete evens), ASan/LSan/UBSan clean.
+- `AIL_SPEC_MINI.md` documents generics at 2,568 chars (~642 BPE-proxy
+  tokens, under the 650 budget).
