@@ -64,25 +64,31 @@ See [docs/MCP_SETUP.md](docs/MCP_SETUP.md) for agent client configuration and [d
 
 ## 20-Task Multi-Language Evaluation (Honest Benchmark)
 
-> Historical measurement from the v1.0.0 (Python-compiler era) release; the task subjects under `benchmarks/agent_efficiency/` are kept as comparison data. A v2 re-measurement is Phase 3 work.
+> Agent benchmark v2, measured 2026-12-29 on Linux x86_64 (`gcc 13.3.0`,
+> `rustc 1.101.0`, `python3 3.12.3`). Reproduce with
+> `sh benchmarks/agent_v2/run.sh`; full table and caveats in
+> [benchmarks/agent_v2/RESULTS.md](benchmarks/agent_v2/RESULTS.md), raw
+> numbers in `benchmarks/agent_v2/results.json`. Token counts are a
+> chars/4 proxy, not a real tokenizer.
 
-Measured on Linux `x86_64` (`gcc 12.2.0`, `rustc 1.63.0`, `python3 3.11.2`) across **20 identical tasks** (20/20 identical outputs across AIL, Python, Rust, and C11; full breakdown in [audit/V416_AGENT_EVAL.md](audit/V416_AGENT_EVAL.md)):
+All **20/20** tasks produced identical, expected outputs in AIL, Rust,
+Python, and C11.
 
-| Metric | AIL (`1.0.0`) | Python 3.11 | Rust 1.63 | C11 (`gcc -O2`) |
+| Metric | AIL (v2) | Python 3.12 | Rust 1.101 | C11 (`gcc -O2`) |
 | --- | ---: | ---: | ---: | ---: |
-| Source Tokens (20 tasks, BPE-proxy) | **1,539** | **1,104** | 1,640 | 2,330 |
-| Spec-Injection Overhead (`AIL_SPEC_MINI.md`) | ~604 (`chars/4`) | 0 | 0 | 0 |
-| Diagnostic Tokens (type error) | **34** | 61 | 745 | 283 |
-| Zero-Token Auto-Fix Rate (10 bug classes) | **10/10 (100%)** | N/A | N/A | N/A |
-| Check / Compile Latency (median) | **~1.0 ms** (`0.09 ms` MCP) | ~18 ms | 279.5 ms | 28.0 ms |
-| Execution Runtime (20-task median) | **0.80 ms** | 10.32 ms | 1.15 ms | **0.72 ms** |
-| Native Binary Size (20-task median) | 98.9 KB | interpreted | 11.6 MB | **15.9 KB** |
+| Source tokens (20 tasks, chars/4 proxy) | 1,258 | **834** | 1,330 | 1,769 |
+| Spec-injection overhead (`AIL_SPEC_MINI.md`) | ~642 once/session | 0 | 0 | 0 |
+| Check latency (median) | **5 ms** | 54 ms (syntax only) | 40 ms | — |
+| Diagnostic tokens, seeded type error (proxy) | **25** | 51 (runtime traceback) | 587 | — |
+| Fix loop, seeded missing `;` | `fix --all` green in 1 command | — | no JSON suggestion | — |
+| Runtime (median, incl. startup) | 4 ms | 29 ms | 4 ms | 4 ms |
+| Binary size (median) | 112 KB | interpreted | 4.6 MB | **16 KB** |
 
 ### Where Python, Rust & C11 Still Win
-- **Pretraining familiarity**: LLMs already know Python, Rust, and C11 with `0` spec tokens. AIL requires injecting [AIL_SPEC_MINI.md](AIL_SPEC_MINI.md) (`< 650` tokens), which pays off over multi-file or multi-turn sessions rather than one-off throwaway scripts.
-- **Raw script conciseness**: Dynamically typed Python (`1,104` tokens) stays ~28% shorter than statically typed AIL (`1,539` tokens) for quick scripts.
-- **Minimal binary size**: Bare C11 binaries (`15.9 KB`) are smaller than AIL binaries (`98.9 KB`) because AIL links its RAII/JSON/TCP/AD runtime.
-- **Package ecosystem**: Rust (`crates.io`) and Python (`PyPI`) have vast third-party ecosystems; AIL currently supports local path dependencies via `ail.toml` + `ail.lock`.
+- **Pretraining familiarity**: LLMs already know Python, Rust, and C11 with 0 spec tokens. AIL requires injecting [AIL_SPEC_MINI.md](AIL_SPEC_MINI.md) (`< 650` tokens), which pays off over multi-file or multi-turn sessions rather than one-off throwaway scripts.
+- **Raw script conciseness**: Dynamically typed Python (834 proxy tokens) stays shorter than statically typed AIL (1,258).
+- **Minimal binary size**: Bare C11 binaries (16 KB) are smaller than AIL binaries (112 KB) because AIL links its RAII/JSON/TCP/AD runtime.
+- **Package ecosystem**: Rust (`crates.io`) and Python (`PyPI`) have vast third-party ecosystems. AIL now supports path, git, and static-index registry dependencies with SHA-256-pinned `ail.lock`, but no central registry is hosted yet, so the library shelf is still nearly empty.
 
 ---
 

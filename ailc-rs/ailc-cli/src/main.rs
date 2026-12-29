@@ -2026,6 +2026,7 @@ fn repl_undefined_ident(prog: &ailc_parser::ProgramSummary) -> Option<String> {
             Expr::Unary { operand, .. } | Expr::Try(operand) => {
                 find_undef_expr(operand, declared)
             }
+            Expr::Cast { expr, .. } => find_undef_expr(expr, declared),
             Expr::Binary { left, right, .. } => {
                 find_undef_expr(left, declared).or_else(|| find_undef_expr(right, declared))
             }
@@ -2213,7 +2214,7 @@ fn main() {
         process::exit(run_fuzz_gen(&args));
     }
     if args.len() < 2 {
-        eprintln!("Usage: ailc-rs <init|lock|lex|parse|ast|hir|check|fix|emit-c|build|run|bench|test|fmt|lint|explain|index|context|query|refactor|verify|repl|doc|map|mcp|lsp|fuzz-gen|fuzz-batch> [options] [file]");
+        eprintln!("Usage: ailc-rs <init|lock|publish|lex|parse|ast|hir|check|fix|emit-c|build|run|bench|test|fmt|lint|explain|index|context|query|refactor|verify|repl|doc|map|mcp|lsp|fuzz-gen|fuzz-batch> [options] [file]");
         process::exit(2);
     }
     let mut opts = parse_cli_args(&args);
@@ -2262,6 +2263,36 @@ fn main() {
             }
             Err(e) => {
                 println!("{}", ailc_pkg::format_pkg_error_json(&e, 1, "verify ail.toml and dependency paths"));
+                process::exit(1);
+            }
+        }
+    }
+
+    if opts.mode == "publish" {
+        if !opts.dry_run {
+            println!("{}", ailc_pkg::format_pkg_error_json("no central registry is hosted yet; publish is dry-run only", 1, "run: ailc-rs publish --dry-run [project-dir]"));
+            process::exit(1);
+        }
+        let proj_dir = opts
+            .path
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        match ailc_pkg::publish_dry_run(&proj_dir) {
+            Ok(rep) => {
+                let files_j: Vec<String> = rep.files.iter().map(|f| format!("\"{}\"", escape_json(f))).collect();
+                println!(
+                    "{{\"ok\":true,\"dry_run\":true,\"name\":\"{}\",\"version\":\"{}\",\"tarball\":\"{}\",\"sha256\":\"{}\",\"files\":[{}]}}",
+                    escape_json(&rep.name),
+                    escape_json(&rep.version),
+                    escape_json(&rep.tarball.to_string_lossy()),
+                    rep.sha256,
+                    files_j.join(",")
+                );
+                return;
+            }
+            Err(e) => {
+                println!("{}", ailc_pkg::format_pkg_error_json(&e, 1, "fix ail.toml and package files, then retry publish --dry-run"));
                 process::exit(1);
             }
         }
@@ -2349,7 +2380,7 @@ fn main() {
     let path = match resolved_path {
         Some(p) => p,
         None => {
-            eprintln!("Usage: ailc-rs <init|lock|lex|parse|ast|hir|check|fix|emit-c|build|run|bench|test|fmt|lint|explain|index|context|query|refactor|verify|repl|doc|map|mcp|lsp|fuzz-gen|fuzz-batch> [options] [file]");
+            eprintln!("Usage: ailc-rs <init|lock|publish|lex|parse|ast|hir|check|fix|emit-c|build|run|bench|test|fmt|lint|explain|index|context|query|refactor|verify|repl|doc|map|mcp|lsp|fuzz-gen|fuzz-batch> [options] [file]");
             process::exit(2);
         }
     };

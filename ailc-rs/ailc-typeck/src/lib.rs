@@ -1308,6 +1308,10 @@ impl<'a> TypeChecker<'a> {
                 let ot = self.infer_expr(operand, line, col);
                 if op == "!" { Ty::Bool } else { ot }
             }
+            Expr::Cast { expr, ty } => {
+                let _ = self.infer_expr(expr, line, col);
+                parse_ty(ty, &self.struct_names, &self.enum_names, &HashSet::new(), None)
+            }
             Expr::Binary { op, left, right } => {
                 let lt = self.infer_expr(left, line, col);
                 let rt = self.infer_expr(right, line, col);

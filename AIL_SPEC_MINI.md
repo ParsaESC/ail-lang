@@ -32,7 +32,7 @@ Zero-GC RAII language (C11).
 ## CLI & Errors
 - `ailc-rs check f.ail --compact-json` `fix f.ail --all --json` `test f.ail --json --repro SEED` `verify --json`
 - `ailc-rs fmt f.ail --check` `lint|bench f.ail --json` `explain CODE` `query SYM`
-- `ailc-rs index|context --json` `refactor rename f OLD NEW` `repl` `doc` `run|build|map|init|lock|mcp [--http]|lsp`
+- `ailc-rs index|context --json` `refactor rename f OLD NEW` `repl` `doc` `run|build|map|init|lock|publish --dry-run|mcp [--http]|lsp`
 - E0001 lex E0002 syntax E0201 type E0202 undef E0204 match E0205 trait E0301 shape E0401 move E0403 mut E0603 backend E0701 effect
 
 ## Example

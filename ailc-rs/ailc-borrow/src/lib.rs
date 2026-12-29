@@ -291,6 +291,7 @@ fn collect_expr_idents(e: &Expr, out: &mut HashSet<String>) {
             }
         }
         Expr::Unary { operand, .. } | Expr::Try(operand) => collect_expr_idents(operand, out),
+        Expr::Cast { expr, .. } => collect_expr_idents(expr, out),
         Expr::Binary { left, right, .. } => {
             collect_expr_idents(left, out);
             collect_expr_idents(right, out);
@@ -481,6 +482,7 @@ fn closure_free_vars(params: &[String], body: &[Stmt]) -> Vec<String> {
                 }
             }
             Expr::Unary { operand, .. } | Expr::Try(operand) => expr(operand, bound, free),
+            Expr::Cast { expr: inner, .. } => expr(inner, bound, free),
             Expr::Binary { left, right, .. } => {
                 expr(left, bound, free);
                 expr(right, bound, free);
@@ -968,6 +970,9 @@ impl BorrowChecker {
             }
             Expr::Try(operand) => {
                 self.check_expr(operand, line, col, active_borrows);
+            }
+            Expr::Cast { expr, .. } => {
+                self.check_expr(expr, line, col, active_borrows);
             }
             Expr::Binary { left, right, .. } => {
                 self.check_expr(left, line, col, active_borrows);
@@ -1969,6 +1974,7 @@ fn find_unmutated_mut_vars(source: &str) -> Vec<(usize, String)> {
                 scan_expr(right, mutated);
             }
             Expr::Field { object, .. } | Expr::Try(object) => scan_expr(object, mutated),
+            Expr::Cast { expr, .. } => scan_expr(expr, mutated),
             Expr::Index { object, index } => {
                 scan_expr(object, mutated);
                 scan_expr(index, mutated);

@@ -2714,6 +2714,7 @@ impl<'a> Codegen<'a> {
                 self.scan_expr_for_types(right);
             }
             Expr::Unary { operand, .. } | Expr::Try(operand) => self.scan_expr_for_types(operand),
+            Expr::Cast { expr, .. } => self.scan_expr_for_types(expr),
             Expr::IfExpr { cond, then_e, else_e } => {
                 self.scan_expr_for_types(cond);
                 self.scan_expr_for_types(then_e);
@@ -2839,6 +2840,60 @@ impl<'a> Codegen<'a> {
 
     // ── Function Emission ───────────────────────────────────────────────
 
+    /// Trailing statement in tail position of a non-void fn: a bare
+    /// expression, or if/else whose branches end in tail position.
+    fn is_tail_return_stmt(st: &Stmt) -> bool {
+        match st {
+            Stmt::Expr(_) => true,
+            Stmt::If { then_body, else_body, .. } => {
+                !else_body.is_empty()
+                    && then_body.last().map(Self::is_tail_return_stmt).unwrap_or(false)
+                    && else_body.last().map(Self::is_tail_return_stmt).unwrap_or(false)
+            }
+            _ => false,
+        }
+    }
+
+    fn emit_tail_stmt(&mut self, st: &Stmt, out: &mut String) -> Result<(), String> {
+        match st {
+            Stmt::Expr(e) => self.emit_return_stmt(Some(e), out),
+            Stmt::If { cond, then_body, else_body } => {
+                let pad = self.pad();
+                let (cc, _) = self.emit_expr(cond, Some("bool"))?;
+                self.flush_hoisted(out);
+                out.push_str(&format!("{}if ({}) {{\n", pad, cc));
+                self.emit_tail_block(then_body, out)?;
+                out.push_str(&format!("{}}} else {{\n", pad));
+                self.emit_tail_block(else_body, out)?;
+                out.push_str(&format!("{}}}\n", pad));
+                Ok(())
+            }
+            _ => self.emit_stmt(st, out),
+        }
+    }
+
+    fn emit_tail_block(&mut self, stmts: &[Stmt], out: &mut String) -> Result<(), String> {
+        let saved_types = self.var_types.clone();
+        let saved_cnames = self.var_c_names.clone();
+        let saved_closures = self.closure_vars.clone();
+        self.indent += 1;
+        self.scopes.push(Vec::new());
+        let n = stmts.len();
+        for (i, st) in stmts.iter().enumerate() {
+            if i + 1 == n {
+                self.emit_tail_stmt(st, out)?;
+            } else {
+                self.emit_stmt(st, out)?;
+            }
+        }
+        self.scopes.pop();
+        self.indent -= 1;
+        self.var_types = saved_types;
+        self.var_c_names = saved_cnames;
+        self.closure_vars = saved_closures;
+        Ok(())
+    }
+
     fn emit_function(
         &mut self,
         f: &FnDecl,
@@ -2939,12 +2994,10 @@ impl<'a> Codegen<'a> {
 
         for (idx, st) in f.body.iter().enumerate() {
             let is_last = idx + 1 == n_stmts;
-            if is_last && !is_void {
-                if let Stmt::Expr(e) = st {
-                    self.emit_return_stmt(Some(e), &mut body)?;
-                    ended_with_return = true;
-                    continue;
-                }
+            if is_last && !is_void && Self::is_tail_return_stmt(st) {
+                self.emit_tail_stmt(st, &mut body)?;
+                ended_with_return = true;
+                continue;
             }
             if matches!(st, Stmt::Return { .. }) {
                 ended_with_return = true;
@@ -4698,6 +4751,12 @@ impl<'a> Codegen<'a> {
                 Ok((res_tmp, rty))
             }
             Expr::Try(inner) => self.emit_try_expr(inner),
+            Expr::Cast { expr, ty } => {
+                let target = self.resolve_ty(ty);
+                let (ec, _ety) = self.emit_expr(expr, None)?;
+                let c_ty = self.c_type(&target);
+                Ok((format!("(({})({}))", c_ty, ec), target))
+            }
             Expr::Match { scrutinee, arm_patterns, arm_bodies, .. } => {
                 self.emit_match_expr(scrutinee, arm_patterns, arm_bodies, expected_ty)
             }
@@ -5851,6 +5910,7 @@ impl<'a> Codegen<'a> {
             "json_has_key" => (format!("ail_json_has_key({}, {})", acs[0], acs[1]), "bool"),
             "json_get_str" => (format!("ail_json_get_str({}, {})", acs[0], acs[1]), "String"),
             "json_get_i64" => (format!("ail_json_get_i64({}, {})", acs[0], acs[1]), "i64"),
+            "json_count_objects" => (format!("ail_json_count_objects({}, {})", acs[0], acs[1]), "i64"),
 
             "net_tcp_listen" => (format!("ail_net_tcp_listen({}, {})", acs[0], acs[1]), "i64"),
             "net_tcp_local_port" => (format!("ail_net_tcp_local_port({})", acs[0]), "i64"),
@@ -7094,6 +7154,7 @@ fn collect_free_vars_expr(e: &Expr, bound: &HashSet<String>, free: &mut Vec<Stri
             }
         }
         Expr::Unary { operand, .. } | Expr::Try(operand) => collect_free_vars_expr(operand, bound, free),
+        Expr::Cast { expr, .. } => collect_free_vars_expr(expr, bound, free),
         Expr::Binary { left, right, .. } => {
             collect_free_vars_expr(left, bound, free);
             collect_free_vars_expr(right, bound, free);

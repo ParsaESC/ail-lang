@@ -684,5 +684,21 @@ if command -v curl >/dev/null 2>&1; then
     wait "$mcp_pid" 2>/dev/null
 fi
 
+# --- Phase 3 slice 6: tail if/else return + real casts + json builtin ---
+out=$("$BIN" run tests-rs/fixtures/tail_cast.ail 2>&1); code=$?
+expected='8080
+1
+3
+51
+7.000000'
+[ "$code" -eq 0 ] && [ "$out" = "$expected" ] && ok tail_cast_fixture || bad tail_cast_fixture "exit=$code out=$out"
+
+# Registry/git deps (local fake registry + file:// git, no network)
+if sh tests-rs/check_registry.sh >"$TMP/registry_out.txt" 2>&1; then
+    ok registry_suite
+else
+    bad registry_suite "$(cat "$TMP/registry_out.txt")"
+fi
+
 if [ "$fail" -ne 0 ]; then echo "TOOLCHAIN TESTS FAILED"; exit 1; fi
 echo "ALL TOOLCHAIN TESTS PASSED"

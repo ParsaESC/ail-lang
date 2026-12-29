@@ -142,6 +142,7 @@ pub enum Expr {
     ArrayLit(Vec<Expr>),
     TupleLit(Vec<Expr>),
     Try(Box<Expr>),
+    Cast { expr: Box<Expr>, ty: String },
     IfExpr { cond: Box<Expr>, then_e: Box<Expr>, else_e: Box<Expr> },
     Match { scrutinee: Box<Expr>, arms: usize, arm_patterns: Vec<MatchPattern>, arm_bodies: Vec<Vec<Stmt>>, line: usize, col: usize },
     Closure { params: Vec<String>, param_types: Vec<(String, String)>, return_type: Option<String>, body: Vec<Stmt>, line: usize, col: usize },
@@ -175,6 +176,7 @@ fn count_expr(e: &Expr) -> usize {
     match e {
         Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Str(_) | Expr::FString(_) | Expr::Ident(_) | Expr::Path(_) => 1,
         Expr::Unary { operand, .. } | Expr::Try(operand) => 1 + count_expr(operand),
+        Expr::Cast { expr, .. } => 1 + count_expr(expr),
         Expr::Binary { left, right, .. } => 1 + count_expr(left) + count_expr(right),
         Expr::Call { callee, args, .. } => 1 + count_expr(callee) + args.iter().map(count_expr).sum::<usize>(),
         Expr::Launch { cfg_args, args, .. } => 1 + cfg_args.iter().map(count_expr).sum::<usize>() + args.iter().map(count_expr).sum::<usize>(),
@@ -1780,7 +1782,8 @@ fn parse_enum(&mut self, is_pub: bool) -> Result<EnumDecl, String> {
         loop {
             if self.cur().kind == "AS" {
                 self.advance();
-                let _ = self.parse_type_str();
+                let ty = self.parse_type_str();
+                left = Expr::Cast { expr: Box::new(left), ty };
                 continue;
             }
             let prec = Self::precedence(&self.cur().kind);
@@ -2544,6 +2547,7 @@ impl<'a> SymbolChecker<'a> {
         match e {
             Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Str(_) | Expr::FString(_) | Expr::Ident(_) | Expr::Path(_) => {}
             Expr::Unary { operand, .. } | Expr::Try(operand) => self.check_expr(operand),
+            Expr::Cast { expr, .. } => self.check_expr(expr),
             Expr::Binary { left, right, .. } => {
                 self.check_expr(left);
                 self.check_expr(right);
@@ -3328,6 +3332,10 @@ impl<'a> Stage4Checker<'a> {
                     }
                 }
                 SimpleTy::Any
+            }
+            Expr::Cast { expr, ty } => {
+                let _ = self.infer_expr(expr, line, col);
+                parse_simple_ty(ty, self.struct_names, self.enum_names, self.cur_self.as_deref())
             }
             Expr::Unary { op, operand } => {
                 let ot = self.infer_expr(operand, line, col);

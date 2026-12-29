@@ -84,9 +84,10 @@ Order by agent pain, each with spec-mini budget check and benchmark delta:
 7. LSP completion + incremental sync; MCP streamable HTTP transport.
    (slice 5 done: completion/references/rename/semantic tokens, change:2,
    `mcp --http` localhost-only, see GAPS.md)
-8. Remote package registry protocol on top of `ail.lock` SHA-256 pinning.
+8. Remote package registry protocol on top of `ail.lock` SHA-256 pinning. (slice 6 done: git + static-index registry, publish --dry-run, see GAPS.md)
 9. Agent benchmark v2: multi-file tasks, fix-loop turns-to-green, and
-   diagnostic-token cost vs Rust, measured, published, honest.
+   diagnostic-token cost vs Rust, measured, published, honest. (slice 6 done:
+   benchmarks/agent_v2/run.sh, 20/20 correct all languages, see RESULTS.md)
 
 ## Phase 4 — Every OS, verified by execution
 

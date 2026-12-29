@@ -1,0 +1,17 @@
+fn parse_port(flag: str, val: i64) -> i64 {
+    if str_eq(flag, "--port") && val > 0 && val < 65536 { val } else { 3000 }
+}
+fn is_pal_num(n: i64) -> i64 {
+    let mut x = n;
+    let mut rev = 0;
+    while x > 0 { rev = rev * 10 + x % 10; x = x / 10; }
+    if rev == n { 1 } else { 0 }
+}
+fn main() {
+    println(parse_port("--port", 8080));
+    println(is_pal_num(12321));
+    let s = "[{\"a\":1},{\"b\":2},{\"c\":3}]";
+    println(json_count_objects(s, str_len(s)));
+    println(51.25 as i64);
+    println(7 as f64);
+}

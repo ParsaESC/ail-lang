@@ -881,6 +881,7 @@ fn collect_expr_idents(e: &ailc_parser::Expr, out: &mut HashSet<String>) {
             collect_expr_idents(else_e, out);
         }
         Expr::Try(inner) => collect_expr_idents(inner, out),
+        Expr::Cast { expr, .. } => collect_expr_idents(expr, out),
         Expr::Launch { cfg_args, args, .. } => {
             for a in cfg_args.iter().chain(args.iter()) {
                 collect_expr_idents(a, out);

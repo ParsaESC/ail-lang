@@ -730,3 +730,44 @@ This document separates what is **implemented & verified by execution**, **emitt
   one request per connection. Binds 127.0.0.1 only, NO authentication:
   local-only by design, never expose the port. Stdio remains primary;
   tools/list still 13 tools.
+
+## v2 Phase 3 Slice 6 — Registry/Git Deps + Agent Benchmark v2
+
+- **Git deps shipped**: `{ git = "url", rev|tag = "..." }` via system
+  `git` (bare clone into `~/.cache/ail/git/`, `AIL_CACHE_DIR` override),
+  rev resolved to commit, tree exported with `git archive`. `ail.lock`
+  records `source = "git+<url>#<commit> tree:<tree-sha>"` + content
+  SHA-256; moved tags and tampered cache copies fail `--locked`.
+  Fetch happens on first clone or unknown rev only.
+- **Registry deps shipped (protocol, no hosted registry)**:
+  `[registry] index = "..."` plus `{ registry = "name", version = "x" }`
+  (shorthand `name = "x"` works). Static JSON index maps
+  name+version to tarball URL/path + SHA-256; https via `curl` (clear
+  error if missing), local dir/`file://` read directly. Tarball SHA-256
+  verified before unpacking; absolute/`..`/link tar entries rejected;
+  unpacked cache under `~/.cache/ail/registry/`. Lock source records
+  index, name@version, and tarball SHA-256. No authentication, no
+  central registry, no version-range solver (exact versions only).
+- **`ailc-rs publish --dry-run`** validates the manifest and builds
+  `target/<name>-<version>.tar.gz` + SHA-256 JSON locally. Without
+  `--dry-run` it errors honestly: nothing to upload to yet.
+- **Benchmark-found compiler bugs fixed**: trailing `if/else` in tail
+  position now returns (was silently fallthrough-zero); `as` casts are
+  real AST nodes with target typing (were discarded by the parser, so
+  `51.25 as i64` printed as float); `json_count_objects` codegen arm
+  added (was implicit-declaration C). Regression fixture
+  `tests-rs/fixtures/tail_cast.ail`; registry suite
+  `tests-rs/check_registry.sh` (local fake registry + `file://` git,
+  tamper/sha/traversal negatives) wired into `check_toolchain.sh`.
+  Stale `15_rle_checksum/expected.txt` corrected (all four languages
+  produce 1832519941).
+- **Agent benchmark v2** (`benchmarks/agent_v2/run.sh`, shell, no
+  Python): 20 tasks, 20/20 correct in AIL/Rust/Python/C. Headline
+  (chars/4 proxy, medians, Linux x86_64, 2026-12-29): source tokens
+  AIL 1258 / Rust 1330 / Python 834 / C 1769; check latency AIL 5 ms /
+  rustc 40 ms / py_compile 54 ms; diagnostic tokens AIL 25 / rustc
+  JSON 587 / Python traceback 51; runtime AIL/Rust/C 4 ms, Python
+  29 ms; binary AIL 112 KB / Rust 4.6 MB / C 16 KB. AIL loses on
+  Python conciseness, C binary size, spec-injection cost (~642 proxy
+  tokens once per session), and ecosystem size. Full caveats in
+  `benchmarks/agent_v2/RESULTS.md`; README updated to v2 numbers.

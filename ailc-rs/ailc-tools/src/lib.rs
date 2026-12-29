@@ -183,6 +183,7 @@ fn collect_reads(expr: &Expr, reads: &mut HashSet<String>) {
             }
         }
         Expr::Try(inner) => collect_reads(inner, reads),
+        Expr::Cast { expr, .. } => collect_reads(expr, reads),
         Expr::IfExpr { cond, then_e, else_e } => {
             collect_reads(cond, reads);
             collect_reads(then_e, reads);
@@ -788,6 +789,7 @@ fn extract_calls_expr(e: &Expr, calls: &mut BTreeSet<String>) {
             }
         }
         Expr::Unary { operand, .. } | Expr::Try(operand) => extract_calls_expr(operand, calls),
+        Expr::Cast { expr, .. } => extract_calls_expr(expr, calls),
         Expr::Binary { left, right, .. } => {
             extract_calls_expr(left, calls);
             extract_calls_expr(right, calls);
