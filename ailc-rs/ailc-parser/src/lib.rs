@@ -309,6 +309,32 @@ impl<'a> Parser<'a> {
         Self { tokens, pos: 0, parse_depth: 0, expr_depth: 0, fstring_depth }
     }
 
+    /// Honesty gate (v2 Phase 1): only `@pre`/`@post`/`@diff` have semantics in
+    /// ailc-rs. Known-but-unimplemented attributes and unknown attributes are
+    /// hard errors, never silently skipped. `on_method` additionally rejects
+    /// `@pre`/`@post`/`@diff`, which impl/trait methods do not carry yet.
+    fn check_attribute(&self, name: &str, line: usize, col: usize, on_method: bool) -> Result<(), String> {
+        match name {
+            "pre" | "post" | "diff" if !on_method => Ok(()),
+            "pre" | "post" | "diff" => Err(format!(
+                "E0002: attribute @{} is not yet supported on impl methods in ailc-rs at {}:{}",
+                name, line, col
+            )),
+            "derive" | "test" | "prop" | "bench" | "kernel" => Err(format!(
+                "E0002: attribute @{} is not yet supported in ailc-rs (planned for v2 Phase 2) at {}:{}",
+                name, line, col
+            )),
+            "" => Err(format!(
+                "E0002: malformed attribute, expected @name at {}:{}",
+                line, col
+            )),
+            other => Err(format!(
+                "E0002: unknown attribute @{} at {}:{}",
+                other, line, col
+            )),
+        }
+    }
+
     fn enter_parse(&mut self) -> Result<(), String> {
         self.parse_depth += 1;
         if self.parse_depth > MAX_PARSE_DEPTH {
@@ -582,15 +608,27 @@ impl<'a> Parser<'a> {
                 } else {
                     String::new()
                 };
+                self.check_attribute(&attr_name, at_span.line, at_span.col, false)?;
+                if attr_name == "diff" && self.cur().kind == "LPAREN" {
+                    return Err(format!(
+                        "E0002: attribute @diff takes no arguments at {}:{}",
+                        at_span.line, at_span.col
+                    ));
+                }
+                if (attr_name == "pre" || attr_name == "post") && self.cur().kind != "LPAREN" {
+                    return Err(format!(
+                        "E0002: attribute @{} requires a parenthesized condition at {}:{}",
+                        attr_name, at_span.line, at_span.col
+                    ));
+                }
                 if self.cur().kind == "LPAREN" {
                     if attr_name == "pre" || attr_name == "post" {
                         self.advance(); // consume '('
-                        if let Ok(cond_expr) = self.parse_expr() {
-                            if attr_name == "pre" {
-                                pre_conds.push((cond_expr, at_span.line, at_span.col));
-                            } else {
-                                post_conds.push((cond_expr, at_span.line, at_span.col));
-                            }
+                        let cond_expr = self.parse_expr()?;
+                        if attr_name == "pre" {
+                            pre_conds.push((cond_expr, at_span.line, at_span.col));
+                        } else {
+                            post_conds.push((cond_expr, at_span.line, at_span.col));
                         }
                         // Sync to matching RPAREN
                         let mut d = 1usize;
@@ -602,20 +640,21 @@ impl<'a> Parser<'a> {
                             }
                             self.advance();
                         }
-                    } else {
-                        self.advance();
-                        let mut d = 1usize;
-                        while d > 0 && self.cur().kind != "EOF" {
-                            if self.cur().kind == "LPAREN" { d += 1; }
-                            else if self.cur().kind == "RPAREN" { d -= 1; }
-                            self.advance();
-                        }
                     }
                 }
             }
             if self.cur().kind == "EOF" { break; }
 
             let is_pub = self.eat("PUB");
+            if (has_diff || !pre_conds.is_empty() || !post_conds.is_empty())
+                && self.cur().kind != "FN"
+                && self.cur().kind != "ASYNC"
+            {
+                return Err(format!(
+                    "E0002: @pre/@post/@diff are only valid on fn declarations at {}:{}",
+                    self.cur().span.line, self.cur().span.col
+                ));
+            }
             match self.cur().kind.as_str() {
                 "USE" => {
                     self.advance();
@@ -808,8 +847,14 @@ impl<'a> Parser<'a> {
         while self.cur().kind != "RBRACE" && self.cur().kind != "EOF" {
             while self.cur().kind == "DOC_COMMENT" { self.advance(); }
             while self.cur().kind == "AT" {
+                let at_span = self.cur().span.clone();
                 self.advance();
-                self.eat("IDENT");
+                let attr_name = if self.cur().kind == "IDENT" {
+                    self.advance().value.clone()
+                } else {
+                    String::new()
+                };
+                self.check_attribute(&attr_name, at_span.line, at_span.col, true)?;
                 if self.cur().kind == "LPAREN" {
                     self.advance();
                     let mut d = 1usize;
@@ -1475,6 +1520,140 @@ impl<'a> Parser<'a> {
 
 pub fn parse(tokens: &[Token]) -> Result<ProgramSummary, String> {
     Parser::new(tokens).parse_program()
+}
+
+/// Honesty warnings (v2 Phase 1): `spawn` bodies execute inline sequentially
+/// in the C11 backend and `async fn`/`.await` are parsed but never lowered to
+/// concurrency. Existing examples rely on the sequential behavior, so this
+/// warns loudly (stderr via the CLI) instead of rejecting. Warnings do not
+/// change exit codes. `Stmt::Spawn` carries no span, so spawn/await warnings
+/// point at the enclosing fn.
+pub fn concurrency_warnings(prog: &ProgramSummary) -> Vec<Diag> {
+    fn walk_expr(e: &Expr, f: &FnDecl, out: &mut Vec<Diag>) {
+        match e {
+            Expr::Unary { op, operand } => {
+                if op == "await" {
+                    out.push(Diag {
+                        code: "W0602",
+                        line: f.line,
+                        col: f.col,
+                        msg: format!(
+                            ".await in fn {} is a no-op: async is not implemented in ailc-rs, expression evaluates synchronously",
+                            f.name
+                        ),
+                        fix: "remove .await or wait for async support".to_string(),
+                    });
+                }
+                walk_expr(operand, f, out);
+            }
+            Expr::Binary { left, right, .. } => {
+                walk_expr(left, f, out);
+                walk_expr(right, f, out);
+            }
+            Expr::Call { callee, args, .. } => {
+                walk_expr(callee, f, out);
+                for a in args { walk_expr(a, f, out); }
+            }
+            Expr::Launch { cfg_args, args, .. } => {
+                for a in cfg_args.iter().chain(args.iter()) { walk_expr(a, f, out); }
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                walk_expr(receiver, f, out);
+                for a in args { walk_expr(a, f, out); }
+            }
+            Expr::Field { object, .. } => walk_expr(object, f, out),
+            Expr::Index { object, index } => {
+                walk_expr(object, f, out);
+                walk_expr(index, f, out);
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, v) in fields { walk_expr(v, f, out); }
+            }
+            Expr::ArrayLit(items) | Expr::TupleLit(items) => {
+                for i in items { walk_expr(i, f, out); }
+            }
+            Expr::Try(inner) => walk_expr(inner, f, out),
+            Expr::IfExpr { cond, then_e, else_e } => {
+                walk_expr(cond, f, out);
+                walk_expr(then_e, f, out);
+                walk_expr(else_e, f, out);
+            }
+            Expr::Match { scrutinee, arm_bodies, .. } => {
+                walk_expr(scrutinee, f, out);
+                for b in arm_bodies { walk_stmts(b, f, out); }
+            }
+            Expr::Closure { body, .. } => walk_stmts(body, f, out),
+            _ => {}
+        }
+    }
+    fn walk_stmts(stmts: &[Stmt], f: &FnDecl, out: &mut Vec<Diag>) {
+        for s in stmts {
+            match s {
+                Stmt::Spawn { body } => {
+                    out.push(Diag {
+                        code: "W0601",
+                        line: f.line,
+                        col: f.col,
+                        msg: format!(
+                            "spawn in fn {} executes inline sequentially, not on a thread: concurrency is not implemented in ailc-rs",
+                            f.name
+                        ),
+                        fix: "remove spawn or wait for thread support".to_string(),
+                    });
+                    walk_stmts(body, f, out);
+                }
+                Stmt::Let { value, .. } => walk_expr(value, f, out),
+                Stmt::Assign { target_expr, value, .. } => {
+                    walk_expr(target_expr, f, out);
+                    walk_expr(value, f, out);
+                }
+                Stmt::Return { value, .. } => {
+                    if let Some(v) = value { walk_expr(v, f, out); }
+                }
+                Stmt::If { cond, then_body, else_body } => {
+                    walk_expr(cond, f, out);
+                    walk_stmts(then_body, f, out);
+                    walk_stmts(else_body, f, out);
+                }
+                Stmt::While { cond, body } => {
+                    walk_expr(cond, f, out);
+                    walk_stmts(body, f, out);
+                }
+                Stmt::For { start, end, body, .. } => {
+                    walk_expr(start, f, out);
+                    walk_expr(end, f, out);
+                    walk_stmts(body, f, out);
+                }
+                Stmt::Loop { body } => walk_stmts(body, f, out),
+                Stmt::Expr(e) => walk_expr(e, f, out),
+                Stmt::Break | Stmt::Continue => {}
+            }
+        }
+    }
+    fn walk_fn(f: &FnDecl, out: &mut Vec<Diag>) {
+        if f.is_async {
+            out.push(Diag {
+                code: "W0602",
+                line: f.line,
+                col: f.col,
+                msg: format!(
+                    "async fn {} runs synchronously: async is not implemented in ailc-rs",
+                    f.name
+                ),
+                fix: "remove async or wait for async support".to_string(),
+            });
+        }
+        walk_stmts(&f.body, f, out);
+    }
+    let mut out = Vec::new();
+    for f in &prog.functions { walk_fn(f, &mut out); }
+    for imp in &prog.impls {
+        for m in &imp.methods { walk_fn(m, &mut out); }
+    }
+    for t in &prog.traits {
+        for m in &t.methods { walk_fn(m, &mut out); }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------

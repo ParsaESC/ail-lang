@@ -236,3 +236,35 @@ This document separates what is **implemented & verified by execution**, **emitt
   - Cross-platform zero-cargo installers (`scripts/install.sh` for Linux/macOS, `scripts/install.ps1` for Windows PowerShell) with `--from-source` and `--verify-sha256` support, plus zero-cargo Homebrew formula template (`packaging/homebrew/ail.rb`).
   - Public launch documentation: rewritten `README.md` (5-minute quickstart + honest 20-task benchmark table), `docs/INTEROP.md` (C ABI & Python `ctypes`), and `CHANGELOG.md` (`v3.1.0` -> `v1.0.0-rc1`).
   - Native `ailc-rs --version` / `-V` flag and synchronized `1.0.0-rc1` version across Python `ailc`, `ailc-rs`, `AIL_SPEC_MINI.md`, and `GAPS.md`.
+
+## v2 Phase 1 — Honesty Fixes (branch `feat/v2-python-free-selfhost`, 2026-12-29)
+
+- **Unknown attributes no longer silently pass**: ailc-rs previously skipped
+  every attribute except `@pre`/`@post`/`@diff`. Now unknown attributes are a
+  hard `E0002` error (exit 1, compact-JSON shape unchanged), and
+  known-but-unimplemented `@derive`/`@test`/`@prop`/`@bench`/`@kernel` error
+  as "not yet supported in ailc-rs (planned for v2 Phase 2)". `@pre`/`@post`
+  require a parenthesized condition, `@diff` takes no arguments,
+  `@pre`/`@post`/`@diff` are fn-only, and attributes on impl methods error
+  (contracts/diff are not carried on methods yet). By design this makes
+  `examples/05_generic_library` (`@derive`), `examples/07_gpu_kernel`
+  (`@kernel`), and `tools/ail_kv` (`@prop`/`@test`) fail `ailc-rs check`
+  until Phase 2 implements those attributes; the other 58 repo `.ail` files
+  under `examples/ apps/ stdlib/ tools/ frameworks/` still pass. Regression
+  coverage: `tests-rs/check_honesty.sh` (12 cases).
+- **`spawn`/`async` are sequential, and now say so**: `spawn` bodies execute
+  inline in the C11 backend (not on a thread) and `async fn`/`.await` are
+  parsed but never lowered. Because `examples/03_async_web_server` and
+  `examples/04_systems_program` rely on the current sequential behavior,
+  Phase 1 keeps the behavior and emits loud stderr warnings from
+  `check`/`build`/`run`/`emit-c` (`W0601` spawn, `W0602` async/await; exit
+  code unchanged, `--compact-json` stdout unaffected). Real threads/async
+  are not implemented. MCP/LSP do not surface these warnings yet.
+- **Auto-fix scope correction**: the native Rust auto-fixer covers 3 fix
+  classes (missing semicolon, missing `mut`, redundant `mut`), not 10. The
+  10-class figure belongs to the Python compiler being retired in Phase 2.
+- **Spec-mini advertises commands ailc-rs does not have yet**:
+  `AIL_SPEC_MINI.md` lists `ail test`, `ail fmt --check`, and `ail query SYM`;
+  none exist in the Rust CLI today (they are Python-compiler commands).
+  Treat spec-mini's command list as aspirational until Phase 2 ports or
+  removes them.

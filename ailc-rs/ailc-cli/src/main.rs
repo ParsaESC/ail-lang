@@ -241,6 +241,11 @@ fn run_frontend_checks(
     load_opts: &ailc_hir::HirLoadOptions,
 ) -> Result<ailc_hir::HirProgram, Vec<ailc_parser::Diag>> {
     let hir = ailc_hir::load_and_lower(path, load_opts)?;
+    // Honesty warnings (spawn/async sequential semantics) go to stderr so
+    // --compact-json stdout stays machine-readable; exit code is unchanged.
+    for w in ailc_parser::concurrency_warnings(&hir.merged) {
+        eprintln!("warning {}:{}:{}: {} (fix: {})", w.code, w.line, w.col, w.msg, w.fix);
+    }
     let mut diags = ailc_parser::check_symbols_and_arity(&hir.merged);
     for d in ailc_typeck::check_program(&hir.merged).diags {
         if !diags

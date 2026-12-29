@@ -1551,7 +1551,8 @@ impl<'a> Codegen<'a> {
                 Ok(())
             }
             Stmt::Spawn { body } => {
-                // Execute inline sequentially in C11 backend
+                // NOT a thread: executes inline sequentially. The CLI warns
+                // (W0601 via ailc_parser::concurrency_warnings); see GAPS.md.
                 out.push_str(&format!("{}{{\n", pad));
                 self.emit_block(body, out)?;
                 out.push_str(&format!("{}}}\n", pad));
