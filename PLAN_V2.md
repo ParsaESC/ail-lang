@@ -59,7 +59,7 @@ Audit verdicts (code-verified, three parallel reviews):
 - Self-hosting prerequisites: iterators, generic collections, escaping
   closures (Phase 3 items 1-3) plus a verdict on the 3,060-line C runtime.
 
-## Phase 2 — Python removal
+## Phase 2 — Python removal (complete 2026-12-29, slice 6)
 
 - Port or retire LLVM/WASM/CUDA/ROCm backends per Phase 1 verdicts.
   CUDA/ROCm emit-only code that never ran on hardware is a retire candidate.

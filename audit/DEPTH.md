@@ -1,5 +1,10 @@
 # AIL v3.3.0 — Honest Framework & Subsystem Depth Audit
 
+> **Historical (pre-v2):** this document describes the retired Python
+> compiler era. Python was deleted in v2 Phase 2; see GAPS.md and
+> PLAN_V2.md for current truth. Kept as record, not current claims.
+
+
 Every framework in `frameworks/` is classified honestly by its actual executable capability rather than line or struct counts.
 
 | Framework | Classification | What It Actually Does Today | What Is Not Implemented |

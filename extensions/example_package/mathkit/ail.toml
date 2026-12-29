@@ -2,8 +2,8 @@
 name = "mathkit"
 version = "0.1.0"
 edition = "2026"
-description = "Reusable AIL math utilities package"
+
+[build]
 entry = "src/lib.ail"
-lib = "src/lib.ail"
 
 [dependencies]

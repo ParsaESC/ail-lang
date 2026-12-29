@@ -1,17 +1,23 @@
-.PHONY: build-runtime test bench doc dist clean
+# AIL v2 Makefile — Python-free. Compiler is ailc-rs (Rust, zero external
+# crates, plain rustc); tests are the tests-rs suites.
+.PHONY: build test verify bench doc clean
 
-build-runtime:
-	gcc -std=c11 -O3 -march=native -fPIC -Wall -Wextra -Werror -Iruntime/include -c runtime/src/ail_runtime.c -o runtime/libailrt.o
-	ar rcs runtime/libailrt.a runtime/libailrt.o
+build:
+	sh ailc-rs/build.sh
 
-test: build-runtime
-	python3 -m unittest discover -s tests -v
+test: build
+	sh tests-rs/check_honesty.sh
+	sh tests-rs/check_toolchain.sh
+	sh tests-rs/run_cases.sh
 
-bench: build-runtime
-	python3 benchmarks/run_benchmarks.py
+verify: build
+	./ailc-rs/target/ailc-rs verify examples/01_hello_world/main.ail
 
-doc:
-	./bin/ail doc stdlib -o docs/stdlib --title "AIL Standard Library API Reference"
+bench: build
+	./ailc-rs/target/ailc-rs bench --check examples/01_hello_world/main.ail 100
+
+doc: build
+	./ailc-rs/target/ailc-rs doc stdlib -o docs/stdlib --title "AIL Standard Library API Reference"
 
 clean:
-	rm -rf runtime/libailrt.o runtime/libailrt.a examples/*/target
+	rm -rf ailc-rs/target examples/*/target

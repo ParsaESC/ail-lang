@@ -16,13 +16,6 @@ build/
 # Rust lockfile (ailc-rs builds zero-dep with rustc directly)
 ailc-rs/Cargo.lock
 
-# Python caches
-__pycache__/
-*.pyc
-*.pyo
-.pytest_cache/
-.mypy_cache/
-
 # AIL caches & local deps
 .ail_cache/
 .ail_deps/

@@ -1471,3 +1471,141 @@ pub fn rename_symbol(source: &str, old: &str, new: &str) -> Result<RenameOutcome
         edits: positions,
     })
 }
+
+// ── Documentation generator (v2 Phase 2 slice 6) ────────────────────────
+// Native port of the retired Python `ailc/docgen.py` Markdown output
+// (the styled-HTML half is retired; Markdown renders everywhere agents
+// read). Extracts `///` doc comments attached to top-level declarations
+// plus struct/enum/trait/const/fn/extern signatures.
+
+fn doc_comment_before(lines: &[&str], decl_line: usize) -> Vec<String> {
+    // decl_line is 1-based; walk upward over attribute lines, then collect
+    // the contiguous `///` block immediately above.
+    let mut i = decl_line.saturating_sub(2);
+    loop {
+        let t = lines.get(i).map(|l| l.trim()).unwrap_or("");
+        if t.starts_with('@') && i > 0 {
+            i -= 1;
+            continue;
+        }
+        break;
+    }
+    let mut docs: Vec<String> = Vec::new();
+    loop {
+        let t = lines.get(i).map(|l| l.trim()).unwrap_or("");
+        if let Some(rest) = t.strip_prefix("///") {
+            docs.push(rest.trim().to_string());
+            if i == 0 {
+                break;
+            }
+            i -= 1;
+        } else {
+            break;
+        }
+    }
+    docs.reverse();
+    docs
+}
+
+fn find_decl_line(lines: &[&str], needle: &str) -> usize {
+    for (idx, l) in lines.iter().enumerate() {
+        if l.contains(needle) {
+            return idx + 1;
+        }
+    }
+    1
+}
+
+/// Generate Markdown API docs for `(module_name, source)` pairs.
+pub fn doc_markdown(title: &str, modules: &[(String, String)]) -> Result<String, String> {
+    let mut out = format!("# {}\n\n", title);
+    let mut sorted: Vec<&(String, String)> = modules.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    for (mod_name, src) in sorted {
+        let toks = ailc_lexer::tokenize(src)
+            .map_err(|e| format!("{}: lex error: {}", mod_name, e))?;
+        let prog = ailc_parser::parse(&toks)
+            .map_err(|e| format!("{}: parse error: {}", mod_name, e))?;
+        let lines: Vec<&str> = src.lines().collect();
+        out.push_str(&format!("## Module `{}`\n\n", mod_name));
+        // Module doc: leading /// block at top of file.
+        let mut lead: Vec<String> = Vec::new();
+        for l in &lines {
+            let t = l.trim();
+            if let Some(rest) = t.strip_prefix("///") {
+                lead.push(rest.trim().to_string());
+            } else {
+                break;
+            }
+        }
+        if !lead.is_empty() {
+            out.push_str(&lead.join("\n"));
+            out.push_str("\n\n");
+        }
+        for st in &prog.structs {
+            let fields: Vec<String> = st
+                .fields
+                .iter()
+                .map(|(n, t)| format!("{}: {}", n, t))
+                .collect();
+            out.push_str(&format!("### `struct {} {{ {} }}`\n\n", st.name, fields.join(", ")));
+            let line = find_decl_line(&lines, &format!("struct {}", st.name));
+            let docs = doc_comment_before(&lines, line);
+            if !docs.is_empty() {
+                out.push_str(&docs.join("\n"));
+                out.push_str("\n\n");
+            }
+        }
+        for en in &prog.enums {
+            let vars: Vec<String> = en
+                .variants
+                .iter()
+                .map(|v| {
+                    if v.payload_types.is_empty() {
+                        v.name.clone()
+                    } else {
+                        format!("{}({})", v.name, v.payload_types.join(", "))
+                    }
+                })
+                .collect();
+            out.push_str(&format!("### `enum {} {{ {} }}`\n\n", en.name, vars.join(", ")));
+            let line = find_decl_line(&lines, &format!("enum {}", en.name));
+            let docs = doc_comment_before(&lines, line);
+            if !docs.is_empty() {
+                out.push_str(&docs.join("\n"));
+                out.push_str("\n\n");
+            }
+        }
+        for tr in &prog.traits {
+            out.push_str(&format!(
+                "### `trait {} {{ {} }}`\n\n",
+                tr.name,
+                tr.method_names.join(", ")
+            ));
+        }
+        for c in &prog.consts {
+            out.push_str(&format!("### `const {}: {}`\n\n", c.name, c.ty));
+        }
+        let emit_fn = |f: &ailc_parser::FnDecl, out: &mut String| {
+            let params: Vec<String> = f
+                .param_types
+                .iter()
+                .map(|(n, t)| format!("{}: {}", n, t))
+                .collect();
+            let ret = if f.return_type.is_empty() { "void" } else { &f.return_type };
+            out.push_str(&format!("### `fn {}({}) -> {}`\n\n", f.name, params.join(", "), ret));
+            let docs = doc_comment_before(&lines, f.line);
+            if !docs.is_empty() {
+                out.push_str(&docs.join("\n"));
+                out.push_str("\n\n");
+            }
+        };
+        for f in &prog.functions {
+            emit_fn(f, &mut out);
+        }
+        for f in &prog.extern_fns {
+            emit_fn(f, &mut out);
+        }
+    }
+    Ok(out)
+}

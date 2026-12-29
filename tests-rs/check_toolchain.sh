@@ -323,9 +323,9 @@ out=$("$BIN" fuzz-batch < "$TMP/fuzz_a.bin" 2>&1); code=$?
 # failed on implicit decl / scalar indexing). Every examples/*/main.ail
 # either runs here or is listed in the skip table with a reason.
 #   SKIP 03_async_web_server: blocking HTTP server (network); build-only below
-#   SKIP 07_gpu_kernel: @kernel retired in v2, hard E0002 by design
-#   SKIP 08/10/11: no main.ail (python/wasm/onnx interop harnesses)
-#   SKIP 09_c_libc_interop: needs helper.c linked; Rust CLI has no --link-c yet
+#   SKIP 11_onnx_interop: no main.ail (library-style interop source)
+#   07/08/10 moved to archive/retired-examples/ in slice 6 (Python deletion)
+#   09_c_libc_interop runs below via --link-c helper.c (slice 6)
 run_example() {
     ex_name=$1; shift
     out=$(timeout 60 "$BIN" run "examples/$ex_name/main.ail" "$@" </dev/null 2>&1); code=$?
@@ -352,8 +352,23 @@ run_example 21_embedded_nostd
 # 03: compiles (http_serve wiring) but must not block the suite serving
 out=$(timeout 60 "$BIN" build examples/03_async_web_server/main.ail -o "$TMP/ex03" </dev/null 2>&1); code=$?
 [ "$code" -eq 0 ] && ok example_build_03_async_web_server || bad example_build_03_async_web_server "exit=$code: $out"
-# 07: @kernel honesty error, not a silent pass
-out=$("$BIN" check --compact-json examples/07_gpu_kernel/main.ail 2>&1); code=$?
+# 09: C FFI with --link-c helper.c (native since slice 6)
+out=$(timeout 60 "$BIN" run examples/09_c_libc_interop/main.ail --link-c examples/09_c_libc_interop/helper.c </dev/null 2>&1); code=$?
+[ "$code" -eq 0 ] && contains example_run_09_c_libc_interop "$out" "gcd(1071, 462) = 21" || bad example_run_09_c_libc_interop "exit=$code: $out"
+# --shared / --debug build flags (slice 6)
+out=$(timeout 60 "$BIN" build examples/01_hello_world/main.ail --shared -o "$TMP/libhello.so" </dev/null 2>&1); code=$?
+[ "$code" -eq 0 ] && [ -f "$TMP/libhello.so" ] && ok build_shared || bad build_shared "exit=$code: $out"
+out=$(timeout 60 "$BIN" build examples/01_hello_world/main.ail --debug -o "$TMP/hello_dbg" </dev/null 2>&1); code=$?
+[ "$code" -eq 0 ] && ok build_debug || bad build_debug "exit=$code: $out"
+out=$("$TMP/hello_dbg" 2>&1); code=$?
+[ "$code" -eq 0 ] && contains build_debug_runs "$out" "Hello, AIL!" || bad build_debug_runs "exit=$code: $out"
+# doc: Markdown from /// comments (slice 6)
+out=$("$BIN" doc stdlib --title "AIL Standard Library API Reference" -o "$TMP/api.md" --json 2>&1); code=$?
+[ "$code" -eq 0 ] && contains doc_json "$out" '"ok":true' || bad doc_json "exit=$code: $out"
+grep -q '## Module `alloc`' "$TMP/api.md" && ok doc_module_section || bad doc_module_section "no alloc module in api.md"
+grep -q 'fn align_up' "$TMP/api.md" && ok doc_fn_signature || bad doc_fn_signature "no align_up signature in api.md"
+# 07 (archived): @kernel honesty error, not a silent pass
+out=$("$BIN" check --compact-json archive/retired-examples/07_gpu_kernel/main.ail 2>&1); code=$?
 [ "$code" -eq 1 ] && contains example_07_kernel_retired "$out" '@kernel is not yet supported' || bad example_07_kernel_retired "exit=$code: $out"
 
 if [ "$fail" -ne 0 ]; then echo "TOOLCHAIN TESTS FAILED"; exit 1; fi

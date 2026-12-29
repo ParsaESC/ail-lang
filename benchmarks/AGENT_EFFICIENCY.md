@@ -1,5 +1,9 @@
 # AIL v4.16.0 Objective Agent-Efficiency Benchmark Report
 
+> **Historical (pre-v2):** measurements/record from the Python-compiler
+> era; runners deleted in v2 Phase 2, task subjects kept as data.
+
+
 All measurements were executed live on Linux x86_64 (`gcc 12.2.0`, `rustc 1.63.0`, `python3 3.11.2`).
 
 > **Tokenizer Note**: `tiktoken` is not installed in this sandbox. Token counts use a deterministic BPE-proxy regex tokenizer (`[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[^\sA-Za-z0-9_]+`) alongside `chars / 4`.

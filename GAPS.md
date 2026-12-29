@@ -464,3 +464,58 @@ This document separates what is **implemented & verified by execution**, **emitt
   table (03 blocking server build-only, 07 `@kernel` retired, 08/10/11 no
   `main.ail`, 09 needs `helper.c` linking the Rust CLI cannot do yet), so
   check-pass-but-run-fail cannot regress silently.
+
+## v2 Phase 2 slice 6 — Python deleted (Phase 2 complete, 2026-12-29)
+
+- **Python is gone from the toolchain**: `ailc/` (13,071 lines), `bin/ail`,
+  `tests/*.py`, `scripts/*.py`, `tools/fuzz_ailc_rs.py`, benchmark runners,
+  and the Python plugin examples were deleted. Remaining `.py` files are
+  only the 20 benchmark task subjects under
+  `benchmarks/agent_efficiency/` (comparison data, not tooling). The repo
+  builds, tests, and runs with no Python installed (gate verified with a
+  Python-free PATH; see slice report). `numpy_eval`/`py_eval_f64` remain
+  as *optional runtime interop* only: calling them shells out to a
+  user-installed python3+NumPy and must never receive untrusted input;
+  nothing in build/test/run needs them.
+- **Last deletion blockers ported**: `build --shared` (`.so`/`.dylib`/
+  `.dll`, `-fPIC`), `build --debug` (`-g -O0`), `build/run --link-c f.c`
+  (repeatable; `examples/09_c_libc_interop` now runs in the toolchain
+  suite), and `ailc-rs doc [file-or-dir] [-o out.md] [--title T] [--json]`
+  (Markdown from `///` comments; the Python docgen HTML half retired,
+  `docs/stdlib/index.html` deleted, `api.md` regenerated natively).
+- **WASM retired, not ported** (decision): the Python emitter was a
+  345-line scalar subset (no memory/strings/runtime), so a faithful port
+  would ship a toy. Examples 07 (`@kernel`), 08 (Python/NumPy interop),
+  and 10 (WASM) moved to `archive/retired-examples/` with a README;
+  corpus sweep is now 57/57 `check` pass under
+  `examples/ apps/ stdlib/ tools/ frameworks/`.
+- **CI/release Python-free**: legacy `linux.yml`/`macos.yml`/`windows.yml`
+  deleted; `ci.yml` runs build + honesty + toolchain + frozen cases +
+  ASan apps + fuzz on Linux/macOS and build + native smoke + Winsock
+  smoke on Windows, with no `setup-python` anywhere. `release.yml`
+  builds per-OS `ailc-rs` archives (binary + `share/ail` runtime/stdlib/
+  spec) with `SHA256SUMS` and creates a GitHub Release; no `|| true`
+  masking. Windows/macOS CI steps are symmetric and simple but were
+  **not executed here** (Linux-only sandbox) — first real run is the
+  verification. Homebrew formula remains a template (placeholder
+  sha256, v1.0.0 URL) until the v2 tag exists.
+- **Makefile rewritten** around `ailc-rs` (build/test/verify/bench/doc);
+  root `install.sh` delegates to `scripts/install.sh`, whose Python
+  checksum branch was removed (`sha256sum`/`shasum` only);
+  `scripts/install.ps1` was already Python-free. Dockerfile rewritten
+  (rustc build stage, no Python/Node).
+- **Docs honesty pass**: README/README.fa (v2.0.0-dev, Python-free,
+  benchmark table labeled historical v1.0.0 measurement), ROADMAP,
+  CHANGELOG v2 entry, CONTRIBUTING, SECURITY, STYLE_GUIDE,
+  COMPATIBILITY, VERSIONING, INTEROP, book, tutorials, playground
+  (WASM example relabeled as JS simulation), `AIL.agent.md` regenerated
+  via `ailc-rs context`, historical banners on `docs/api/`,
+  `docs/architecture/`, `migration/`, and pre-v2 `audit/` ledgers.
+  `AIL_SPEC_MINI.md` lists `doc` + build flags, 2,581 chars (~645
+  BPE-proxy tokens, under the 650 budget).
+- **Known remaining gaps** (unchanged): `async`/`await` synchronous with
+  `W0602`; `@kernel` hard `E0002` by design; `refactor extract` pending;
+  fuzz fix-on-mutated/MCP-LSP framing/ASan stages not ported;
+  spawn-then-consumer-loop join limitation; LSP completion/incremental
+  sync and MCP HTTP are Phase 3; unknown CLI flags are still swallowed
+  as positionals (e.g. `--target cuda` builds native) — Phase 3 fix.

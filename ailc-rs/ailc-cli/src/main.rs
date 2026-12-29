@@ -8,8 +8,9 @@
 //!   ailc-rs --compact-json [-I <dir>] <file>                       -> alias for `check --compact-json <file>`
 //!   ailc-rs fix [--all] [--json] [-I <dir>] <file>                 -> native idempotent auto-fix
 //!   ailc-rs emit-c <file> [-o out.c] [--release] [-I <dir>]        -> emit strict ISO C11
-//!   ailc-rs build <file> [-o out] [--release] [-I <dir>]           -> compile to native binary via cc/gcc
-//!   ailc-rs run <file> [--release] [-I <dir>] [-- args...]         -> compile to temp binary, execute, clean up
+//!   ailc-rs build <file> [-o out] [--release] [--debug] [--shared] [--link-c f.c]... [-I <dir>] -> native binary/shared lib via cc/gcc
+//!   ailc-rs run <file> [--release] [--debug] [--link-c f.c]... [-I <dir>] [-- args...] -> compile to temp binary, execute, clean up
+//!   ailc-rs doc [file-or-dir] [-o out.md] [--title T] [--json]     -> Markdown API docs from /// comments
 //!   ailc-rs bench [file-or-dir] [iters] [--json]                   -> run @bench fns (warmup + timed iters, ns/iter)
 //!   ailc-rs bench --check <file> [iters]                           -> time N frontend check iterations, median ms
 //!   ailc-rs test [file-or-dir] [--json] [--repro SEED] [-I <dir>]  -> run @test/@prop cases (per-test isolation)
@@ -86,6 +87,10 @@ struct CliOpts {
     check_only: bool,
     deny_warnings: bool,
     seed: Option<i64>,
+    shared: bool,
+    debug: bool,
+    link_c: Vec<PathBuf>,
+    title: Option<String>,
 }
 
 fn parse_cli_args(args: &[String]) -> CliOpts {
@@ -104,6 +109,10 @@ fn parse_cli_args(args: &[String]) -> CliOpts {
     let mut check_only = false;
     let mut deny_warnings = false;
     let mut seed: Option<i64> = None;
+    let mut shared = false;
+    let mut debug = false;
+    let mut link_c: Vec<PathBuf> = Vec::new();
+    let mut title: Option<String> = None;
     let mut i = 2usize;
     let mut after_sep = false;
 
@@ -150,6 +159,36 @@ fn parse_cli_args(args: &[String]) -> CliOpts {
         }
         if a == "--release" {
             release = true;
+            i += 1;
+            continue;
+        }
+        if a == "--shared" {
+            shared = true;
+            i += 1;
+            continue;
+        }
+        if a == "--debug" {
+            debug = true;
+            i += 1;
+            continue;
+        }
+        if a == "--link-c" && i + 1 < args.len() {
+            link_c.push(PathBuf::from(&args[i + 1]));
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = a.strip_prefix("--link-c=") {
+            link_c.push(PathBuf::from(rest));
+            i += 1;
+            continue;
+        }
+        if a == "--title" && i + 1 < args.len() {
+            title = Some(args[i + 1].clone());
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = a.strip_prefix("--title=") {
+            title = Some(rest.to_string());
             i += 1;
             continue;
         }
@@ -225,6 +264,10 @@ fn parse_cli_args(args: &[String]) -> CliOpts {
         check_only,
         deny_warnings,
         seed,
+        shared,
+        debug,
+        link_c,
+        title,
     }
 }
 
@@ -333,17 +376,28 @@ fn run_frontend_checks(
     Ok(hir)
 }
 
+/// Native-build options shared by build/run/test/bench (v2 Phase 2:
+/// `--shared`/`--debug`/`--link-c` ported from the retired Python linker).
+#[derive(Clone, Default)]
+struct CompileOpts {
+    release: bool,
+    debug: bool,
+    shared: bool,
+    link_c: Vec<PathBuf>,
+}
+
 fn compile_c_to_binary(
     c_path: &Path,
     out_bin: &Path,
     runtime_dir: &Path,
-    release: bool,
+    copts: &CompileOpts,
 ) -> Result<(), String> {
+    let release = copts.release;
     let cc = env::var("AIL_CC").unwrap_or_else(|_| "gcc".to_string());
     let rt_c = runtime_dir.join("src/ail_runtime.c");
     let ai_c = runtime_dir.join("src/ail_ai.c");
     let rt_inc = runtime_dir.join("include");
-    let opt_flag = if release { "-O3" } else { "-O2" };
+    let opt_flag = if copts.debug { "-O0" } else if release { "-O3" } else { "-O2" };
     let extra_flags: Vec<String> = env::var("AIL_CC_FLAGS")
         .map(|v| v.split_whitespace().map(|x| x.to_string()).collect())
         .unwrap_or_default();
@@ -355,8 +409,14 @@ fn compile_c_to_binary(
         .arg("-Wall")
         .arg("-Wextra")
         .arg("-Werror")
-        .arg(opt_flag)
-        .arg("-c");
+        .arg(opt_flag);
+    if copts.debug {
+        cmd1.arg("-g");
+    }
+    if copts.shared {
+        cmd1.arg("-fPIC");
+    }
+    cmd1.arg("-c");
     for flag in &extra_flags {
         cmd1.arg(flag);
     }
@@ -375,6 +435,12 @@ fn compile_c_to_binary(
     cmd.arg("-std=c11")
         .arg("-Wno-unknown-pragmas")
         .arg(opt_flag);
+    if copts.debug {
+        cmd.arg("-g");
+    }
+    if copts.shared {
+        cmd.arg("-fPIC").arg("-shared");
+    }
     for flag in &extra_flags {
         cmd.arg(flag);
     }
@@ -383,6 +449,9 @@ fn compile_c_to_binary(
         .arg(&obj_path)
         .arg(&rt_c);
     if ai_c.is_file() { cmd.arg(&ai_c); }
+    for extra in &copts.link_c {
+        cmd.arg(extra);
+    }
     cmd
         .arg("-o")
         .arg(out_bin)
@@ -613,6 +682,81 @@ fn find_ail_files(target: &Path) -> Vec<PathBuf> {
     }
     out.sort();
     out
+}
+
+/// `ailc-rs doc [file-or-dir] [-o out.md] [--title T] [--json]`:
+/// Markdown API docs from `///` comments (native port of the retired
+/// Python docgen; HTML output retired). Stdout unless `-o` is given;
+/// a directory `-o` writes `<dir>/api.md` (old Makefile behavior).
+fn cmd_doc(opts: &CliOpts) -> i32 {
+    let target = PathBuf::from(opts.path.clone().unwrap_or_else(|| ".".to_string()));
+    let files = find_ail_files(&target);
+    if files.is_empty() {
+        eprintln!("doc: no .ail files under {}", target.display());
+        return 1;
+    }
+    let mut modules: Vec<(String, String)> = Vec::new();
+    for f in &files {
+        match fs::read_to_string(f) {
+            Ok(src) => {
+                let name = f
+                    .file_stem()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "module".to_string());
+                modules.push((name, src));
+            }
+            Err(e) => {
+                eprintln!("error reading {}: {}", f.display(), e);
+                return 1;
+            }
+        }
+    }
+    let title = opts.title.clone().unwrap_or_else(|| "AIL API Documentation".to_string());
+    let md = match ailc_tools::doc_markdown(&title, &modules) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("doc: {}", e);
+            return 1;
+        }
+    };
+    if let Some(out) = &opts.out_path {
+        let out_path = {
+            let p = PathBuf::from(out);
+            if p.is_dir() || out.ends_with('/') {
+                p.join("api.md")
+            } else {
+                p
+            }
+        };
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        if let Err(e) = fs::write(&out_path, &md) {
+            eprintln!("error writing {}: {}", out_path.display(), e);
+            return 1;
+        }
+        if opts.json {
+            println!(
+                "{{\"ok\":true,\"modules\":{},\"out\":\"{}\",\"bytes\":{}}}",
+                modules.len(),
+                escape_json(&out_path.to_string_lossy()),
+                md.len()
+            );
+        } else {
+            println!("Wrote {} ({} modules)", out_path.display(), modules.len());
+        }
+    } else if opts.json {
+        println!(
+            "{{\"ok\":true,\"modules\":{},\"bytes\":{}}}",
+            modules.len(),
+            md.len()
+        );
+    } else {
+        print!("{}", md);
+    }
+    0
 }
 
 fn cmd_fmt(opts: &CliOpts) -> i32 {
@@ -898,7 +1042,7 @@ fn cmd_bench(opts: &CliOpts) -> i32 {
             eprintln!("error writing temp C file");
             return 1;
         }
-        let comp = compile_c_to_binary(&tmp_c, &tmp_bin, &runtime_dir, true);
+        let comp = compile_c_to_binary(&tmp_c, &tmp_bin, &runtime_dir, &CompileOpts { release: true, ..Default::default() });
         let _ = fs::remove_file(&tmp_c);
         if let Err(e) = comp {
             let _ = fs::remove_file(&tmp_bin);
@@ -1116,7 +1260,7 @@ fn cmd_test(opts: &CliOpts) -> i32 {
             eprintln!("error writing temp C file");
             return 1;
         }
-        let comp = compile_c_to_binary(&tmp_c, &tmp_bin, &runtime_dir, false);
+        let comp = compile_c_to_binary(&tmp_c, &tmp_bin, &runtime_dir, &CompileOpts::default());
         let _ = fs::remove_file(&tmp_c);
         if let Err(e) = comp {
             let _ = fs::remove_file(&tmp_bin);
@@ -2009,7 +2153,7 @@ fn repl_eval(src: &str) -> Result<String, String> {
         "could not locate AIL runtime/src/ail_runtime.c".to_string()
     })?;
     fs::write(&tmp_c, &c_code).map_err(|e| e.to_string())?;
-    if let Err(e) = compile_c_to_binary(&tmp_c, &tmp_bin, &runtime_dir, false) {
+    if let Err(e) = compile_c_to_binary(&tmp_c, &tmp_bin, &runtime_dir, &CompileOpts::default()) {
         cleanup(&[]);
         return Err(e);
     }
@@ -2053,7 +2197,7 @@ fn main() {
         process::exit(run_fuzz_gen(&args));
     }
     if args.len() < 2 {
-        eprintln!("Usage: ailc-rs <init|lock|lex|parse|ast|hir|check|fix|emit-c|build|run|bench|test|fmt|lint|explain|index|context|query|refactor|verify|repl|map|mcp|lsp|fuzz-gen|fuzz-batch> [options] [file]");
+        eprintln!("Usage: ailc-rs <init|lock|lex|parse|ast|hir|check|fix|emit-c|build|run|bench|test|fmt|lint|explain|index|context|query|refactor|verify|repl|doc|map|mcp|lsp|fuzz-gen|fuzz-batch> [options] [file]");
         process::exit(2);
     }
     let mut opts = parse_cli_args(&args);
@@ -2121,6 +2265,7 @@ fn main() {
         "refactor" => process::exit(cmd_refactor(&opts)),
         "verify" => process::exit(cmd_verify(&opts)),
         "repl" => process::exit(cmd_repl(&opts)),
+        "doc" => process::exit(cmd_doc(&opts)),
         _ => {}
     }
 
@@ -2188,7 +2333,7 @@ fn main() {
     let path = match resolved_path {
         Some(p) => p,
         None => {
-            eprintln!("Usage: ailc-rs <init|lock|lex|parse|ast|hir|check|fix|emit-c|build|run|bench|test|fmt|lint|explain|index|context|query|refactor|verify|repl|map|mcp|lsp|fuzz-gen|fuzz-batch> [options] [file]");
+            eprintln!("Usage: ailc-rs <init|lock|lex|parse|ast|hir|check|fix|emit-c|build|run|bench|test|fmt|lint|explain|index|context|query|refactor|verify|repl|doc|map|mcp|lsp|fuzz-gen|fuzz-batch> [options] [file]");
             process::exit(2);
         }
     };
@@ -2261,14 +2406,16 @@ fn main() {
             };
             let out_bin = opts.out_path.map(PathBuf::from).unwrap_or_else(|| {
                 let p = Path::new(&path);
-                if cfg!(windows) { p.with_extension("exe") } else { p.with_extension("") }
+                if opts.shared {
+                    p.with_extension(if cfg!(windows) { "dll" } else if cfg!(target_os = "macos") { "dylib" } else { "so" })
+                } else if cfg!(windows) { p.with_extension("exe") } else { p.with_extension("") }
             });
             let tmp_c = unique_tmp_stem("ailc_rs_build").with_extension("c");
             if let Err(e) = fs::write(&tmp_c, &c_code) {
                 eprintln!("error writing temp C file: {}", e);
                 process::exit(1);
             }
-            let res = compile_c_to_binary(&tmp_c, &out_bin, &runtime_dir, opts.release);
+            let res = compile_c_to_binary(&tmp_c, &out_bin, &runtime_dir, &CompileOpts { release: opts.release, debug: opts.debug, shared: opts.shared, link_c: opts.link_c.clone() });
             let _ = fs::remove_file(&tmp_c);
             if let Err(e) = res {
                 eprintln!("{}", e);
@@ -2311,7 +2458,7 @@ fn main() {
                 eprintln!("error writing temp C file: {}", e);
                 process::exit(1);
             }
-            let comp = compile_c_to_binary(&tmp_c, &tmp_bin, &runtime_dir, opts.release);
+            let comp = compile_c_to_binary(&tmp_c, &tmp_bin, &runtime_dir, &CompileOpts { release: opts.release, debug: opts.debug, shared: false, link_c: opts.link_c.clone() });
             let _ = fs::remove_file(&tmp_c);
             if let Err(e) = comp {
                 let _ = fs::remove_file(&tmp_bin);

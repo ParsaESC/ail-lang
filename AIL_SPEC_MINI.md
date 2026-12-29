@@ -1,10 +1,10 @@
-# AIL 1.0.0 Spec Mini (1.0 Frozen)
-Statically typed zero-GC RAII systems/AI language (C11).
+# AIL Spec Mini (v2)
+Statically typed zero-GC RAII systems/AI language (C11, Python-free).
 
 ## Types
 - Prim: i64 i32 u64 usize f64 f32 bool str void
 - Owned: String VecI64 VecF64 VecStr MapI64 Tensor|Tensor<f64,[R,C]> Arena &T &mut T Option<T> Result<T,E> fn(T)->R
-- Bindings: `let x = 1;` `let mut y = 2;` `const N: i64 = 8;` `struct Pt { x: i64, y: i64 }` `Pt { x, y }` `enum E { A, B(i64) }`
+- Bindings: `let x = 1;` `let mut y = 2;` `const N: i64 = 8;` `struct Pt { x: i64 }` `Pt { x }` `enum E { A, B(i64) }`
 - Ownership: String/Vec/Map/Tensor/Arena move on assign; `.clone()` or `&x`/`&mut x` (NLL).
 
 ## Syntax
@@ -21,14 +21,14 @@ Statically typed zero-GC RAII systems/AI language (C11).
 ## Builtins
 - IO/Math: print println assert assert_eq assert_near min max clamp abs sqrt exp log sin cos pow
 - Vec/Map: vec_i64_new vec_str_new map_i64_new push get set has del len pop clear keys clone
-- Stdlib: fs_read_to_string fs_write_string fs_exists fs_remove fs_list_dir env_args env_get env_has env_cwd proc_run proc_exit time_monotonic_ms time_unix_ms time_sleep_ms
+- Stdlib: fs_read_to_string fs_write_string fs_exists fs_remove env_args env_get proc_run time_monotonic_ms time_sleep_ms
 - JSON/Net: json_is_valid json_escape json_has_key json_get_str json_get_i64 net_tcp_listen net_tcp_local_port net_tcp_accept net_tcp_connect net_tcp_send net_tcp_recv net_tcp_close
 - Str/AD: str_eq str_len str_find str_slice str_split_lines str_is_i64 str_parse_i64 tensor_zeros tensor_get tensor_set tensor_clone ad_matmul ad_add ad_tanh ad_relu ad_mse ad_backward ad_sgd_step
 
 ## CLI & Errors
 - `ailc-rs check f.ail --compact-json` `fix f.ail --all --json` `test f.ail --json --repro SEED` `verify --json`
 - `ailc-rs fmt f.ail --check` `lint f.ail --json` `bench f.ail [iters] --json` `explain CODE` `query SYM [dir]`
-- `ailc-rs index|context [dir] --json` `refactor rename f.ail OLD NEW` `repl` `run|build|map|init|lock|mcp|lsp`
+- `ailc-rs index|context [dir] --json` `refactor rename f.ail OLD NEW` `repl` `doc [dir] -o api.md` `run|build [--shared|--debug|--link-c f.c]|map|init|lock|mcp|lsp`
 - E0001 lex E0002 syntax E0201 type E0202 undef E0204 match E0205 trait E0301 shape E0401 move E0403 mut E0603 backend
 
 ## Example

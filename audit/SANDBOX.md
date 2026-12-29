@@ -1,5 +1,10 @@
 # AIL v3.1.0 Honest Sandbox Disclosure (`audit/SANDBOX.md`)
 
+> **Historical (pre-v2):** this document describes the retired Python
+> compiler era. Python was deleted in v2 Phase 2; see GAPS.md and
+> PLAN_V2.md for current truth. Kept as record, not current claims.
+
+
 ## Host Environment
 - **OS**: Linux 6.12.105+ x86_64 (Debian 12, glibc 2.36)
 - **CPU**: Intel Xeon Platinum 8481C (2 vCPUs, AVX-512F/FMA/VNNI/BF16/FP16)

@@ -11,16 +11,16 @@
 
 Please **do not** open public issues for undisclosed security vulnerabilities. Report suspected vulnerabilities privately to the maintainers with:
 
-1. Affected component (`ailc`, `ailc-rs`, `ailc-pkg`, `ailc-mcp`, `ailc-lsp`, or `runtime/src/ail_runtime.c`).
+1. Affected component (`ailc-rs`, `ailc-pkg`, `ailc-mcp`, `ailc-lsp`, or `runtime/src/ail_runtime.c`).
 2. Minimal reproducer (`.ail` source, `ail.toml`, JSON-RPC frame, or C harness).
-3. Compiler version (`ail info` / `ailc-rs --version`) and OS/architecture.
+3. Compiler version (`ailc-rs --version`) and OS/architecture.
 
 We aim to acknowledge reports within 48 hours and provide a fix or mitigation guidance within 7 days for high-severity issues.
 
 ## Threat Model & Safety Boundaries
 
 ### 1. Compiler & Tooling Hardening
-- **Bounded Recursion**: Both `ailc` (Python) and `ailc-rs` (Rust) enforce explicit depth caps (`MAX_PARSE_DEPTH = 128`, `MAX_EXPR_DEPTH = 128`, `MAX_FSTRING_DEPTH = 16`, `MAX_JSON_DEPTH = 64`), rejecting hostile nesting cleanly with `E0002` (exit code `1`) rather than overflowing the stack.
+- **Bounded Recursion**: `ailc-rs` (Rust) enforces explicit depth caps (`MAX_PARSE_DEPTH = 128`, `MAX_EXPR_DEPTH = 128`, `MAX_FSTRING_DEPTH = 16`, `MAX_JSON_DEPTH = 64`), rejecting hostile nesting cleanly with `E0002` (exit code `1`) rather than overflowing the stack.
 - **Integer Literals**: Out-of-range `i64` literals (`> 9223372036854775807` or `< -9223372036854775808` negated) are rejected at parse time (`E0002`) with truncated literal echoes (`<= 24` chars) to prevent diagnostic bloat.
 - **Package Path Safety (`ailc-pkg`)**: `ail.toml` rejects invalid `package.name` characters (must match `[A-Za-z0-9_-]`), rejects `build.entry` paths containing NULs, absolute paths, or `..` traversal outside the project root, and rejects dependency paths with NULs, absolute paths, or multi-level `../..` escapes. Use `ailc-rs build --locked` to enforce reproducible SHA-256 `ail.lock` verification.
 

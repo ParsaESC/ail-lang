@@ -1,4 +1,4 @@
-name: AIL Native Multi-OS CI
+name: AIL Native Multi-OS CI (Python-free since v2)
 
 on:
   push:
@@ -11,13 +11,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
       - name: Build ailc-rs (zero-cargo)
         run: ./ailc-rs/build.sh
-      - name: Run full unittest suite
-        run: python3 -m unittest discover -s tests -v
+      - name: Honesty suite (attributes, spawn/async warnings)
+        run: sh tests-rs/check_honesty.sh
+      - name: Toolchain suite (test/fmt/lint/derive/bench/fix/agent-core/examples)
+        run: sh tests-rs/check_toolchain.sh
+      - name: Frozen behavior cases (120, from the retired Python suite)
+        run: sh tests-rs/run_cases.sh
       - name: Strict ISO C11 + ASan/LSan/UBSan on all 3 dogfood apps
         env:
           ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1"
@@ -33,12 +34,10 @@ jobs:
               -o "/tmp/${app}_asan" -lm -lpthread
             "/tmp/${app}_asan" --self-test
           done
-      - name: Run deterministic fuzz smoke suite (native fuzz-gen | fuzz-batch)
+      - name: Deterministic fuzz smoke (native fuzz-gen | fuzz-batch)
         run: |
           set -euo pipefail
           ./ailc-rs/target/ailc-rs fuzz-gen --seed 4180 --count 15000 | ./ailc-rs/target/ailc-rs fuzz-batch
-      - name: Run release gate script
-        run: python3 scripts/verify_release.py --allow-ailc-rs-target --skip-tests
 
   windows-x86_64:
     name: Windows x86_64 (windows-latest)
@@ -48,15 +47,25 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
       - name: Build ailc-rs.exe (zero-cargo PowerShell)
         run: pwsh -File ailc-rs/build.ps1
-      - name: Run Python compiler & overflow/CI tests
+      - name: Native smoke (check/test/fmt/lint/doc + hello run)
         run: |
-          python -m unittest tests/test_v418_ci_and_overflow.py -v
-          python -m unittest tests/test_v416_parity_and_bench.py -v
+          $bin = ".\ailc-rs\target\ailc-rs.exe"
+          & $bin check --compact-json examples\01_hello_world\main.ail
+          if ($LASTEXITCODE -ne 0) { throw "check failed" }
+          & $bin test tools\ail_kv\main.ail
+          if ($LASTEXITCODE -ne 0) { throw "ailc-rs test failed" }
+          & $bin fmt --check examples\01_hello_world\main.ail
+          if ($LASTEXITCODE -ne 0) { throw "fmt --check failed" }
+          & $bin lint examples\01_hello_world\main.ail
+          if ($LASTEXITCODE -ne 0) { throw "lint failed" }
+          & $bin doc stdlib -o "$env:TEMP\ail_api.md" --json
+          if ($LASTEXITCODE -ne 0) { throw "doc failed" }
+          $out = & $bin run examples\01_hello_world\main.ail
+          if ($LASTEXITCODE -ne 0 -or ($out -notmatch "Hello, AIL!")) {
+              throw "hello run failed: $out"
+          }
       - name: Verify native .exe build + std::net Winsock2 / std::fs / std::time smoke
         run: |
           $tmpDir = Join-Path $env:TEMP "ail_win_smoke"
@@ -96,13 +105,14 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
       - name: Build ailc-rs via portable build.sh
         run: ./ailc-rs/build.sh
-      - name: Run Python unittest suite
-        run: python3 -m unittest discover -s tests
+      - name: Honesty suite
+        run: sh tests-rs/check_honesty.sh
+      - name: Toolchain suite
+        run: sh tests-rs/check_toolchain.sh
+      - name: Frozen behavior cases
+        run: sh tests-rs/run_cases.sh
       - name: Strict ISO C11 build & self-test smoke on all 3 dogfood apps
         run: |
           set -euo pipefail
@@ -114,5 +124,7 @@ jobs:
               -o "/tmp/${app}_mac" -lm -lpthread
             "/tmp/${app}_mac" --self-test
           done
-      - name: Run release gate script
-        run: python3 scripts/verify_release.py --allow-ailc-rs-target --skip-tests
+      - name: Deterministic fuzz smoke (native fuzz-gen | fuzz-batch)
+        run: |
+          set -euo pipefail
+          ./ailc-rs/target/ailc-rs fuzz-gen --seed 4180 --count 15000 | ./ailc-rs/target/ailc-rs fuzz-batch

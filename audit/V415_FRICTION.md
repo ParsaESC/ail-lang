@@ -1,5 +1,10 @@
 # AIL v4.15.0 Dogfooding Friction Log (`audit/V415_FRICTION.md`)
 
+> **Historical (pre-v2):** this document describes the retired Python
+> compiler era. Python was deleted in v2 Phase 2; see GAPS.md and
+> PLAN_V2.md for current truth. Kept as record, not current claims.
+
+
 Recorded honestly while building and stress-testing the 3 pure-AIL applications (`apps/kv_server`, `apps/log_analyzer`, `apps/mlp_trainer`) via `ailc-rs init`, `ail.toml`, `ail.lock`, and `ailc-rs build --locked` under strict `gcc -std=c11 -Wall -Wextra -Werror` and ASan/LSan/UBSan.
 
 ## Friction Points Found & Fixed

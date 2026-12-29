@@ -36,7 +36,7 @@ fn main() -> i64 {
 }
 ```
 
-Link additional C object/source files with `ail build app.ail --link-c helper.c -o app`.
+Link additional C object/source files with `ailc-rs build app.ail --link-c helper.c -o app`.
 
 ## 4. Calling AIL from Python via `ctypes`
 
@@ -51,7 +51,7 @@ extern "C" fn ail_dot2(x1: f64, x2: f64, w1: f64, w2: f64, bias: f64) -> f64 {
 ### Step 2: Build a shared library (`.so` / `.dylib` / `.dll`)
 
 ```sh
-python3 -m ailc.cli build --shared --release math_lib.ail -o libmath_lib.so
+ailc-rs build --shared --release math_lib.ail -o libmath_lib.so
 ```
 
 *(Or emit C with `ailc-rs emit-c math_lib.ail -o math_lib.c` and compile with `gcc -std=c11 -O2 -shared -fPIC -Iruntime/include math_lib.c runtime/src/ail_runtime.c -o libmath_lib.so -lm -lpthread`.)*

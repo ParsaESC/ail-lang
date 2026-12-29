@@ -1,6 +1,26 @@
 # Changelog — AIL (`ail-lang`)
 
-All notable releases of AIL are documented here.
+All notable releases of AIL are documented here. Entries below v2 are
+historical record from the Python-compiler era and are kept verbatim.
+
+## [2.0.0-dev] — Python-Free (v2 Phase 2 complete, unreleased)
+- Deleted the Python compiler (`ailc/`), `bin/ail`, Python tests, scripts,
+  and benchmark runners. The toolchain is `ailc-rs` only (Rust, zero
+  external crates, plain `rustc`); CI and release workflows run with no
+  Python step. Benchmark task subjects under `benchmarks/agent_efficiency/`
+  remain as comparison data.
+- Native in `ailc-rs`: `test` (`@test`/`@prop`), `fmt`, `lint`, `verify`,
+  `explain`, `index`, `context`, `query`, `refactor rename`, `repl`, `doc`
+  (Markdown from `///` comments), `@derive`, `@bench`, 10-class idempotent
+  auto-fix, `build --shared/--debug/--link-c`, native `fuzz-gen`.
+- `spawn` runs on a real thread (task groups, `E0501` race check);
+  `async`/`await` still synchronous with `W0602` warning. Unknown
+  attributes are hard `E0002` errors.
+- Retired honestly, not ported: LLVM/CUDA/ROCm/WASM backends, bindgen,
+  Python plugin API, `package`/`service`/`setup` verbs. Examples 07/08/10
+  moved to `archive/retired-examples/`.
+- Test net is `tests-rs/`: honesty suite, toolchain suite, and 120 frozen
+  behavior cases extracted from the retired Python suite.
 
 ## [1.0.0] — General Availability (GA)
 - Promoted AIL to `1.0.0` GA across Python `ailc`, native `ailc-rs` (`--version`, MCP, LSP), `AIL_SPEC_MINI.md` (`< 650` tokens), `GAPS.md`, `README.md`, `SECURITY.md`, VS Code extension, and Homebrew formula.
