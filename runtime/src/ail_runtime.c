@@ -23,7 +23,6 @@
 #include <sys/socket.h>
 #include <sys/select.h>
 #include <poll.h>
-#include <sys/epoll.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
@@ -513,7 +512,7 @@ double ail_parallel_map_reduce_f64(int64_t n) {
     return sum;
 }
 
-/* ── Linux Epoll Zero-Allocation HTTP/1.1 Server ───────────────────── */
+/* ── Portable poll() HTTP/1.1 Server (POSIX; -1 on Windows) ──────── */
 #ifdef _WIN32
 int64_t ail_http_serve(int64_t port, int64_t max_requests, AilHttpHandler handler) {
     (void)port; (void)max_requests; (void)handler;
@@ -541,65 +540,66 @@ int64_t ail_http_serve(int64_t port, int64_t max_requests, AilHttpHandler handle
     if (listen(srv, 1024) < 0) { close(srv); return -3; }
     set_nonblocking(srv);
 
-    int ep = epoll_create1(0);
-    if (ep < 0) { close(srv); return -4; }
-    struct epoll_event ev;
-    ev.events = EPOLLIN;
-    ev.data.fd = srv;
-    epoll_ctl(ep, EPOLL_CTL_ADD, srv, &ev);
-
     /* Static pre-allocated buffers: ZERO heap allocations per HTTP request! */
     static char req_buf[4096];
     static char resp_buf[8192];
-    struct epoll_event events[128];
+    struct pollfd fds[129];
+    int nfds_tracked = 1;
+    fds[0].fd = srv;
+    fds[0].events = POLLIN;
+    fds[0].revents = 0;
     int64_t served = 0;
 
     while (max_requests <= 0 || served < max_requests) {
-        int nfds = epoll_wait(ep, events, 128, 5000);
-        if (nfds < 0) { if (errno == EINTR) continue; break; }
-        if (nfds == 0) break;
-        for (int i = 0; i < nfds; i++) {
-            int fd = events[i].data.fd;
+        int ready = poll(fds, (nfds_t)nfds_tracked, 5000);
+        if (ready < 0) { if (errno == EINTR) continue; break; }
+        if (ready == 0) break;
+        for (int i = 0; i < nfds_tracked; i++) {
+            if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+            int fd = fds[i].fd;
             if (fd == srv) {
                 while (1) {
                     int cli = accept(srv, NULL, NULL);
                     if (cli < 0) break;
                     setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
                     set_nonblocking(cli);
-                    struct epoll_event cev;
-                    cev.events = EPOLLIN;
-                    cev.data.fd = cli;
-                    epoll_ctl(ep, EPOLL_CTL_ADD, cli, &cev);
+                    if (nfds_tracked < 129) {
+                        fds[nfds_tracked].fd = cli;
+                        fds[nfds_tracked].events = POLLIN;
+                        fds[nfds_tracked].revents = 0;
+                        nfds_tracked++;
+                    } else {
+                        close(cli);
+                    }
                 }
             } else {
                 ssize_t n = recv(fd, req_buf, sizeof(req_buf) - 1, 0);
-                if (n <= 0) {
-                    epoll_ctl(ep, EPOLL_CTL_DEL, fd, NULL);
-                    close(fd);
-                    continue;
+                if (n > 0) {
+                    req_buf[n] = '\0';
+                    char method[16] = "GET";
+                    char path[256] = "/";
+                    sscanf(req_buf, "%15s %255s", method, path);
+                    const char* body = handler ? handler(method, path) : "OK";
+                    size_t body_len = strlen(body);
+                    int rlen = snprintf(
+                        resp_buf, sizeof(resp_buf),
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                        body_len, body);
+                    if (rlen > 0) {
+                        ssize_t _w = send(fd, resp_buf, (size_t)rlen, 0);
+                        (void)_w;
+                    }
+                    served++;
                 }
-                req_buf[n] = '\0';
-                char method[16] = "GET";
-                char path[256] = "/";
-                sscanf(req_buf, "%15s %255s", method, path);
-                const char* body = handler ? handler(method, path) : "OK";
-                size_t body_len = strlen(body);
-                int rlen = snprintf(
-                    resp_buf, sizeof(resp_buf),
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
-                    body_len, body);
-                if (rlen > 0) {
-                    ssize_t _w = send(fd, resp_buf, (size_t)rlen, 0);
-                    (void)_w;
-                }
-                epoll_ctl(ep, EPOLL_CTL_DEL, fd, NULL);
                 close(fd);
-                served++;
+                fds[i] = fds[nfds_tracked - 1];
+                nfds_tracked--;
+                i--;
                 if (max_requests > 0 && served >= max_requests) break;
             }
         }
     }
-    close(ep);
+    for (int i = 1; i < nfds_tracked; i++) close(fds[i].fd);
     close(srv);
     return served;
 }
