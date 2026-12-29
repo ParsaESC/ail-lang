@@ -473,6 +473,10 @@ fn compile_c_to_binary(
         .arg(out_bin)
         .arg("-lm")
         .arg("-lpthread");
+    if cfg!(windows) {
+        // Runtime links Winsock2 (std::net) unconditionally on Windows.
+        cmd.arg("-lws2_32");
+    }
 
     let output = cmd
         .output();

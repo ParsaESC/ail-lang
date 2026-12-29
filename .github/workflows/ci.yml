@@ -77,23 +77,30 @@ jobs:
           rustc --version
       - name: Build ailc-rs.exe (zero-cargo PowerShell)
         run: pwsh -File ailc-rs/build.ps1
-      - name: Native smoke (check/test/fmt/lint/doc + hello run)
+      - name: Smoke check
+        run: |
+          & .\ailc-rs\target\ailc-rs.exe check --compact-json examples\01_hello_world\main.ail
+          if ($LASTEXITCODE -ne 0) { throw "check failed" }
+      - name: Smoke hello run
+        run: |
+          $out = (& .\ailc-rs\target\ailc-rs.exe run examples\01_hello_world\main.ail) -join "`n"
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0 -or ($out -notmatch "Hello, AIL!")) {
+              throw "hello run failed: $out"
+          }
+      - name: Smoke ail_kv test
+        run: |
+          & .\ailc-rs\target\ailc-rs.exe test tools\ail_kv\main.ail
+          if ($LASTEXITCODE -ne 0) { throw "ailc-rs test failed" }
+      - name: Smoke fmt lint doc
         run: |
           $bin = ".\ailc-rs\target\ailc-rs.exe"
-          & $bin check --compact-json examples\01_hello_world\main.ail
-          if ($LASTEXITCODE -ne 0) { throw "check failed" }
-          & $bin test tools\ail_kv\main.ail
-          if ($LASTEXITCODE -ne 0) { throw "ailc-rs test failed" }
           & $bin fmt --check examples\01_hello_world\main.ail
           if ($LASTEXITCODE -ne 0) { throw "fmt --check failed" }
           & $bin lint examples\01_hello_world\main.ail
           if ($LASTEXITCODE -ne 0) { throw "lint failed" }
           & $bin doc stdlib -o "$env:TEMP\ail_api.md" --json
           if ($LASTEXITCODE -ne 0) { throw "doc failed" }
-          $out = (& $bin run examples\01_hello_world\main.ail) -join "`n"
-          if ($LASTEXITCODE -ne 0 -or ($out -notmatch "Hello, AIL!")) {
-              throw "hello run failed: $out"
-          }
       - name: Verify native .exe build + std::net Winsock2 / std::fs / std::time smoke
         run: |
           $tmpDir = Join-Path $env:TEMP "ail_win_smoke"
