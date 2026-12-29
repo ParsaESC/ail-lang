@@ -1,4 +1,4 @@
-fn main() {
+@fs fn main() {
     let p = "/tmp/ail_bench16.txt";
     let mut s = string_new("hello ");
     s.push_str("owned ");

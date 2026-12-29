@@ -1,5 +1,5 @@
 
-fn main() -> i64 {
+@fs fn main() -> i64 {
     let w = safetensors_load_named("multi.safetensors", "weights.f64");
     assert_near(w.sum(), 7.0, 1e-12);
 

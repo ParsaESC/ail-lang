@@ -610,5 +610,79 @@ if command -v gcc >/dev/null 2>&1; then
     fi
 fi
 
+
+# Phase 3 slice 5: effects/capabilities + LSP completion + MCP HTTP
+out=$("$BIN" run tests-rs/fixtures/effects.ail 2>&1); code=$?
+expected='hello effects
+0
+13
+13
+42
+2'
+[ "$code" -eq 0 ] && [ "$out" = "$expected" ] && ok effects_fixture_output || bad effects_fixture_output "exit=$code got: $out"
+printf 'fn load(p: str) -> String { return fs_read_to_string(p); }\nfn main() { println(load("x").len()); }\n' > "$TMP/eff_pure_fs.ail"
+out=$("$BIN" check --compact-json "$TMP/eff_pure_fs.ail" 2>&1); code=$?
+[ "$code" -eq 1 ] && contains effects_pure_fs_rejected "$out" '"c":"E0701"' || bad effects_pure_fs_rejected "exit=$code: $out"
+contains effects_fix_names_annotation "$out" 'add @fs to fn load'
+printf '@fs fn load(p: str) -> String { return fs_read_to_string(p); }\nfn main() { println(load("x").len()); }\n' > "$TMP/eff_main_grant.ail"
+out=$("$BIN" check --compact-json "$TMP/eff_main_grant.ail" 2>&1); code=$?
+[ "$code" -eq 1 ] && contains effects_undeclared_main_rejected "$out" 'add @fs to fn main' || bad effects_undeclared_main_rejected "exit=$code: $out"
+printf 'fn sneaky() -> i64 { let f = || fs_exists("x"); return 1; }\nfn main() { println(sneaky()); }\n' > "$TMP/eff_closure.ail"
+out=$("$BIN" check --compact-json "$TMP/eff_closure.ail" 2>&1); code=$?
+[ "$code" -eq 1 ] && contains effects_closure_rejected "$out" '"c":"E0701"' || bad effects_closure_rejected "exit=$code: $out"
+printf 'extern "C" fn puts(s: str) -> i32;\nfn main() { puts("x"); }\n' > "$TMP/eff_extern.ail"
+out=$("$BIN" check --compact-json "$TMP/eff_extern.ail" 2>&1); code=$?
+[ "$code" -eq 1 ] && contains effects_extern_unsafe_rejected "$out" 'add @unsafe to fn main' || bad effects_extern_unsafe_rejected "exit=$code: $out"
+printf '@fs @net fn both() -> i64 { return 1; }\n@fs fn caller() -> i64 { return both(); }\n@fs @net fn main() { println(caller()); }\n' > "$TMP/eff_superset.ail"
+out=$("$BIN" check --compact-json "$TMP/eff_superset.ail" 2>&1); code=$?
+[ "$code" -eq 1 ] && contains effects_superset_required "$out" 'add @net to fn caller' || bad effects_superset_required "exit=$code: $out"
+out=$("$BIN" index --json tests-rs/fixtures/effects.ail 2>&1)
+contains effects_index_surfaces "$out" '"eff":["fs","env"]'
+out=$("$BIN" explain E0701 2>&1)
+contains effects_explain_catalog "$out" 'Missing Capability Effect'
+
+# LSP: initialize (change:2 + completion), didOpen, completion, incremental
+# didChange, references, rename, semantic tokens, shutdown/exit.
+lsp_send() {
+    _body="$1"
+    printf 'Content-Length: %s\r\n\r\n%s' "$(printf '%s' "$_body" | wc -c | tr -d ' ')" "$_body"
+}
+{
+    lsp_send '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+    lsp_send '{"jsonrpc":"2.0","method":"initialized","params":{}}'
+    lsp_send '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///tmp/lsp_test.ail","languageId":"ail","version":1,"text":"fn helper_plus(x: i64) -> i64 { return x + 1; }\nfn main() { println(helper_plus(1)); }\n"}}}'
+    lsp_send '{"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///tmp/lsp_test.ail"},"position":{"line":1,"character":26}}}'
+    lsp_send '{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///tmp/lsp_test.ail","version":2},"contentChanges":[{"range":{"start":{"line":1,"character":32},"end":{"line":1,"character":33}},"text":"41"}]}}'
+    lsp_send '{"jsonrpc":"2.0","id":3,"method":"textDocument/references","params":{"textDocument":{"uri":"file:///tmp/lsp_test.ail"},"position":{"line":1,"character":24},"context":{"includeDeclaration":true}}}'
+    lsp_send '{"jsonrpc":"2.0","id":4,"method":"textDocument/rename","params":{"textDocument":{"uri":"file:///tmp/lsp_test.ail"},"position":{"line":1,"character":24},"newName":"helper_inc"}}'
+    lsp_send '{"jsonrpc":"2.0","id":5,"method":"textDocument/semanticTokens/full","params":{"textDocument":{"uri":"file:///tmp/lsp_test.ail"}}}'
+    lsp_send '{"jsonrpc":"2.0","id":6,"method":"shutdown","params":null}'
+    lsp_send '{"jsonrpc":"2.0","method":"exit"}'
+} | "$BIN" lsp > "$TMP/lsp_out.txt" 2>"$TMP/lsp_err.txt"; code=$?
+[ "$code" -eq 0 ] && ok lsp_exit || bad lsp_exit "exit=$code: $(cat "$TMP/lsp_err.txt")"
+lsp_out=$(cat "$TMP/lsp_out.txt")
+contains lsp_incremental_sync "$lsp_out" '"change":2'
+contains lsp_completion_provider "$lsp_out" '"completionProvider"'
+contains lsp_completion_symbol "$lsp_out" '"label":"helper_plus"'
+contains lsp_references "$lsp_out" '"id":3'
+contains lsp_rename_edit "$lsp_out" '"newText":"helper_inc"'
+contains lsp_semantic_tokens "$lsp_out" '"data":['
+
+# MCP streamable HTTP: POST tools/list + notification 202 (localhost only).
+if command -v curl >/dev/null 2>&1; then
+    "$BIN" mcp --http 18765 >"$TMP/mcp_http_out.txt" 2>"$TMP/mcp_http_err.txt" &
+    mcp_pid=$!
+    sleep 1
+    out=$(curl -s -X POST http://127.0.0.1:18765/mcp -H 'Content-Type: application/json' \
+        -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' 2>&1); code=$?
+    [ "$code" -eq 0 ] && contains mcp_http_tools_list "$out" '"name":"ail_check"' || bad mcp_http_tools_list "curl exit=$code: $out"
+    out=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18765/mcp \
+        -H 'Content-Type: application/json' \
+        -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' 2>&1)
+    [ "$out" = "202" ] && ok mcp_http_notification_202 || bad mcp_http_notification_202 "status=$out"
+    kill "$mcp_pid" 2>/dev/null
+    wait "$mcp_pid" 2>/dev/null
+fi
+
 if [ "$fail" -ne 0 ]; then echo "TOOLCHAIN TESTS FAILED"; exit 1; fi
 echo "ALL TOOLCHAIN TESTS PASSED"

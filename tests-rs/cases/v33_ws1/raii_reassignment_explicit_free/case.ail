@@ -1,5 +1,5 @@
 
-        fn work() {
+        @unsafe fn work() {
             let mut t = tensor_ones(3, 3);
             t = tensor_zeros(3, 3);
             t = t.clone();
@@ -9,7 +9,7 @@
             arena_free(&mut ar);
         }
 
-        fn main() -> i64 {
+        @unsafe fn main() -> i64 {
             alloc_live_reset();
             work();
             let live = alloc_live_count();

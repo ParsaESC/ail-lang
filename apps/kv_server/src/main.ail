@@ -10,7 +10,7 @@ fn snap_serialize(m: &MapI64) -> String {
     return out;
 }
 
-fn snap_reload(path: str, m: &mut MapI64) -> i64 {
+@fs fn snap_reload(path: str, m: &mut MapI64) -> i64 {
     if !fs_exists(path) {
         return 0;
     }
@@ -29,7 +29,7 @@ fn snap_reload(path: str, m: &mut MapI64) -> i64 {
     return loaded;
 }
 
-fn handle_json_request(req: str, store: &mut MapI64, snap_path: str) -> String {
+@fs fn handle_json_request(req: str, store: &mut MapI64, snap_path: str) -> String {
     if !json_is_valid(req) || !json_has_key(req, "op") {
         return string_new("{\"ok\":false,\"err\":\"invalid_json\"}");
     }
@@ -88,7 +88,7 @@ fn handle_json_request(req: str, store: &mut MapI64, snap_path: str) -> String {
     return string_new("{\"ok\":false,\"err\":\"unknown_op\"}");
 }
 
-fn tcp_roundtrip(srv: i64, port: i64, payload: str, store: &mut MapI64, snap_path: str) -> String {
+@fs @net fn tcp_roundtrip(srv: i64, port: i64, payload: str, store: &mut MapI64, snap_path: str) -> String {
     let cli = net_tcp_connect("127.0.0.1", port, 2000);
     assert(cli >= 0);
     let peer = net_tcp_accept(srv, 2000);
@@ -107,7 +107,7 @@ fn tcp_roundtrip(srv: i64, port: i64, payload: str, store: &mut MapI64, snap_pat
     return reply;
 }
 
-fn run_self_test() -> i64 {
+@fs @net fn run_self_test() -> i64 {
     let snap_path = "/tmp/ail_v415_kv_selftest.snap";
     let srv = net_tcp_listen("127.0.0.1", 0);
     assert(srv >= 0);
@@ -156,7 +156,7 @@ fn run_self_test() -> i64 {
     return 0;
 }
 
-fn main() {
+@fs @net @env fn main() {
     let args = env_args();
     let mut self_test = true;
     if args.len() > 1 {

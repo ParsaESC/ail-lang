@@ -596,6 +596,11 @@ pub const ERROR_CATALOG: &[ExplainEntry] = &[
         failing: "@kernel\nfn k() { }",
         passing: "fn k() { }",
         fix: "Rewrite using supported constructs; see GAPS.md for the honest supported set." },
+    ExplainEntry { code: "E0701", title: "Missing Capability Effect",
+        explanation: "A fn called a capability builtin (fs_*/net_*/proc_*/env_*/extern) or an effectful fn without declaring the matching @fs/@net/@proc/@env/@unsafe annotation. Unannotated fns are pure; main/@test are entry grants and must declare what they use.",
+        failing: "fn load(p: str) -> String { return fs_read_to_string(p); }",
+        passing: "@fs fn load(p: str) -> String { return fs_read_to_string(p); }",
+        fix: "Add the named annotation to the caller, or move the capability call behind an annotated fn." },
     ExplainEntry { code: "W0001", title: "Lint: Function Name Not snake_case",
         explanation: "Function names use snake_case by AIL convention.",
         failing: "fn BadFunction() -> i64 { return 1; }",
@@ -706,6 +711,8 @@ pub struct IndexSymbol {
     pub line: usize,
     pub is_pub: bool,
     pub sig: String,
+    /// Declared capabilities (@fs/@net/@proc/@env/@unsafe); empty = pure.
+    pub effects: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -749,7 +756,12 @@ fn fn_sig(name: &str, f: &ailc_parser::FnDecl) -> String {
             .collect();
         format!("<{}>", gs.join(","))
     };
-    format!("fn {}{}({})->{}", name, generics, ps.join(","), f.return_type)
+    let eff = if f.effects.is_empty() {
+        String::new()
+    } else {
+        format!("{} ", f.effects.iter().map(|e| format!("@{}", e)).collect::<Vec<_>>().join(" "))
+    };
+    format!("{}fn {}{}({})->{}", eff, name, generics, ps.join(","), f.return_type)
 }
 
 fn extract_calls_expr(e: &Expr, calls: &mut BTreeSet<String>) {
@@ -914,6 +926,7 @@ pub fn index_sources(files: &[(String, String)]) -> ProjectIndex {
                 line: decl_line(&tokens, "STRUCT", &st.name),
                 is_pub: st.is_pub,
                 sig: format!("struct {}{{{}}}", st.name, fields.join(",")),
+                effects: Vec::new(),
             });
         }
         for en in &prog.enums {
@@ -935,6 +948,7 @@ pub fn index_sources(files: &[(String, String)]) -> ProjectIndex {
                 line: decl_line(&tokens, "ENUM", &en.name),
                 is_pub: en.is_pub,
                 sig: format!("enum {}{{{}}}", en.name, vars.join(",")),
+                effects: Vec::new(),
             });
         }
         for tr in &prog.traits {
@@ -945,6 +959,7 @@ pub fn index_sources(files: &[(String, String)]) -> ProjectIndex {
                 line: decl_line(&tokens, "TRAIT", &tr.name),
                 is_pub: tr.is_pub,
                 sig: format!("trait {}{{{}}}", tr.name, tr.method_names.join(",")),
+                effects: Vec::new(),
             });
         }
         for c in &prog.consts {
@@ -955,6 +970,7 @@ pub fn index_sources(files: &[(String, String)]) -> ProjectIndex {
                 line: decl_line(&tokens, "CONST", &c.name),
                 is_pub: c.is_pub,
                 sig: format!("const {}:{}", c.name, c.ty),
+                effects: Vec::new(),
             });
         }
         for f in prog.functions.iter().chain(prog.extern_fns.iter()) {
@@ -972,6 +988,7 @@ pub fn index_sources(files: &[(String, String)]) -> ProjectIndex {
                 line: f.line,
                 is_pub: f.is_pub,
                 sig: fn_sig(&f.name, f),
+                effects: f.effects.clone(),
             });
         }
         for imp in &prog.impls {
@@ -989,6 +1006,7 @@ pub fn index_sources(files: &[(String, String)]) -> ProjectIndex {
                     line: m.line,
                     is_pub: m.is_pub,
                     sig: fn_sig(&format!("{}::{}", imp.target, m.name), m),
+                    effects: m.effects.clone(),
                 });
             }
         }
@@ -1018,14 +1036,20 @@ pub fn index_json(idx: &ProjectIndex, root: &str) -> String {
         .symbols
         .iter()
         .map(|s| {
+            let eff = if s.effects.is_empty() {
+                String::new()
+            } else {
+                format!(",\"eff\":{}", json_str_array(&s.effects))
+            };
             format!(
-                "{{\"k\":\"{}\",\"n\":\"{}\",\"f\":\"{}\",\"l\":{},\"pub\":{},\"sig\":\"{}\"}}",
+                "{{\"k\":\"{}\",\"n\":\"{}\",\"f\":\"{}\",\"l\":{},\"pub\":{},\"sig\":\"{}\"{}}}",
                 s.kind,
                 escape_json(&s.name),
                 escape_json(&s.file),
                 s.line,
                 s.is_pub,
-                escape_json(&s.sig)
+                escape_json(&s.sig),
+                eff
             )
         })
         .collect();
@@ -1104,6 +1128,21 @@ pub fn agent_context_markdown(idx: &ProjectIndex, root_label: &str) -> String {
     if !any_pub {
         out.push_str("- no `pub` declarations; see `ailc-rs index --json` for all symbols\n");
     }
+    out.push_str("\n## Capabilities (effects)\n");
+    let effectful: Vec<&IndexSymbol> = idx.symbols.iter().filter(|s| !s.effects.is_empty()).collect();
+    if effectful.is_empty() {
+        out.push_str("- all indexed fns are pure (no @fs/@net/@proc/@env/@unsafe)\n");
+    } else {
+        for s in effectful {
+            out.push_str(&format!(
+                "- `{}` needs {} (`{}:{}`)\n",
+                s.name,
+                s.effects.iter().map(|e| format!("@{}", e)).collect::<Vec<_>>().join(" "),
+                s.file,
+                s.line
+            ));
+        }
+    }
     out.push_str("\n## Conventions\n");
     out.push_str("- Run `ailc-rs verify --json` before committing (fmt + lint + check gate).\n");
     out.push_str("- Diagnostics are compact JSON with stable codes; `ailc-rs explain <CODE>` documents each.\n");
@@ -1160,6 +1199,9 @@ pub fn query_json(idx: &ProjectIndex, symbol: &str) -> String {
         defn.line,
         escape_json(&defn.sig)
     );
+    if !defn.effects.is_empty() {
+        out.push_str(&format!(",\"eff\":{}", json_str_array(&defn.effects)));
+    }
     if !callers.is_empty() {
         out.push_str(&format!(",\"callers\":{}", json_str_array(&callers)));
     }

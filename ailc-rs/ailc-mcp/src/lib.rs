@@ -1240,6 +1240,103 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
     }
 }
 
+// ── Streamable HTTP transport (v2 Phase 3 slice 5) ─────────────────────
+//
+// Minimal MCP streamable-HTTP: POST a JSON-RPC message, get the JSON-RPC
+// response as `application/json`; notifications get 202 with no body.
+// Binds 127.0.0.1 only and has NO authentication: local-only by design,
+// never expose this port. Stdio remains the primary transport. One
+// request per connection (`Connection: close`), 1 MiB body cap.
+
+pub fn run_mcp_http(port: u16) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    let listener = match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("ailc-rs mcp --http: cannot bind 127.0.0.1:{}: {}", port, e);
+            std::process::exit(1);
+        }
+    };
+    eprintln!(
+        "ailc-rs mcp streamable HTTP on http://127.0.0.1:{}/mcp (localhost only, no auth)",
+        port
+    );
+    for stream in listener.incoming() {
+        let mut stream = match stream {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+        // Read headers up to the blank line, then Content-Length body.
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break Some(pos + 4);
+            }
+            if buf.len() > 64 * 1024 {
+                break None;
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => break None,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => break None,
+            }
+        };
+        let header_end = match header_end {
+            Some(h) => h,
+            None => continue,
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let mut lines = headers.lines();
+        let request_line = lines.next().unwrap_or("");
+        let method = request_line.split_whitespace().next().unwrap_or("");
+        let content_length: usize = headers
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, v)| v.trim().parse().ok())
+            .unwrap_or(0);
+        if content_length > 1024 * 1024 {
+            let _ = stream.write_all(
+                b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            continue;
+        }
+        while buf.len() < header_end + content_length {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+        }
+        let body = String::from_utf8_lossy(
+            &buf[header_end..(header_end + content_length).min(buf.len())],
+        )
+        .into_owned();
+        let (status, payload): (&str, String) = if method != "POST" {
+            (
+                "405 Method Not Allowed",
+                "{\"error\":\"POST JSON-RPC to /mcp\"}".to_string(),
+            )
+        } else {
+            match handle_jsonrpc_line(&body) {
+                Some(resp) => ("200 OK", resp),
+                None => ("202 Accepted", String::new()),
+            }
+        };
+        let response = format!(
+            "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            status,
+            payload.len(),
+            payload
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    }
+}
+
 pub fn run_mcp_stdio() {
     let stdin = io::stdin();
     let stdout = io::stdout();

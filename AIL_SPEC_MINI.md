@@ -3,8 +3,8 @@ Zero-GC RAII language (C11).
 
 ## Types
 - Prim: i64 i32 u64 usize f64 f32 bool str void
-- Owned: String VecI64/VecF64/VecStr MapI64 Vec<T> HashMap<K,V> Tensor Arena &T &mut T Option<T> Result<T,E> fn(T)->R dyn Trait
-- Bindings: `let x = 1;` `let mut y = 2;` `const N: i64 = 8;` `struct Pt{x:i64}` `enum E{A,B(i64)}`
+- Owned: String VecI64/F64/Str MapI64 Vec<T> HashMap<K,V> Tensor Arena &T &mut T Option<T> Result<T,E> fn(T)->R dyn Trait
+- Bind: `let x=1;` `let mut y=2;` `const N:i64=8;` `struct Pt{x:i64}` `enum E{A,B(i64)}`
 - Ownership: move on assign/push; `.clone()` (T: Clone); `&x`/`&mut x` (NLL).
 
 ## Syntax
@@ -13,26 +13,27 @@ Zero-GC RAII language (C11).
 - Iter: `for x in vec` `for (k,v) in map` `for ch in s` `.enumerate()/.zip(w)/.take(n)/.skip(n)`
 - Strings: `string_new(s)` push_str/as_str/len; `f"x={x}"`
 - Closures: `|x| x+k` captures move; FnMut/FnOnce escape `fn(T)->R`; borrowed E0603; `.map/.filter/.fold`
-- Traits: `trait T{fn m(&self)->i64;} impl T for S{..}` `<T:Trait>`; `dyn Trait` box+vtable (field/Vec/param/Option) E0205
+- Traits: `trait T{fn m(&self)->i64;} impl T for S{..}` `<T:Trait>`; `dyn Trait` box+vtable E0205
 - Lifetimes: `struct V<'a>{d:&'a VecI64}` `fn f<'a>(v:&'a T)->&'a T` dangling E0402
 
 ## Attributes
 - `@pre(c)` `@post(result >= 0)` (contract_failure JSON; stripped `--release`)
 - `@prop(50) fn p(a: i64)->bool` (`test --repro SEED`) `@test` `@bench` `@diff` (`f_grad`)
 - `@derive(Debug,Clone,Eq,Serialize)` -> debug_print/clone/eq/schema_json
+- Effects: `@fs @net @proc @env @unsafe fn` caps; pure default; caller superset; main=grant; E0701
 
 ## Builtins
 - IO/Math: print println assert assert_eq min max clamp abs sqrt exp log sin cos pow
-- Vec<T>: `let mut v: Vec<Pt> = Vec::new();` annot.; push get->&T pop->Option<T> set len clear clone contains(&x) sort map/filter/fold; HashMap<K,V> K=str|i64: insert->bool get->Option<&V> has del keys clone
+- Vec<T>: `let mut v: Vec<Pt> = Vec::new();` push get->&T pop->Option<T> set len clone contains sort map/filter/fold; HashMap<K,V> K=str|i64: insert get->Option<&V> has del keys clone
 - Stdlib: fs_read_to_string fs_write_string env_args env_get proc_run
-- JSON/Net: json_is_valid json_get_str json_get_i64 net_tcp_listen/accept/connect/send/recv/close
-- Str/AD: str_eq str_len str_find str_slice str_parse_i64 tensor_zeros/get/set ad_matmul ad_relu ad_backward
+- JSON/Net: json_is_valid/get_str/get_i64 net_tcp_listen/accept/connect/send/recv/close
+- Str/AD: str_eq/len/find/slice/parse_i64 tensor_zeros/get/set ad_matmul/relu/backward
 
 ## CLI & Errors
 - `ailc-rs check f.ail --compact-json` `fix f.ail --all --json` `test f.ail --json --repro SEED` `verify --json`
 - `ailc-rs fmt f.ail --check` `lint|bench f.ail --json` `explain CODE` `query SYM`
-- `ailc-rs index|context --json` `refactor rename f OLD NEW` `repl` `doc` `run|build [--shared|--debug|--link-c f.c]|map|init|lock|mcp|lsp`
-- E0001 lex E0002 syntax E0201 type E0202 undef E0204 match E0205 trait E0301 shape E0401 move E0403 mut E0603 backend
+- `ailc-rs index|context --json` `refactor rename f OLD NEW` `repl` `doc` `run|build|map|init|lock|mcp [--http]|lsp`
+- E0001 lex E0002 syntax E0201 type E0202 undef E0204 match E0205 trait E0301 shape E0401 move E0403 mut E0603 backend E0701 effect
 
 ## Example
 ```ail

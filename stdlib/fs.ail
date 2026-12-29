@@ -5,14 +5,14 @@ pub struct FileMeta { size_bytes: i64, is_dir: bool, is_readonly: bool, mode_oct
 pub struct PathInfo { depth: i64, has_ext: bool, is_absolute: bool }
 pub struct OpenOptions { read: bool, write: bool, create: bool, truncate: bool }
 
-pub fn read_to_string(path: str) -> String { return fs_read_to_string(path); }
-pub fn write_string(path: str, content: str) -> bool { return fs_write_string(path, content); }
-pub fn exists(path: str) -> bool { return fs_exists(path); }
-pub fn remove(path: str) -> bool { return fs_remove(path); }
-pub fn list_dir(path: str) -> VecStr { return fs_list_dir(path); }
+@fs pub fn read_to_string(path: str) -> String { return fs_read_to_string(path); }
+@fs pub fn write_string(path: str, content: str) -> bool { return fs_write_string(path, content); }
+@fs pub fn exists(path: str) -> bool { return fs_exists(path); }
+@fs pub fn remove(path: str) -> bool { return fs_remove(path); }
+@fs pub fn list_dir(path: str) -> VecStr { return fs_list_dir(path); }
 
-pub fn file_line_count(path: str) -> i64 { let text = fs_read_to_string(path); return count_lines(text.as_str()); }
-pub fn file_word_count(path: str) -> i64 { let text = fs_read_to_string(path); return count_words(text.as_str()); }
+@fs pub fn file_line_count(path: str) -> i64 { let text = fs_read_to_string(path); return count_lines(text.as_str()); }
+@fs pub fn file_word_count(path: str) -> i64 { let text = fs_read_to_string(path); return count_words(text.as_str()); }
 pub fn file_meta_new(size: i64, is_dir: bool, ro: bool, mode: i64) -> FileMeta {
     return FileMeta { size_bytes: size, is_dir: is_dir, is_readonly: ro, mode_octal: mode };
 }

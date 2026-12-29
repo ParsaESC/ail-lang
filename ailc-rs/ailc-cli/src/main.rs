@@ -2188,7 +2188,17 @@ fn main() {
         return;
     }
     if args.len() >= 2 && args[1] == "mcp" {
-        ailc_mcp::run_mcp_stdio();
+        // `ailc-rs mcp` = stdio (primary); `ailc-rs mcp --http [port]` =
+        // streamable HTTP on 127.0.0.1 (localhost only, no auth).
+        if args.get(2).map(|a| a.as_str()) == Some("--http") {
+            let port: u16 = args
+                .get(3)
+                .and_then(|a| a.parse().ok())
+                .unwrap_or(8765);
+            ailc_mcp::run_mcp_http(port);
+        } else {
+            ailc_mcp::run_mcp_stdio();
+        }
         return;
     }
     if args.len() >= 2 && args[1] == "lsp" {

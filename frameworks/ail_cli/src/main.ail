@@ -43,7 +43,7 @@ pub fn cli_parse_flag(opts: &mut CliOptions, arg: str) -> bool {
     return false;
 }
 
-pub fn cli_parse_process_args() -> CliOptions {
+@env pub fn cli_parse_process_args() -> CliOptions {
     let mut opts = CliOptions { command: CliCommand::None, verbose: false, release: false, positional_count: 0 };
     let n = argc();
     for i in 1..n {
@@ -52,7 +52,7 @@ pub fn cli_parse_process_args() -> CliOptions {
     return opts;
 }
 
-fn main() -> i64 {
+@env fn main() -> i64 {
     let mut opts = cli_parse_process_args();
     // Self-test parsing simulated flags
     assert(cli_parse_flag(&mut opts, "build"), "recognizes build subcommand");

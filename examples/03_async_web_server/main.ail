@@ -10,7 +10,7 @@ async fn handle_request(method: str, path: str) -> str {
     return "Hello from AIL Async HTTP Server!";
 }
 
-fn main() -> i64 {
+@net fn main() -> i64 {
     let port = 18080;
     let max_reqs = 5;
     println("AIL HTTP server listening on 127.0.0.1:18080");

@@ -1,5 +1,5 @@
 
-fn main() -> i64 {
+@fs fn main() -> i64 {
     let p1 = "alpha.txt";
     let p2 = "big.txt";
     let pm = "does_not_exist.txt";

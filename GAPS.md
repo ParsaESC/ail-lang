@@ -685,3 +685,48 @@ This document separates what is **implemented & verified by execution**, **emitt
   (borrowed view + tied return), asserted in
   `tests-rs/check_toolchain.sh` with object-safety and dangling
   negatives and ASan/LSan/UBSan on the dyn fixture.
+
+## v2 Phase 3 Slice 5 — Effects/Capabilities + LSP/MCP Completion
+
+- `AIL_SPEC_MINI.md` documents effects at 2568 chars (~642 BPE-proxy
+  tokens, under the 650 budget).
+- **Effects shipped**: `@fs @net @proc @env @unsafe` on fn/impl/trait
+  methods declare capabilities; no annotation = pure. Calling a
+  capability builtin (`fs_*`/`safetensors_*`/`gguf_*` = fs,
+  `net_*`/`http_serve` = net, `proc_*`/`py_*`/`numpy_eval` = proc,
+  `env_*`/`argv` = env, `arena_*` = unsafe) or an effectful fn/method
+  requires the caller to declare a superset, checked transitively
+  (E0701, fix hint names the missing annotation, `explain E0701`
+  catalogued). Unannotated `extern "C"` fns are `@unsafe` by default;
+  annotated externs declare their real capability. Closure and `spawn`
+  bodies inherit the enclosing fn's declared set (checked at creation);
+  f-string interpolations are scanned for capability calls. `main`,
+  `@test`, `@prop`, `@bench` follow the same rule: the annotation is
+  the entry grant, undeclared entry points are E0701. `print`/`println`
+  and time reads are ambient (no capability in the set). Const
+  initializers are pure. Method effects resolve by name union across
+  impls/traits (conservative). Stdlib wrappers annotated; corpus +
+  fixtures + frozen cases annotated mechanically (52 annotations:
+  21 stdlib, 31 corpus/cases/benchmarks), sweep stays 57/57.
+- **Effect limits (honest)**: closure handle values (`fn(T)->R`) carry
+  no effect row yet, so calling a handle in a pure fn is not checked;
+  named-fn values passed as handles lose their effects the same way.
+  No effect polymorphism on generics/traits beyond annotation union.
+  `dyn Trait` dispatch checks the trait/impl method annotation union.
+- **Surfaced**: `index --json` per-symbol `eff` + effect-prefixed sig,
+  `context` Capabilities section, `query` `eff`, MCP `ail_index`/
+  `ail_context` (same data), LSP hover sigs, completion details
+  (`builtin @fs`).
+- **LSP shipped**: completion (keywords/types/decls/params/locals/
+  builtins; methods+fields after `.`; attributes after `@`),
+  incremental sync (`change: 2`, range edits applied in order),
+  references (token-based, strings/comments excluded), rename (scope-
+  aware `ailc_tools::rename_symbol`, same engine as CLI refactor),
+  semantic tokens full (keyword/function/variable/type/string/number/
+  comment legend). Positions are char-indexed (exact for ASCII;
+  UTF-16 surrogate pairs beyond BMP are a known edge).
+- **MCP HTTP shipped**: `ailc-rs mcp --http [port]` streamable HTTP,
+  POST JSON-RPC -> JSON response, notifications 202, 1 MiB body cap,
+  one request per connection. Binds 127.0.0.1 only, NO authentication:
+  local-only by design, never expose the port. Stdio remains primary;
+  tools/list still 13 tools.

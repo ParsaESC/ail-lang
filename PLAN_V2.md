@@ -79,8 +79,11 @@ Order by agent pain, each with spec-mini budget check and benchmark delta:
 4. `dyn Trait` trait objects with vtables. (slice 4 done: owned box+vtable in fields/Vec/params/returns/Option, object-safety E0205, see GAPS.md)
 5. Explicit lifetimes only where inference cannot finish. (slice 4 done: borrowed-view struct fields + tied reference returns, dangling E0402, see GAPS.md)
 6. Effect/capability annotations (`@fs`, `@net`, `@proc`, `@unsafe`) checked
-   by the compiler, surfaced in MCP/LSP.
+   by the compiler, surfaced in MCP/LSP. (slice 5 done: E0701 transitive,
+   see GAPS.md)
 7. LSP completion + incremental sync; MCP streamable HTTP transport.
+   (slice 5 done: completion/references/rename/semantic tokens, change:2,
+   `mcp --http` localhost-only, see GAPS.md)
 8. Remote package registry protocol on top of `ail.lock` SHA-256 pinning.
 9. Agent benchmark v2: multi-file tasks, fix-loop turns-to-green, and
    diagnostic-token cost vs Rust, measured, published, honest.

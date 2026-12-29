@@ -42,7 +42,7 @@ fn build_sample_jsonl() -> String {
     return buf;
 }
 
-fn run_self_test() -> i64 {
+@fs fn run_self_test() -> i64 {
     let log_path = "/tmp/ail_v415_log_analyzer.jsonl";
     let sample = build_sample_jsonl();
     assert(fs_write_string(log_path, sample.as_str()));
@@ -101,7 +101,7 @@ fn run_self_test() -> i64 {
     return 0;
 }
 
-fn main() {
+@fs @env fn main() {
     let args = env_args();
     let mut self_test = true;
     if args.len() > 1 {

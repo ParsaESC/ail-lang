@@ -10,6 +10,7 @@ extern crate ailc_hir;
 extern crate ailc_lexer;
 extern crate ailc_mcp;
 extern crate ailc_parser;
+extern crate ailc_tools;
 extern crate ailc_typeck;
 
 use ailc_mcp::{esc_json, jsonrpc_err, jsonrpc_ok, parse_json, JsonVal};
@@ -309,7 +310,23 @@ fn format_fn_sig(f: &ailc_parser::FnDecl) -> String {
             }
         })
         .collect();
-    let prefix = if f.is_pub { "pub fn" } else { "fn" };
+    let eff = if f.effects.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "{} ",
+            f.effects
+                .iter()
+                .map(|e| format!("@{}", e))
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+    };
+    let prefix = if f.is_pub {
+        format!("{}pub fn", eff)
+    } else {
+        format!("{}fn", eff)
+    };
     if f.return_type.is_empty() || f.return_type == "void" {
         format!("{} {}({})", prefix, f.name, ps.join(", "))
     } else {
@@ -717,9 +734,371 @@ fn handle_code_action(uri: &str, text: &str) -> String {
     )
 }
 
+
+// ── Completion / references / rename / semantic tokens (Phase 3 slice 5) ──
+
+const KEYWORDS: &[&str] = &[
+    "fn", "let", "mut", "struct", "impl", "enum", "use", "pub", "extern", "return", "if",
+    "else", "while", "for", "in", "break", "continue", "true", "false", "async", "await",
+    "spawn", "as", "const", "trait", "match", "loop", "dyn",
+];
+const TYPE_NAMES: &[&str] = &[
+    "i64", "i32", "u64", "usize", "f64", "f32", "bool", "str", "void", "String", "VecI64",
+    "VecF64", "VecStr", "MapI64", "Vec", "HashMap", "Option", "Result", "Tensor", "Arena",
+];
+const ATTR_NAMES: &[&str] = &[
+    "fs", "net", "proc", "env", "unsafe", "pre", "post", "diff", "test", "prop", "bench",
+    "derive",
+];
+const COLLECTION_METHODS: &[&str] = &[
+    "len", "is_empty", "push", "pop", "get", "set", "clear", "clone", "contains", "sort",
+    "map", "filter", "fold", "enumerate", "zip", "take", "skip", "sum", "min", "max",
+    "insert", "has", "del", "keys", "as_str", "push_str",
+];
+
+fn completion_item(label: &str, kind: u32, detail: &str) -> String {
+    format!(
+        "{{\"label\":\"{}\",\"kind\":{},\"detail\":\"{}\"}}",
+        esc_json(label),
+        kind,
+        esc_json(detail)
+    )
+}
+
+/// Completion: after `@` attributes, after `.` methods, otherwise keywords,
+/// types, in-scope symbols (decls + params/locals), and builtins/stdlib.
+/// Filtered by the identifier prefix before the cursor.
+fn handle_completion(text: &str, line0: usize, char0: usize) -> String {
+    let line = text.lines().nth(line0).unwrap_or("");
+    let chars: Vec<char> = line.chars().collect();
+    let cur = char0.min(chars.len());
+    let mut start = cur;
+    while start > 0 && is_ident_char(chars[start - 1]) {
+        start -= 1;
+    }
+    let prefix: String = chars[start..cur].iter().collect();
+    let before = if start > 0 { Some(chars[start - 1]) } else { None };
+    let mut items: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push = |label: &str, kind: u32, detail: &str, items: &mut Vec<String>| {
+        if label.starts_with(&prefix) && seen.insert(label.to_string()) {
+            items.push(completion_item(label, kind, detail));
+        }
+    };
+
+    let prog = ailc_lexer::tokenize(text)
+        .ok()
+        .and_then(|t| ailc_parser::parse(&t).ok());
+
+    if before == Some('@') {
+        for a in ATTR_NAMES {
+            push(a, 14, "attribute", &mut items);
+        }
+        return format!("[{}]", items.join(","));
+    }
+    if before == Some('.') {
+        if let Some(prog) = &prog {
+            for imp in &prog.impls {
+                for m in &imp.methods {
+                    push(&m.name, 2, &format_fn_sig(m), &mut items);
+                }
+            }
+            for t in &prog.traits {
+                for m in &t.methods {
+                    push(&m.name, 2, &format_fn_sig(m), &mut items);
+                }
+            }
+            for st in &prog.structs {
+                for (fname, fty) in &st.fields {
+                    push(fname, 5, fty, &mut items);
+                }
+            }
+        }
+        for m in COLLECTION_METHODS {
+            push(m, 2, "method", &mut items);
+        }
+        return format!("[{}]", items.join(","));
+    }
+
+    for kw in KEYWORDS {
+        push(kw, 14, "keyword", &mut items);
+    }
+    for ty in TYPE_NAMES {
+        push(ty, 7, "type", &mut items);
+    }
+    if let Some(prog) = &prog {
+        for f in prog.functions.iter().chain(prog.extern_fns.iter()) {
+            push(&f.name, 3, &format_fn_sig(f), &mut items);
+            for (pn, pty) in &f.param_types {
+                if pn != "self" {
+                    push(pn, 6, pty, &mut items);
+                }
+            }
+        }
+        for st in &prog.structs {
+            push(&st.name, 22, &format_struct_sig(st), &mut items);
+        }
+        for e in &prog.enums {
+            push(&e.name, 13, &format_enum_sig(e), &mut items);
+            for v in &e.variants {
+                push(&v.name, 20, &e.name, &mut items);
+            }
+        }
+        for t in &prog.traits {
+            push(&t.name, 8, "trait", &mut items);
+        }
+        for c in &prog.consts {
+            push(&c.name, 21, &c.ty, &mut items);
+        }
+        // Locals: let bindings anywhere in the file (approximation).
+        fn collect_lets(stmts: &[ailc_parser::Stmt], out: &mut Vec<String>) {
+            for st in stmts {
+                match st {
+                    ailc_parser::Stmt::Let { name, .. } => out.push(name.clone()),
+                    ailc_parser::Stmt::If { then_body, else_body, .. } => {
+                        collect_lets(then_body, out);
+                        collect_lets(else_body, out);
+                    }
+                    ailc_parser::Stmt::While { body, .. }
+                    | ailc_parser::Stmt::For { body, .. }
+                    | ailc_parser::Stmt::ForEach { body, .. }
+                    | ailc_parser::Stmt::Loop { body }
+                    | ailc_parser::Stmt::Spawn { body } => collect_lets(body, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut lets = Vec::new();
+        for f in &prog.functions {
+            collect_lets(&f.body, &mut lets);
+        }
+        for imp in &prog.impls {
+            for m in &imp.methods {
+                collect_lets(&m.body, &mut lets);
+            }
+        }
+        for name in &lets {
+            push(name, 6, "local", &mut items);
+        }
+    }
+    for name in ailc_parser::builtin_names() {
+        if name.contains("::") {
+            continue;
+        }
+        let detail = match ailc_parser::builtin_effect(&name) {
+            Some(eff) => format!("builtin @{}", eff),
+            None => "builtin".to_string(),
+        };
+        push(&name, 3, &detail, &mut items);
+    }
+    format!("[{}]", items.join(","))
+}
+
+/// All identifier occurrences of the word at position (token-based, so
+/// strings/comments are excluded by the lexer).
+fn handle_references(uri: &str, text: &str, line0: usize, char0: usize) -> String {
+    let word = match word_at_position(text, line0, char0) {
+        Some(w) => w,
+        None => return "[]".to_string(),
+    };
+    let toks = match ailc_lexer::tokenize(text) {
+        Ok(t) => t,
+        Err(_) => return "[]".to_string(),
+    };
+    let locs: Vec<String> = toks
+        .iter()
+        .filter(|t| t.kind == "IDENT" && t.value == word)
+        .map(|t| {
+            format!(
+                "{{\"uri\":\"{}\",\"range\":{}}}",
+                esc_json(uri),
+                lsp_range_json(
+                    t.span.line.saturating_sub(1),
+                    t.span.col.saturating_sub(1),
+                    t.span.col.saturating_sub(1) + word.len()
+                )
+            )
+        })
+        .collect();
+    format!("[{}]", locs.join(","))
+}
+
+/// Rename via the scope-aware `ailc_tools::rename_symbol` (same engine as
+/// `ailc-rs refactor rename`); returns a WorkspaceEdit or null on refusal.
+fn handle_rename(uri: &str, text: &str, line0: usize, char0: usize, new_name: &str) -> String {
+    let word = match word_at_position(text, line0, char0) {
+        Some(w) => w,
+        None => return "null".to_string(),
+    };
+    match ailc_tools::rename_symbol(text, &word, new_name) {
+        Ok(outcome) => {
+            let edits: Vec<String> = outcome
+                .edits
+                .iter()
+                .map(|(line, col)| {
+                    format!(
+                        "{{\"range\":{},\"newText\":\"{}\"}}",
+                        lsp_range_json(
+                            line.saturating_sub(1),
+                            col.saturating_sub(1),
+                            col.saturating_sub(1) + word.len()
+                        ),
+                        esc_json(new_name)
+                    )
+                })
+                .collect();
+            format!(
+                "{{\"changes\":{{\"{}\":[{}]}}}}",
+                esc_json(uri),
+                edits.join(",")
+            )
+        }
+        Err(_) => "null".to_string(),
+    }
+}
+
+// Semantic token legend (index = token type id in the delta encoding).
+const SEMANTIC_TOKEN_TYPES: &[&str] = &[
+    "keyword", "function", "variable", "type", "string", "number", "comment", "parameter",
+    "property", "enumMember",
+];
+
+fn handle_semantic_tokens(text: &str) -> String {
+    debug_assert_eq!(SEMANTIC_TOKEN_TYPES.len(), 10);
+    let toks = match ailc_lexer::tokenize(text) {
+        Ok(t) => t,
+        Err(_) => return "{\"data\":[]}".to_string(),
+    };
+    // Declared names for classification.
+    let prog = ailc_parser::parse(&toks).ok();
+    let mut fn_names = std::collections::HashSet::new();
+    let mut type_names = std::collections::HashSet::new();
+    if let Some(prog) = &prog {
+        for f in prog.functions.iter().chain(prog.extern_fns.iter()) {
+            fn_names.insert(f.name.clone());
+        }
+        for imp in &prog.impls {
+            for m in &imp.methods {
+                fn_names.insert(m.name.clone());
+            }
+        }
+        for st in &prog.structs {
+            type_names.insert(st.name.clone());
+        }
+        for e in &prog.enums {
+            type_names.insert(e.name.clone());
+        }
+        for t in &prog.traits {
+            type_names.insert(t.name.clone());
+        }
+    }
+    let mut data: Vec<u32> = Vec::new();
+    let (mut prev_line, mut prev_col) = (0usize, 0usize);
+    for (i, t) in toks.iter().enumerate() {
+        let ty: Option<u32> = match t.kind.as_str() {
+            "STRING" | "FSTRING" => Some(4),
+            "INT" | "FLOAT" => Some(5),
+            "DOC_COMMENT" | "COMMENT" => Some(6),
+            "IDENT" => {
+                if fn_names.contains(&t.value)
+                    || toks.get(i + 1).map(|n| n.kind.as_str()) == Some("LPAREN")
+                {
+                    Some(1)
+                } else if type_names.contains(&t.value)
+                    || t.value.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false)
+                {
+                    Some(3)
+                } else {
+                    Some(2)
+                }
+            }
+            k if k.chars().all(|c| c.is_ascii_uppercase() || c == '_') && t.value.chars().all(|c| c.is_ascii_lowercase() || c == '_') && !t.value.is_empty() => {
+                Some(0)
+            }
+            _ => None,
+        };
+        let ty = match ty {
+            Some(v) => v,
+            None => continue,
+        };
+        let line0 = t.span.line.saturating_sub(1);
+        let col0 = t.span.col.saturating_sub(1);
+        let dline = line0.saturating_sub(prev_line);
+        let dcol = if dline == 0 {
+            col0.saturating_sub(prev_col)
+        } else {
+            col0
+        };
+        data.extend_from_slice(&[
+            dline as u32,
+            dcol as u32,
+            t.value.chars().count() as u32,
+            ty,
+            0,
+        ]);
+        prev_line = line0;
+        prev_col = col0;
+    }
+    let nums: Vec<String> = data.iter().map(|n| n.to_string()).collect();
+    format!("{{\"data\":[{}]}}", nums.join(","))
+}
+
+/// Apply one incremental (range) or full content change to `text`.
+/// LSP positions are UTF-16 code units; AIL sources here are treated as
+/// char-indexed (exact for ASCII/BMP-without-surrogates beyond BMP edge).
+fn apply_content_change(text: &str, change: &HashMap<String, JsonVal>) -> Option<String> {
+    let new_text = change.get("text")?.as_str()?;
+    let range = match change.get("range").and_then(|v| v.as_obj()) {
+        Some(r) => r,
+        None => return Some(new_text.to_string()),
+    };
+    let pos = |key: &str| -> Option<(usize, usize)> {
+        let p = range.get(key)?.as_obj()?;
+        Some((
+            p.get("line")?.as_u64()? as usize,
+            p.get("character")?.as_u64()? as usize,
+        ))
+    };
+    let (sl, sc) = pos("start")?;
+    let (el, ec) = pos("end")?;
+    let offset = |line: usize, col: usize| -> Option<usize> {
+        let mut cur_line = 0usize;
+        let mut cur_col = 0usize;
+        for (i, c) in text.char_indices() {
+            if cur_line == line && cur_col == col {
+                return Some(i);
+            }
+            if c == '\n' {
+                if cur_line == line {
+                    return Some(i); // col past line end clamps to newline
+                }
+                cur_line += 1;
+                cur_col = 0;
+            } else {
+                cur_col += 1;
+            }
+        }
+        if cur_line == line {
+            Some(text.len())
+        } else {
+            None
+        }
+    };
+    let start = offset(sl, sc)?;
+    let end = offset(el, ec)?;
+    if start > end || end > text.len() {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len() + new_text.len());
+    out.push_str(&text[..start]);
+    out.push_str(new_text);
+    out.push_str(&text[end..]);
+    Some(out)
+}
+
 // ── Main LSP Server Loop ────────────────────────────────────────────────
 
-const INITIALIZE_RESULT_JSON: &str = r#"{"capabilities":{"textDocumentSync":{"openClose":true,"change":1,"save":{"includeText":true}},"definitionProvider":true,"hoverProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"documentSymbolProvider":true},"serverInfo":{"name":"ailc-rs","version":"1.0.0"}}"#;
+const INITIALIZE_RESULT_JSON: &str = r#"{"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":true}},"definitionProvider":true,"hoverProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"documentSymbolProvider":true,"completionProvider":{"triggerCharacters":[".","@"]},"referencesProvider":true,"renameProvider":true,"semanticTokensProvider":{"legend":{"tokenTypes":["keyword","function","variable","type","string","number","comment","parameter","property","enumMember"],"tokenModifiers":[]},"full":true}},"serverInfo":{"name":"ailc-rs","version":"1.0.0"}}"#;
 
 pub fn run_lsp_stdio() {
     let stdin = io::stdin();
@@ -817,16 +1196,21 @@ pub fn run_lsp_stdio() {
                         .and_then(|v| v.as_str());
                     let changes = p.get("contentChanges").and_then(|v| v.as_arr());
                     if let (Some(uri), Some(changes)) = (uri, changes) {
-                        if let Some(last_text) = changes
-                            .last()
-                            .and_then(|c| c.as_obj())
-                            .and_then(|c| c.get("text"))
-                            .and_then(|v| v.as_str())
-                        {
-                            docs.insert(uri.to_string(), last_text.to_string());
-                            let res = analyze_buffer(uri, last_text);
+                        let mut text = docs.get(uri).cloned().unwrap_or_default();
+                        let mut applied = false;
+                        for c in changes {
+                            if let Some(obj) = c.as_obj() {
+                                if let Some(next) = apply_content_change(&text, obj) {
+                                    text = next;
+                                    applied = true;
+                                }
+                            }
+                        }
+                        if applied {
+                            docs.insert(uri.to_string(), text.clone());
+                            let res = analyze_buffer(uri, &text);
                             let diag_params =
-                                build_publish_diagnostics_json(uri, last_text, &res.diags);
+                                build_publish_diagnostics_json(uri, &text, &res.diags);
                             let notif = jsonrpc_notification(
                                 "textDocument/publishDiagnostics",
                                 &diag_params,
@@ -920,6 +1304,60 @@ pub fn run_lsp_stdio() {
                         .and_then(|v| v.as_str())
                         .and_then(|uri| docs.get(uri).map(|text| handle_document_symbol(text)))
                         .unwrap_or_else(|| "[]".to_string());
+                    let resp = jsonrpc_ok(&id_s, &result);
+                    let _ = write_lsp_message(&mut out, &resp);
+                }
+            }
+            "textDocument/completion" => {
+                if let Some(id_s) = id_opt {
+                    let result = extract_uri_pos(params)
+                        .and_then(|(uri, line0, char0)| {
+                            docs.get(&uri)
+                                .map(|text| handle_completion(text, line0, char0))
+                        })
+                        .unwrap_or_else(|| "[]".to_string());
+                    let resp = jsonrpc_ok(&id_s, &result);
+                    let _ = write_lsp_message(&mut out, &resp);
+                }
+            }
+            "textDocument/references" => {
+                if let Some(id_s) = id_opt {
+                    let result = extract_uri_pos(params)
+                        .and_then(|(uri, line0, char0)| {
+                            docs.get(&uri)
+                                .map(|text| handle_references(&uri, text, line0, char0))
+                        })
+                        .unwrap_or_else(|| "[]".to_string());
+                    let resp = jsonrpc_ok(&id_s, &result);
+                    let _ = write_lsp_message(&mut out, &resp);
+                }
+            }
+            "textDocument/rename" => {
+                if let Some(id_s) = id_opt {
+                    let new_name = params
+                        .and_then(|p| p.get("newName"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let result = extract_uri_pos(params)
+                        .and_then(|(uri, line0, char0)| {
+                            docs.get(&uri)
+                                .map(|text| handle_rename(&uri, text, line0, char0, &new_name))
+                        })
+                        .unwrap_or_else(|| "null".to_string());
+                    let resp = jsonrpc_ok(&id_s, &result);
+                    let _ = write_lsp_message(&mut out, &resp);
+                }
+            }
+            "textDocument/semanticTokens/full" => {
+                if let Some(id_s) = id_opt {
+                    let result = params
+                        .and_then(|p| p.get("textDocument"))
+                        .and_then(|v| v.as_obj())
+                        .and_then(|td| td.get("uri"))
+                        .and_then(|v| v.as_str())
+                        .and_then(|uri| docs.get(uri).map(|text| handle_semantic_tokens(text)))
+                        .unwrap_or_else(|| "{\"data\":[]}".to_string());
                     let resp = jsonrpc_ok(&id_s, &result);
                     let _ = write_lsp_message(&mut out, &resp);
                 }

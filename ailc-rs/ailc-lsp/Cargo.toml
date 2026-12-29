@@ -10,3 +10,4 @@ ailc-hir = { path = "../ailc-hir" }
 ailc-typeck = { path = "../ailc-typeck" }
 ailc-borrow = { path = "../ailc-borrow" }
 ailc-mcp = { path = "../ailc-mcp" }
+ailc-tools = { path = "../ailc-tools" }

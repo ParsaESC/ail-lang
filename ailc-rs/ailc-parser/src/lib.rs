@@ -92,6 +92,9 @@ pub struct FnDecl {
     pub is_test: bool,
     pub is_bench: bool,
     pub prop_iters: Option<usize>,
+    /// Declared capabilities (@fs/@net/@proc/@env/@unsafe), v2 Phase 3
+    /// slice 5. Empty = pure: no capability builtin or effectful call.
+    pub effects: Vec<String>,
     pub line: usize,
     pub col: usize,
     pub type_params: Vec<GenericParam>,
@@ -370,6 +373,7 @@ fn derive_method(
         is_test: false,
         is_bench: false,
         prop_iters: None,
+        effects: Vec::new(),
         line,
         col,
         type_params: st.type_params.clone(),
@@ -698,6 +702,7 @@ impl<'a> Parser<'a> {
     /// methods do not carry yet.
     fn check_attribute(&self, name: &str, line: usize, col: usize, on_method: bool) -> Result<(), String> {
         match name {
+            "fs" | "net" | "proc" | "env" | "unsafe" => Ok(()),
             "pre" | "post" | "diff" | "test" | "prop" | "bench" | "derive" if !on_method => Ok(()),
             "pre" | "post" | "diff" | "test" | "prop" | "bench" | "derive" => Err(format!(
                 "E0002: attribute @{} is not yet supported on impl methods in ailc-rs at {}:{}",
@@ -1049,6 +1054,7 @@ impl<'a> Parser<'a> {
             let mut derives: Vec<String> = Vec::new();
             let mut derive_span = (1usize, 1usize);
             let mut prop_iters: Option<usize> = None;
+            let mut effects: Vec<String> = Vec::new();
             let mut pre_conds: Vec<(Expr, usize, usize)> = Vec::new();
             let mut post_conds: Vec<(Expr, usize, usize)> = Vec::new();
             while self.cur().kind == "AT" {
@@ -1067,6 +1073,17 @@ impl<'a> Parser<'a> {
                         "E0002: attribute @diff takes no arguments at {}:{}",
                         at_span.line, at_span.col
                     ));
+                }
+                if matches!(attr_name.as_str(), "fs" | "net" | "proc" | "env" | "unsafe") {
+                    if self.cur().kind == "LPAREN" {
+                        return Err(format!(
+                            "E0002: attribute @{} takes no arguments at {}:{}",
+                            attr_name, at_span.line, at_span.col
+                        ));
+                    }
+                    if !effects.contains(&attr_name) {
+                        effects.push(attr_name.clone());
+                    }
                 }
                 if attr_name == "test" || attr_name == "bench" {
                     if self.cur().kind == "LPAREN" {
@@ -1187,12 +1204,12 @@ impl<'a> Parser<'a> {
             if self.cur().kind == "EOF" { break; }
 
             let is_pub = self.eat("PUB");
-            if (has_diff || is_test || is_bench || prop_iters.is_some() || !pre_conds.is_empty() || !post_conds.is_empty())
+            if (has_diff || is_test || is_bench || prop_iters.is_some() || !effects.is_empty() || !pre_conds.is_empty() || !post_conds.is_empty())
                 && self.cur().kind != "FN"
                 && self.cur().kind != "ASYNC"
             {
                 return Err(format!(
-                    "E0002: @pre/@post/@diff/@test/@prop/@bench are only valid on fn declarations at {}:{}",
+                    "E0002: @pre/@post/@diff/@test/@prop/@bench/@fs/@net/@proc/@env/@unsafe are only valid on fn declarations at {}:{}",
                     self.cur().span.line, self.cur().span.col
                 ));
             }
@@ -1259,6 +1276,7 @@ impl<'a> Parser<'a> {
                     f.is_test = is_test;
                     f.is_bench = is_bench;
                     f.prop_iters = prop_iters;
+                    f.effects = effects;
                     f.pre_conds = pre_conds;
                     f.post_conds = post_conds;
                     validate_test_prop_fn(&f)?;
@@ -1268,7 +1286,8 @@ impl<'a> Parser<'a> {
                     self.advance();
                     self.eat("STRING");
                     if self.cur().kind == "FN" {
-                        let f = self.parse_fn(is_pub)?;
+                        let mut f = self.parse_fn(is_pub)?;
+                        f.effects = effects.clone();
                         if !f.body.is_empty() {
                             functions.push(f);
                         } else {
@@ -1421,8 +1440,29 @@ fn parse_enum(&mut self, is_pub: bool) -> Result<EnumDecl, String> {
         self.expect("LBRACE")?;
         while self.cur().kind != "RBRACE" && self.cur().kind != "EOF" {
             while self.cur().kind == "DOC_COMMENT" { self.advance(); }
+            let mut effects: Vec<String> = Vec::new();
+            while self.cur().kind == "AT" {
+                let at_span = self.cur().span.clone();
+                self.advance();
+                let attr_name = if self.cur().kind == "IDENT" {
+                    self.advance().value.clone()
+                } else {
+                    String::new()
+                };
+                self.check_attribute(&attr_name, at_span.line, at_span.col, true)?;
+                if self.cur().kind == "LPAREN" {
+                    return Err(format!(
+                        "E0002: attribute @{} takes no arguments at {}:{}",
+                        attr_name, at_span.line, at_span.col
+                    ));
+                }
+                if !effects.contains(&attr_name) {
+                    effects.push(attr_name);
+                }
+            }
             if self.cur().kind == "RBRACE" { break; }
-            let m = self.parse_fn(false)?;
+            let mut m = self.parse_fn(false)?;
+            m.effects = effects;
             method_names.push(m.name.clone());
             methods.push(m);
         }
@@ -1458,6 +1498,7 @@ fn parse_enum(&mut self, is_pub: bool) -> Result<EnumDecl, String> {
         self.expect("LBRACE")?;
         while self.cur().kind != "RBRACE" && self.cur().kind != "EOF" {
             while self.cur().kind == "DOC_COMMENT" { self.advance(); }
+            let mut effects: Vec<String> = Vec::new();
             while self.cur().kind == "AT" {
                 let at_span = self.cur().span.clone();
                 self.advance();
@@ -1467,6 +1508,18 @@ fn parse_enum(&mut self, is_pub: bool) -> Result<EnumDecl, String> {
                     String::new()
                 };
                 self.check_attribute(&attr_name, at_span.line, at_span.col, true)?;
+                if matches!(attr_name.as_str(), "fs" | "net" | "proc" | "env" | "unsafe") {
+                    if self.cur().kind == "LPAREN" {
+                        return Err(format!(
+                            "E0002: attribute @{} takes no arguments at {}:{}",
+                            attr_name, at_span.line, at_span.col
+                        ));
+                    }
+                    if !effects.contains(&attr_name) {
+                        effects.push(attr_name.clone());
+                    }
+                    continue;
+                }
                 if self.cur().kind == "LPAREN" {
                     self.advance();
                     let mut d = 1usize;
@@ -1479,7 +1532,9 @@ fn parse_enum(&mut self, is_pub: bool) -> Result<EnumDecl, String> {
             }
             if self.cur().kind == "RBRACE" { break; }
             let mp = self.eat("PUB");
-            methods.push(self.parse_fn(mp)?);
+            let mut m = self.parse_fn(mp)?;
+            m.effects = effects;
+            methods.push(m);
         }
         self.expect("RBRACE")?;
         Ok(ImplDecl { target, trait_name, line: iline, col: icol, methods })
@@ -1539,7 +1594,7 @@ fn parse_enum(&mut self, is_pub: bool) -> Result<EnumDecl, String> {
             self.eat("SEMI");
             Vec::new()
         };
-        Ok(FnDecl { name, is_pub, is_async, is_diff: false, is_test: false, is_bench: false, prop_iters: None, line, col, type_params, params, param_types, return_type, pre_conds: Vec::new(), post_conds: Vec::new(), body })
+        Ok(FnDecl { name, is_pub, is_async, is_diff: false, is_test: false, is_bench: false, prop_iters: None, effects: Vec::new(), line, col, type_params, params, param_types, return_type, pre_conds: Vec::new(), post_conds: Vec::new(), body })
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
@@ -2376,6 +2431,13 @@ fn builtin_arities() -> HashMap<String, Arity> {
     m
 }
 
+/// Sorted builtin names (for LSP completion / agent tooling).
+pub fn builtin_names() -> Vec<String> {
+    let mut names: Vec<String> = builtin_arities().into_keys().collect();
+    names.sort();
+    names
+}
+
 struct SymbolChecker<'a> {
     symbols: &'a HashMap<String, Arity>,
     has_uses: bool,
@@ -2608,6 +2670,352 @@ impl<'a> SymbolChecker<'a> {
     }
 }
 
+
+// ── Effects / capabilities (v2 Phase 3 slice 5) ─────────────────────────
+//
+// `@fs @net @proc @env @unsafe` on a fn/method declares the capabilities
+// its body may use. No annotation = pure. Calling a capability builtin or
+// an effectful fn/method requires the caller to declare a superset.
+// Closures and `spawn` bodies inherit the enclosing fn's declared set
+// (checked at the creation site). `main`/`@test`/`@prop`/`@bench` follow
+// the same rule: the annotation is the entry grant, undeclared entry
+// points calling effectful code are E0701 with the missing annotation in
+// the fix hint. `print`/`println` and time reads are ambient (no
+// capability in the set). Calling a closure handle value carries no
+// effect row yet (documented hole in GAPS.md).
+
+pub const KNOWN_EFFECTS: &[&str] = &["fs", "net", "proc", "env", "unsafe"];
+
+/// Capability a builtin requires, if any.
+pub fn builtin_effect(name: &str) -> Option<&'static str> {
+    if name.starts_with("fs_") || name.starts_with("safetensors_") || name.starts_with("gguf_") {
+        Some("fs")
+    } else if name.starts_with("net_") || name == "http_serve" {
+        Some("net")
+    } else if name.starts_with("proc_")
+        || matches!(name, "py_exec" | "py_eval_f64" | "numpy_eval")
+    {
+        Some("proc")
+    } else if name.starts_with("env_") || name == "argv" {
+        Some("env")
+    } else if matches!(name, "arena_alloc" | "arena_reset" | "arena_free") {
+        Some("unsafe")
+    } else {
+        None
+    }
+}
+
+struct EffectChecker<'a> {
+    fn_effects: &'a HashMap<String, HashSet<String>>,
+    method_effects: &'a HashMap<String, HashSet<String>>,
+    caller: String,
+    declared: HashSet<String>,
+    locals: HashSet<String>,
+    seen: HashSet<(String, String)>,
+    diags: Vec<Diag>,
+}
+
+impl<'a> EffectChecker<'a> {
+    fn require(&mut self, callee: &str, needed: &HashSet<String>, line: usize, col: usize) {
+        for eff in KNOWN_EFFECTS {
+            if needed.contains(*eff) && !self.declared.contains(*eff) {
+                if self.seen.insert((callee.to_string(), eff.to_string())) {
+                    self.diags.push(Diag {
+                        code: "E0701",
+                        line,
+                        col,
+                        msg: format!(
+                            "fn '{}' needs @{} to call '{}'",
+                            self.caller, eff, callee
+                        ),
+                        fix: format!("add @{} to fn {}", eff, self.caller),
+                    });
+                }
+            }
+        }
+    }
+
+    fn check_call_name(&mut self, name: &str, line: usize, col: usize) {
+        if self.locals.contains(name) {
+            return; // closure handle / shadowed local: no effect row yet
+        }
+        if let Some(eff) = builtin_effect(name) {
+            let needed: HashSet<String> = [eff.to_string()].into_iter().collect();
+            self.require(name, &needed, line, col);
+            return;
+        }
+        if let Some(effs) = self.fn_effects.get(name) {
+            let effs = effs.clone();
+            self.require(name, &effs, line, col);
+        }
+    }
+
+    fn expr(&mut self, e: &Expr) {
+        match e {
+            Expr::Call { callee, args, line, col } => {
+                match &**callee {
+                    Expr::Ident(n) => self.check_call_name(n, *line, *col),
+                    Expr::Path(p) => {
+                        if let Some(last) = p.last() {
+                            self.check_call_name(last, *line, *col);
+                        }
+                    }
+                    other => self.expr(other),
+                }
+                for a in args {
+                    self.expr(a);
+                }
+            }
+            Expr::MethodCall { receiver, method, args } => {
+                if let Some(effs) = self.method_effects.get(method) {
+                    let effs = effs.clone();
+                    // MethodCall carries no span; anchor at caller decl.
+                    self.require(&format!(".{}", method), &effs, 1, 1);
+                }
+                self.expr(receiver);
+                for a in args {
+                    self.expr(a);
+                }
+            }
+            Expr::Launch { cfg_args, args, line, col, .. } => {
+                let needed: HashSet<String> = ["unsafe".to_string()].into_iter().collect();
+                self.require("launch", &needed, *line, *col);
+                for a in cfg_args.iter().chain(args.iter()) {
+                    self.expr(a);
+                }
+            }
+            Expr::Unary { operand, .. } | Expr::Try(operand) => self.expr(operand),
+            Expr::Binary { left, right, .. } => {
+                self.expr(left);
+                self.expr(right);
+            }
+            Expr::Field { object, .. } => self.expr(object),
+            Expr::Index { object, index } => {
+                self.expr(object);
+                self.expr(index);
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, v) in fields {
+                    self.expr(v);
+                }
+            }
+            Expr::ArrayLit(es) | Expr::TupleLit(es) => {
+                for x in es {
+                    self.expr(x);
+                }
+            }
+            Expr::IfExpr { cond, then_e, else_e } => {
+                self.expr(cond);
+                self.expr(then_e);
+                self.expr(else_e);
+            }
+            Expr::Match { scrutinee, arm_bodies, .. } => {
+                self.expr(scrutinee);
+                for body in arm_bodies {
+                    self.stmts(body);
+                }
+            }
+            Expr::Closure { params, body, .. } => {
+                let saved: Vec<String> = params
+                    .iter()
+                    .filter(|p| self.locals.insert((*p).clone()))
+                    .cloned()
+                    .collect();
+                self.stmts(body);
+                for p in saved {
+                    self.locals.remove(&p);
+                }
+            }
+            Expr::FString(raw) => {
+                // Interpolations are raw text; scan for capability calls.
+                for name in fstring_call_names(raw) {
+                    self.check_call_name(&name, 1, 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn stmts(&mut self, stmts: &[Stmt]) {
+        for s in stmts {
+            match s {
+                Stmt::Let { name, value, .. } => {
+                    self.expr(value);
+                    for n in name.trim_matches(|c| c == '(' || c == ')').split(',') {
+                        let n = n.trim();
+                        if !n.is_empty() {
+                            self.locals.insert(n.to_string());
+                        }
+                    }
+                }
+                Stmt::Assign { target_expr, value, .. } => {
+                    self.expr(target_expr);
+                    self.expr(value);
+                }
+                Stmt::Return { value, .. } => {
+                    if let Some(v) = value {
+                        self.expr(v);
+                    }
+                }
+                Stmt::If { cond, then_body, else_body } => {
+                    self.expr(cond);
+                    self.stmts(then_body);
+                    self.stmts(else_body);
+                }
+                Stmt::While { cond, body } => {
+                    self.expr(cond);
+                    self.stmts(body);
+                }
+                Stmt::For { start, end, body, var, .. } => {
+                    self.expr(start);
+                    self.expr(end);
+                    let fresh = self.locals.insert(var.clone());
+                    self.stmts(body);
+                    if fresh {
+                        self.locals.remove(var);
+                    }
+                }
+                Stmt::ForEach { vars, iter, body, .. } => {
+                    self.expr(iter);
+                    let saved: Vec<String> = vars
+                        .iter()
+                        .filter(|v| self.locals.insert((*v).clone()))
+                        .cloned()
+                        .collect();
+                    self.stmts(body);
+                    for v in saved {
+                        self.locals.remove(&v);
+                    }
+                }
+                Stmt::Loop { body } | Stmt::Spawn { body } => self.stmts(body),
+                Stmt::Expr(e) => self.expr(e),
+                Stmt::Break | Stmt::Continue => {}
+            }
+        }
+    }
+}
+
+/// Identifiers immediately followed by `(` inside f-string interpolations.
+fn fstring_call_names(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let mut j = i;
+            while j < bytes.len() && bytes[j] == b' ' {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'(' {
+                out.push(raw[start..i].to_string());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Transitive capability check (E0701). Runs inside
+/// `check_symbols_and_arity` so CLI, LSP, and MCP all surface it.
+pub fn check_effects(prog: &ProgramSummary) -> Vec<Diag> {
+    let mut fn_effects: HashMap<String, HashSet<String>> = HashMap::new();
+    for f in &prog.functions {
+        fn_effects.insert(f.name.clone(), f.effects.iter().cloned().collect());
+        if f.is_diff {
+            // Generated derivative fns inherit the source fn's effects.
+            fn_effects.insert(
+                format!("{}_grad", f.name),
+                f.effects.iter().cloned().collect(),
+            );
+        }
+    }
+    for ef in &prog.extern_fns {
+        // Unannotated extern "C" is @unsafe by default.
+        let effs: HashSet<String> = if ef.effects.is_empty() {
+            ["unsafe".to_string()].into_iter().collect()
+        } else {
+            ef.effects.iter().cloned().collect()
+        };
+        fn_effects.insert(ef.name.clone(), effs);
+    }
+    let mut method_effects: HashMap<String, HashSet<String>> = HashMap::new();
+    for imp in &prog.impls {
+        for m in &imp.methods {
+            method_effects
+                .entry(m.name.clone())
+                .or_default()
+                .extend(m.effects.iter().cloned());
+        }
+    }
+    for tr in &prog.traits {
+        for m in &tr.methods {
+            method_effects
+                .entry(m.name.clone())
+                .or_default()
+                .extend(m.effects.iter().cloned());
+        }
+    }
+
+    let mut diags = Vec::new();
+    let check_one = |f: &FnDecl, diags: &mut Vec<Diag>| {
+        let mut ck = EffectChecker {
+            fn_effects: &fn_effects,
+            method_effects: &method_effects,
+            caller: f.name.clone(),
+            declared: f.effects.iter().cloned().collect(),
+            locals: f.params.iter().cloned().collect(),
+            seen: HashSet::new(),
+            diags: Vec::new(),
+        };
+        for (cond, _, _) in f.pre_conds.iter().chain(f.post_conds.iter()) {
+            ck.expr(cond);
+        }
+        ck.stmts(&f.body);
+        // Anchor spanless diags (method/f-string calls) at the caller decl.
+        for mut d in ck.diags {
+            if d.line == 1 && d.col == 1 && f.line != 1 {
+                d.line = f.line;
+                d.col = f.col;
+            }
+            diags.push(d);
+        }
+    };
+    for f in &prog.functions {
+        check_one(f, &mut diags);
+    }
+    for imp in &prog.impls {
+        for m in &imp.methods {
+            check_one(m, &mut diags);
+        }
+    }
+    for tr in &prog.traits {
+        for m in &tr.methods {
+            if !m.body.is_empty() {
+                check_one(m, &mut diags);
+            }
+        }
+    }
+    for c in &prog.consts {
+        let mut ck = EffectChecker {
+            fn_effects: &fn_effects,
+            method_effects: &method_effects,
+            caller: c.name.clone(),
+            declared: HashSet::new(),
+            locals: HashSet::new(),
+            seen: HashSet::new(),
+            diags: Vec::new(),
+        };
+        ck.expr(&c.value);
+        diags.extend(ck.diags);
+    }
+    diags
+}
+
 pub fn check_symbols_and_arity(prog: &ProgramSummary) -> Vec<Diag> {
     let mut symbols = builtin_arities();
     let mut diags: Vec<Diag> = Vec::new();
@@ -2689,6 +3097,7 @@ pub fn check_symbols_and_arity(prog: &ProgramSummary) -> Vec<Diag> {
     }
 
     diags.extend(checker.diags);
+    diags.extend(check_effects(prog));
     if diags.is_empty() {
         diags.extend(check_stage4_types(prog));
     }

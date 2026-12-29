@@ -5,5 +5,5 @@ lock_version = 1
 name = "mlp_trainer"
 version = "0.1.0"
 path = "."
-sha256 = "10e84b0d759ecda2577469d54d3f646187da71871d30e1b9ecd1df8b019cda86"
+sha256 = "df1aea23447cb4267daa32a9f0181e639c6ab6b48db670a2ec9546eca8536a87"
 files = 3

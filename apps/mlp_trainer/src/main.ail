@@ -139,7 +139,7 @@ fn run_self_test() -> i64 {
     return 0;
 }
 
-fn main() {
+@env fn main() {
     let args = env_args();
     let mut self_test = true;
     if args.len() > 1 {
