@@ -1,13 +1,13 @@
 <div align="center">
 
-# AIL (`ail-lang`) — v2.0.0-dev (Python-free)
+# AIL (`ail-lang`) — v2.0.0 (Python-free)
 
 **Agent-Native Compiled Systems & AI Programming Language**
 
 **English** | [فارسی](README.fa.md)
 
-[![Version](https://img.shields.io/badge/version-2.0.0--dev-2563eb.svg)](CHANGELOG.md)
-[![CI](https://github.com/parsashabani6/ail-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/parsashabani6/ail-lang/actions/workflows/ci.yml)
+[![Version](https://img.shields.io/badge/version-2.0.0-2563eb.svg)](CHANGELOG.md)
+[![CI](https://github.com/ParsaESC/ail-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/ParsaESC/ail-lang/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](LICENSE)
 [![Compiler](https://img.shields.io/badge/ailc--rs-zero--dep%20Rust-orange.svg)](ailc-rs/build.sh)
 [![Spec Budget](https://img.shields.io/badge/AIL__SPEC__MINI-%3C%20650%20tokens-8b5cf6.svg)](AIL_SPEC_MINI.md)

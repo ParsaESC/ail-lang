@@ -1,4 +1,4 @@
-# AIL Roadmap (`v2.0.0-dev` Python-free → Self-Hosting)
+# AIL Roadmap (`v2.0.0` Python-free → Self-Hosting)
 
 ## Completed in `v1.0.0` GA, then v2 Phase 1-2 (2026-12-29)
 

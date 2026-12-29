@@ -6,6 +6,10 @@ and Claude Code, keep it working on every OS, then strengthen the language
 until its own compiler is written in AIL. Work in small verified pieces.
 Every phase ends green or does not end.
 
+Status (2026-12-30): Phases 1-4 complete and released as v2.0.0. CI green on
+Linux x86_64, Windows x86_64, and macOS aarch64. Phase 5 (self-hosting)
+remains planned below and starts on the owner's word.
+
 ## Ground truth at start (verified 2026-12-29)
 
 - `ailc-rs` (Rust, 10 crates, zero external crates, built with plain `rustc`)

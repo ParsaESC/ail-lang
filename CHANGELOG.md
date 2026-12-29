@@ -3,7 +3,24 @@
 All notable releases of AIL are documented here. Entries below v2 are
 historical record from the Python-compiler era and are kept verbatim.
 
-## [2.0.0-dev] — Python-Free (v2 Phase 2 complete, unreleased)
+## [2.0.0] — 2026-12-30 — Python-Free, Agent-First, Every-OS Verified
+- Language strength (Phase 3): iterators over `Vec`/`HashMap`/`str` with
+  `enumerate`/`zip`/`take`/`skip`; generic `Vec<T>`/`HashMap<K,V>`
+  (monomorphized, RAII elements); escaping closures (owned captures,
+  `Fn`/`FnMut`/`FnOnce`); `dyn Trait` objects with vtables; borrowed-view
+  lifetimes (`View<'a>`, dangling-view `E0402`); checked effect annotations
+  (`@fs`/`@net`/`@proc`/`@env`/`@unsafe`, transitive `E0701`); git and
+  static-registry dependencies with SHA-256 lock verification and
+  `publish --dry-run`; LSP completion/incremental sync/references/rename/
+  semantic tokens; MCP over stdio and localhost streamable HTTP.
+- Every-OS verification (Phase 4): CI green on Linux x86_64, Windows
+  x86_64 (native smoke incl. Winsock2/fs/time `.exe`), and macOS aarch64
+  (full honesty/toolchain/frozen-case suites). Runtime HTTP server is a
+  portable POSIX `poll()` implementation (was Linux-only `epoll`).
+- Agent benchmark v2: 20 tasks × AIL/Rust/Python/C, 20/20 correct; see
+  `benchmarks/agent_v2/RESULTS.md` for the honest table, including where
+  AIL loses (Python source conciseness, C binary size, spec-injection cost).
+- Self-hosting (Phase 5) is planned in `PLAN_V2.md` and not part of 2.0.0.
 - Deleted the Python compiler (`ailc/`), `bin/ail`, Python tests, scripts,
   and benchmark runners. The toolchain is `ailc-rs` only (Rust, zero
   external crates, plain `rustc`); CI and release workflows run with no
