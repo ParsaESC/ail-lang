@@ -26,7 +26,7 @@ jobs:
           if [ "$RUNNER_OS" = "Windows" ]; then
             pwsh -File ailc-rs/build.ps1
           else
-            ./ailc-rs/build.sh
+            sh ailc-rs/build.sh
           fi
       - name: Smoke the built compiler
         run: |

@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build ailc-rs (zero-cargo)
-        run: ./ailc-rs/build.sh
+        run: sh ailc-rs/build.sh
       - name: Honesty suite (attributes, spawn/async warnings)
         run: sh tests-rs/check_honesty.sh
       - name: Toolchain suite (test/fmt/lint/derive/bench/fix/agent-core/examples)
@@ -107,7 +107,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build ailc-rs via portable build.sh
-        run: ./ailc-rs/build.sh
+        run: sh ailc-rs/build.sh
       - name: Honesty suite
         run: sh tests-rs/check_honesty.sh
       - name: Toolchain suite
