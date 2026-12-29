@@ -1,5 +1,5 @@
 [workspace]
-members = ["ailc-lexer", "ailc-parser", "ailc-hir", "ailc-typeck", "ailc-borrow", "ailc-codegen", "ailc-pkg", "ailc-mcp", "ailc-lsp", "ailc-cli"]
+members = ["ailc-lexer", "ailc-parser", "ailc-hir", "ailc-typeck", "ailc-borrow", "ailc-codegen", "ailc-pkg", "ailc-mcp", "ailc-lsp", "ailc-tools", "ailc-cli"]
 resolver = "2"
 
 [workspace.package]

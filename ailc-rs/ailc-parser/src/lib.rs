@@ -83,6 +83,8 @@ pub struct FnDecl {
     pub is_pub: bool,
     pub is_async: bool,
     pub is_diff: bool,
+    pub is_test: bool,
+    pub prop_iters: Option<usize>,
     pub line: usize,
     pub col: usize,
     pub type_params: Vec<GenericParam>,
@@ -288,6 +290,49 @@ impl ProgramSummary {
     }
 }
 
+/// Signature rules for `@test` / `@prop` fns (v2 Phase 2), matching the
+/// Python compiler's observable behavior: `@test` fns take no arguments
+/// (assert inside; return value ignored), `@prop` fns return `bool` and take
+/// only scalar parameters the runner can generate (i64/i32/u64/usize/bool/
+/// f64/f32). Generic test/prop fns cannot be instantiated by the runner.
+fn validate_test_prop_fn(f: &FnDecl) -> Result<(), String> {
+    if !f.is_test && f.prop_iters.is_none() {
+        return Ok(());
+    }
+    let attr = if f.is_test { "@test" } else { "@prop" };
+    if !f.type_params.is_empty() {
+        return Err(format!(
+            "E0002: {} function '{}' must not be generic at {}:{}",
+            attr, f.name, f.line, f.col
+        ));
+    }
+    if f.is_test && !f.param_types.is_empty() {
+        return Err(format!(
+            "E0002: @test function '{}' must take no arguments at {}:{}",
+            f.name, f.line, f.col
+        ));
+    }
+    if f.prop_iters.is_some() {
+        if f.return_type.trim() != "bool" {
+            return Err(format!(
+                "E0002: @prop function '{}' must return bool, got {} at {}:{}",
+                f.name,
+                if f.return_type.trim().is_empty() { "void" } else { f.return_type.trim() },
+                f.line, f.col
+            ));
+        }
+        for (pname, pty) in &f.param_types {
+            if !matches!(pty.trim(), "i64" | "i32" | "u64" | "usize" | "bool" | "f64" | "f32") {
+                return Err(format!(
+                    "E0002: @prop function '{}' parameter '{}' has type {} which the test runner cannot generate (use i64/bool/f64) at {}:{}",
+                    f.name, pname, pty.trim(), f.line, f.col
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub const MAX_PARSE_DEPTH: usize = 128;
 pub const MAX_EXPR_DEPTH: usize = 128;
 pub const MAX_FSTRING_DEPTH: usize = 16;
@@ -309,18 +354,19 @@ impl<'a> Parser<'a> {
         Self { tokens, pos: 0, parse_depth: 0, expr_depth: 0, fstring_depth }
     }
 
-    /// Honesty gate (v2 Phase 1): only `@pre`/`@post`/`@diff` have semantics in
-    /// ailc-rs. Known-but-unimplemented attributes and unknown attributes are
-    /// hard errors, never silently skipped. `on_method` additionally rejects
-    /// `@pre`/`@post`/`@diff`, which impl/trait methods do not carry yet.
+    /// Honesty gate (v2 Phase 1, extended Phase 2): only
+    /// `@pre`/`@post`/`@diff`/`@test`/`@prop` have semantics in ailc-rs.
+    /// Known-but-unimplemented attributes and unknown attributes are hard
+    /// errors, never silently skipped. `on_method` additionally rejects the
+    /// supported attributes, which impl/trait methods do not carry yet.
     fn check_attribute(&self, name: &str, line: usize, col: usize, on_method: bool) -> Result<(), String> {
         match name {
-            "pre" | "post" | "diff" if !on_method => Ok(()),
-            "pre" | "post" | "diff" => Err(format!(
+            "pre" | "post" | "diff" | "test" | "prop" if !on_method => Ok(()),
+            "pre" | "post" | "diff" | "test" | "prop" => Err(format!(
                 "E0002: attribute @{} is not yet supported on impl methods in ailc-rs at {}:{}",
                 name, line, col
             )),
-            "derive" | "test" | "prop" | "bench" | "kernel" => Err(format!(
+            "derive" | "bench" | "kernel" => Err(format!(
                 "E0002: attribute @{} is not yet supported in ailc-rs (planned for v2 Phase 2) at {}:{}",
                 name, line, col
             )),
@@ -596,6 +642,8 @@ impl<'a> Parser<'a> {
         while self.cur().kind != "EOF" {
             while self.cur().kind == "DOC_COMMENT" { self.advance(); }
             let mut has_diff = false;
+            let mut is_test = false;
+            let mut prop_iters: Option<usize> = None;
             let mut pre_conds: Vec<(Expr, usize, usize)> = Vec::new();
             let mut post_conds: Vec<(Expr, usize, usize)> = Vec::new();
             while self.cur().kind == "AT" {
@@ -614,6 +662,45 @@ impl<'a> Parser<'a> {
                         "E0002: attribute @diff takes no arguments at {}:{}",
                         at_span.line, at_span.col
                     ));
+                }
+                if attr_name == "test" {
+                    if self.cur().kind == "LPAREN" {
+                        return Err(format!(
+                            "E0002: attribute @test takes no arguments at {}:{}",
+                            at_span.line, at_span.col
+                        ));
+                    }
+                    is_test = true;
+                }
+                if attr_name == "prop" {
+                    // @prop or @prop(<iters>); iters clamp to 1..=10000 like Python.
+                    let mut iters = 50usize;
+                    if self.cur().kind == "LPAREN" {
+                        self.advance(); // consume '('
+                        if self.cur().kind != "INT" {
+                            return Err(format!(
+                                "E0002: attribute @prop expects an integer iteration count, e.g. @prop(50), at {}:{}",
+                                at_span.line, at_span.col
+                            ));
+                        }
+                        let raw = self.advance().value.clone();
+                        iters = raw
+                            .replace('_', "")
+                            .parse::<usize>()
+                            .map(|n| n.clamp(1, 10000))
+                            .map_err(|_| format!(
+                                "E0002: attribute @prop iteration count '{}' is not a valid integer at {}:{}",
+                                raw, at_span.line, at_span.col
+                            ))?;
+                        if self.cur().kind != "RPAREN" {
+                            return Err(format!(
+                                "E0002: attribute @prop takes a single integer argument at {}:{}",
+                                at_span.line, at_span.col
+                            ));
+                        }
+                        self.advance(); // consume ')'
+                    }
+                    prop_iters = Some(iters);
                 }
                 if (attr_name == "pre" || attr_name == "post") && self.cur().kind != "LPAREN" {
                     return Err(format!(
@@ -646,12 +733,12 @@ impl<'a> Parser<'a> {
             if self.cur().kind == "EOF" { break; }
 
             let is_pub = self.eat("PUB");
-            if (has_diff || !pre_conds.is_empty() || !post_conds.is_empty())
+            if (has_diff || is_test || prop_iters.is_some() || !pre_conds.is_empty() || !post_conds.is_empty())
                 && self.cur().kind != "FN"
                 && self.cur().kind != "ASYNC"
             {
                 return Err(format!(
-                    "E0002: @pre/@post/@diff are only valid on fn declarations at {}:{}",
+                    "E0002: @pre/@post/@diff/@test/@prop are only valid on fn declarations at {}:{}",
                     self.cur().span.line, self.cur().span.col
                 ));
             }
@@ -688,8 +775,11 @@ impl<'a> Parser<'a> {
                 "ASYNC" | "FN" => {
                     let mut f = self.parse_fn(is_pub)?;
                     f.is_diff = has_diff;
+                    f.is_test = is_test;
+                    f.prop_iters = prop_iters;
                     f.pre_conds = pre_conds;
                     f.post_conds = post_conds;
+                    validate_test_prop_fn(&f)?;
                     functions.push(f);
                 }
                 "EXTERN" => {
@@ -927,7 +1017,7 @@ impl<'a> Parser<'a> {
             self.eat("SEMI");
             Vec::new()
         };
-        Ok(FnDecl { name, is_pub, is_async, is_diff: false, line, col, type_params, params, param_types, return_type, pre_conds: Vec::new(), post_conds: Vec::new(), body })
+        Ok(FnDecl { name, is_pub, is_async, is_diff: false, is_test: false, prop_iters: None, line, col, type_params, params, param_types, return_type, pre_conds: Vec::new(), post_conds: Vec::new(), body })
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {

@@ -11,6 +11,9 @@
 //!   ailc-rs build <file> [-o out] [--release] [-I <dir>]           -> compile to native binary via cc/gcc
 //!   ailc-rs run <file> [--release] [-I <dir>] [-- args...]         -> compile to temp binary, execute, clean up
 //!   ailc-rs bench <file> [iters]                                   -> runs N check iterations and prints median ms
+//!   ailc-rs test [file-or-dir] [--json] [--repro SEED] [-I <dir>]  -> run @test/@prop cases (per-test isolation)
+//!   ailc-rs fmt [file-or-dir|-] [--check] [--json]                 -> canonical formatter (in place; `-` = stdin->stdout)
+//!   ailc-rs lint [file-or-dir] [--json] [--deny-warnings]          -> W0001-W0004 static lint warnings
 //!   ailc-rs map <file>                                             -> compact symbol map
 //!   ailc-rs mcp                                                    -> JSON-RPC 2.0 stdio MCP server
 //!   ailc-rs lsp                                                    -> LSP 3.17 stdio Language Server
@@ -23,6 +26,7 @@ extern crate ailc_lsp;
 extern crate ailc_mcp;
 extern crate ailc_parser;
 extern crate ailc_pkg;
+extern crate ailc_tools;
 extern crate ailc_typeck;
 
 use std::env;
@@ -73,6 +77,10 @@ struct CliOpts {
     search_paths: Vec<PathBuf>,
     bench_iters: Option<usize>,
     run_args: Vec<String>,
+    json: bool,
+    check_only: bool,
+    deny_warnings: bool,
+    seed: Option<i64>,
 }
 
 fn parse_cli_args(args: &[String]) -> CliOpts {
@@ -85,6 +93,10 @@ fn parse_cli_args(args: &[String]) -> CliOpts {
     let mut search_paths: Vec<PathBuf> = Vec::new();
     let mut bench_iters: Option<usize> = None;
     let mut run_args: Vec<String> = Vec::new();
+    let mut json = false;
+    let mut check_only = false;
+    let mut deny_warnings = false;
+    let mut seed: Option<i64> = None;
     let mut i = 2usize;
     let mut after_sep = false;
 
@@ -100,7 +112,32 @@ fn parse_cli_args(args: &[String]) -> CliOpts {
             i += 1;
             continue;
         }
-        if a == "--compact-json" || a == "--json" || a == "--all" {
+        if a == "--compact-json" || a == "--json" {
+            json = true;
+            i += 1;
+            continue;
+        }
+        if a == "--all" {
+            i += 1;
+            continue;
+        }
+        if a == "--check" {
+            check_only = true;
+            i += 1;
+            continue;
+        }
+        if a == "--deny-warnings" {
+            deny_warnings = true;
+            i += 1;
+            continue;
+        }
+        if (a == "--seed" || a == "--repro") && i + 1 < args.len() {
+            seed = args[i + 1].parse().ok();
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = a.strip_prefix("--seed=").or_else(|| a.strip_prefix("--repro=")) {
+            seed = rest.parse().ok();
             i += 1;
             continue;
         }
@@ -161,6 +198,10 @@ fn parse_cli_args(args: &[String]) -> CliOpts {
         search_paths,
         bench_iters,
         run_args,
+        json,
+        check_only,
+        deny_warnings,
+        seed,
     }
 }
 
@@ -412,6 +453,441 @@ fn run_fuzz_batch() {
     );
 }
 
+/// Recursively collect `*.ail` under `target` (or the file itself),
+/// sorted, skipping `target/`, `.ail_deps/`, and hidden directories.
+fn find_ail_files(target: &Path) -> Vec<PathBuf> {
+    if target.is_file() {
+        return vec![target.to_path_buf()];
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![target.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if p.is_dir() {
+                if name != "target" && name != ".ail_deps" && !name.starts_with('.') {
+                    stack.push(p);
+                }
+            } else if p.extension().and_then(|e| e.to_str()) == Some("ail") {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn cmd_fmt(opts: &CliOpts) -> i32 {
+    // stdin -> stdout mode: `ailc-rs fmt - [--check]`
+    if opts.path.as_deref() == Some("-") {
+        use std::io::Read;
+        let mut src = String::new();
+        if std::io::stdin().read_to_string(&mut src).is_err() {
+            eprintln!("error reading stdin");
+            return 1;
+        }
+        let formatted = ailc_tools::format_source(&src);
+        let dirty = formatted != src;
+        if opts.json {
+            println!(
+                "{{\"ok\":{},\"check\":{},\"changed\":{}}}",
+                if opts.check_only && dirty { "false" } else { "true" },
+                opts.check_only,
+                if dirty { 1 } else { 0 }
+            );
+        } else if !opts.check_only {
+            print!("{}", formatted);
+        }
+        return if opts.check_only && dirty { 1 } else { 0 };
+    }
+    let target = PathBuf::from(opts.path.clone().unwrap_or_else(|| ".".to_string()));
+    let files = find_ail_files(&target);
+    let mut changed: Vec<String> = Vec::new();
+    for f in &files {
+        let orig = match fs::read_to_string(f) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error reading {}: {}", f.display(), e);
+                return 1;
+            }
+        };
+        let formatted = ailc_tools::format_source(&orig);
+        if orig != formatted {
+            changed.push(f.to_string_lossy().to_string());
+            if opts.check_only {
+                if !opts.json {
+                    println!("Needs formatting: {}", f.display());
+                }
+            } else {
+                if let Err(e) = fs::write(f, &formatted) {
+                    eprintln!("error writing {}: {}", f.display(), e);
+                    return 1;
+                }
+                if !opts.json {
+                    println!("Formatted: {}", f.display());
+                }
+            }
+        }
+    }
+    if opts.json {
+        let files_j: Vec<String> = changed
+            .iter()
+            .map(|f| format!("\"{}\"", escape_json(f)))
+            .collect();
+        println!(
+            "{{\"ok\":{},\"check\":{},\"changed\":{},\"files\":[{}]}}",
+            if opts.check_only && !changed.is_empty() { "false" } else { "true" },
+            opts.check_only,
+            changed.len(),
+            files_j.join(",")
+        );
+    }
+    if opts.check_only && !changed.is_empty() {
+        1
+    } else {
+        0
+    }
+}
+
+fn cmd_lint(opts: &CliOpts) -> i32 {
+    let target = PathBuf::from(opts.path.clone().unwrap_or_else(|| ".".to_string()));
+    let files = find_ail_files(&target);
+    let mut all: Vec<(String, ailc_parser::Diag)> = Vec::new();
+    for f in &files {
+        let src = match fs::read_to_string(f) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error reading {}: {}", f.display(), e);
+                return 1;
+            }
+        };
+        match ailc_tools::lint_source(&src) {
+            Ok(diags) => {
+                for d in diags {
+                    all.push((f.to_string_lossy().to_string(), d));
+                }
+            }
+            Err(e) => {
+                if opts.json {
+                    println!(
+                        "{{\"ok\":false,\"file\":\"{}\",\"error\":\"{}\"}}",
+                        escape_json(&f.to_string_lossy()),
+                        escape_json(&e)
+                    );
+                } else {
+                    eprintln!("{}: {}", f.display(), e);
+                }
+                return 1;
+            }
+        }
+    }
+    if opts.json {
+        let items: Vec<String> = all
+            .iter()
+            .map(|(file, d)| {
+                format!(
+                    "{{\"c\":\"{}\",\"l\":{},\"col\":{},\"m\":\"{}\",\"fix\":\"{}\",\"file\":\"{}\"}}",
+                    d.code,
+                    d.line,
+                    d.col,
+                    escape_json(&d.msg),
+                    escape_json(&d.fix),
+                    escape_json(file)
+                )
+            })
+            .collect();
+        println!(
+            "{{\"ok\":{},\"warnings\":[{}]}}",
+            if all.is_empty() { "true" } else { "false" },
+            items.join(",")
+        );
+    } else {
+        for (file, d) in &all {
+            println!(
+                "{}:{}:{}: warning {}: {} (fix: {})",
+                file, d.line, d.col, d.code, d.msg, d.fix
+            );
+        }
+        if all.is_empty() {
+            println!("Linted {} file(s): 0 warnings.", files.len());
+        }
+    }
+    if opts.deny_warnings && !all.is_empty() {
+        1
+    } else {
+        0
+    }
+}
+
+struct TestCaseResult {
+    file: String,
+    name: String,
+    kind: &'static str,
+    iters: Option<usize>,
+    ok: bool,
+    duration_ms: f64,
+    stdout: String,
+    stderr: String,
+    failure_json: Option<String>,
+}
+
+fn cmd_test(opts: &CliOpts) -> i32 {
+    let target_label = opts.path.clone().unwrap_or_else(|| ".".to_string());
+    let target = PathBuf::from(&target_label);
+    let seed: i64 = opts.seed.unwrap_or(20261220);
+    let files = find_ail_files(&target);
+    let mut results: Vec<TestCaseResult> = Vec::new();
+    let total_start = Instant::now();
+
+    for f in &files {
+        let src = match fs::read_to_string(f) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        if !src.contains("@test") && !src.contains("@prop") {
+            continue;
+        }
+        // Case list from the entry file itself (imports' tests run when
+        // their own file is targeted, avoiding duplicates in dir mode).
+        let cases: Vec<(String, &'static str, Option<usize>)> =
+            match ailc_lexer::tokenize(&src).and_then(|t| ailc_parser::parse(&t)) {
+                Ok(prog) => prog
+                    .functions
+                    .iter()
+                    .filter_map(|fndecl| {
+                        if fndecl.is_test {
+                            Some((fndecl.name.clone(), "test", None))
+                        } else {
+                            fndecl.prop_iters.map(|n| (fndecl.name.clone(), "prop", Some(n)))
+                        }
+                    })
+                    .collect(),
+                Err(_) => Vec::new(), // frontend checks below report it
+            };
+
+        let mut search_paths = opts.search_paths.clone();
+        if let Some(proj_dir) = ailc_pkg::find_project_root(f) {
+            if let Ok(ws) = ailc_pkg::load_workspace(&proj_dir, opts.locked) {
+                for sp in ws.search_paths {
+                    if !search_paths.contains(&sp) {
+                        search_paths.push(sp);
+                    }
+                }
+            }
+        }
+        let load_opts = ailc_hir::HirLoadOptions {
+            search_paths,
+            stdlib_dir: None,
+            repo_root: None,
+        };
+        let hir = match run_frontend_checks(f, &load_opts) {
+            Ok(h) => h,
+            Err(diags) => {
+                results.push(TestCaseResult {
+                    file: f.to_string_lossy().to_string(),
+                    name: "<compile>".to_string(),
+                    kind: "test",
+                    iters: None,
+                    ok: false,
+                    duration_ms: 0.0,
+                    stdout: String::new(),
+                    stderr: format_diags_compact(&diags),
+                    failure_json: None,
+                });
+                continue;
+            }
+        };
+        if cases.is_empty() {
+            continue;
+        }
+        let cg_opts = ailc_codegen::CodegenOptions {
+            release: false,
+            source_file: f.to_string_lossy().to_string(),
+            test_mode: true,
+        };
+        let c_code = match ailc_codegen::emit_c(&hir.merged, &cg_opts) {
+            Ok(c) => c,
+            Err(e) => {
+                results.push(TestCaseResult {
+                    file: f.to_string_lossy().to_string(),
+                    name: "<compile>".to_string(),
+                    kind: "test",
+                    iters: None,
+                    ok: false,
+                    duration_ms: 0.0,
+                    stdout: String::new(),
+                    stderr: format!("codegen error: {}", e),
+                    failure_json: None,
+                });
+                continue;
+            }
+        };
+        let runtime_dir = match find_runtime_dir(f) {
+            Some(d) => d,
+            None => {
+                eprintln!("error: could not locate AIL runtime/src/ail_runtime.c");
+                return 1;
+            }
+        };
+        let stem = unique_tmp_stem("ailc_rs_test");
+        let tmp_c = stem.with_extension("c");
+        let tmp_bin = stem.with_extension(if cfg!(windows) { "exe" } else { "out" });
+        if fs::write(&tmp_c, &c_code).is_err() {
+            eprintln!("error writing temp C file");
+            return 1;
+        }
+        let comp = compile_c_to_binary(&tmp_c, &tmp_bin, &runtime_dir, false);
+        let _ = fs::remove_file(&tmp_c);
+        if let Err(e) = comp {
+            let _ = fs::remove_file(&tmp_bin);
+            results.push(TestCaseResult {
+                file: f.to_string_lossy().to_string(),
+                name: "<compile>".to_string(),
+                kind: "test",
+                iters: None,
+                ok: false,
+                duration_ms: 0.0,
+                stdout: String::new(),
+                stderr: e,
+                failure_json: None,
+            });
+            continue;
+        }
+        // Per-case process isolation: one assert failure cannot hide the rest.
+        for (name, kind, iters) in &cases {
+            let t0 = Instant::now();
+            let output = Command::new(&tmp_bin)
+                .arg("--ail-run")
+                .arg(name)
+                .env("AIL_TEST_SEED", seed.to_string())
+                .output();
+            let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            match output {
+                Ok(o) => {
+                    let stdout = String::from_utf8_lossy(&o.stdout).to_string();
+                    let stderr = String::from_utf8_lossy(&o.stderr).to_string();
+                    let failure_json = stderr
+                        .lines()
+                        .map(|l| l.trim())
+                        .find(|l| {
+                            l.starts_with('{')
+                                && (l.contains("\"prop_failure\"")
+                                    || l.contains("\"contract_failure\""))
+                        })
+                        .map(|l| l.to_string());
+                    results.push(TestCaseResult {
+                        file: f.to_string_lossy().to_string(),
+                        name: name.clone(),
+                        kind,
+                        iters: *iters,
+                        ok: o.status.success(),
+                        duration_ms,
+                        stdout,
+                        stderr,
+                        failure_json,
+                    });
+                }
+                Err(e) => results.push(TestCaseResult {
+                    file: f.to_string_lossy().to_string(),
+                    name: name.clone(),
+                    kind,
+                    iters: *iters,
+                    ok: false,
+                    duration_ms,
+                    stdout: String::new(),
+                    stderr: format!("failed to run test binary: {}", e),
+                    failure_json: None,
+                }),
+            }
+        }
+        let _ = fs::remove_file(&tmp_bin);
+    }
+
+    let passed = results.iter().filter(|r| r.ok).count();
+    let failed = results.len() - passed;
+    let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+    if opts.json {
+        let items: Vec<String> = results
+            .iter()
+            .map(|r| {
+                let iters = r
+                    .iters
+                    .map(|n| format!(",\"iters\":{}", n))
+                    .unwrap_or_default();
+                let failure = r
+                    .failure_json
+                    .as_ref()
+                    .map(|j| format!(",\"failure\":{}", j))
+                    .unwrap_or_default();
+                format!(
+                    "{{\"file\":\"{}\",\"name\":\"{}\",\"kind\":\"{}\"{},\"ok\":{},\"duration_ms\":{:.2},\"stdout\":\"{}\",\"stderr\":\"{}\"{}}}",
+                    escape_json(&r.file),
+                    escape_json(&r.name),
+                    r.kind,
+                    iters,
+                    r.ok,
+                    r.duration_ms,
+                    escape_json(&r.stdout),
+                    escape_json(&r.stderr),
+                    failure
+                )
+            })
+            .collect();
+        println!(
+            "{{\"ok\":{},\"passed\":{},\"failed\":{},\"duration_ms\":{:.2},\"seed\":{},\"repro_cmd\":\"ailc-rs test {} --repro {}\",\"tests\":[{}]}}",
+            failed == 0,
+            passed,
+            failed,
+            total_ms,
+            seed,
+            escape_json(&target_label),
+            seed,
+            items.join(",")
+        );
+    } else if results.is_empty() {
+        println!("No @test functions found.");
+    } else {
+        println!("Running {} AIL tests...", results.len());
+        for r in &results {
+            let label = match r.iters {
+                Some(n) => format!("prop {} ({} iters)", r.name, n),
+                None => format!("test {}", r.name),
+            };
+            if r.ok {
+                println!("  {} ... ok", label);
+            } else {
+                println!("  {} ... FAILED", label);
+                for line in r.stderr.lines() {
+                    println!("    {}", line);
+                }
+                for line in r.stdout.lines() {
+                    if !line.contains("...") {
+                        println!("    {}", line);
+                    }
+                }
+            }
+        }
+        if failed == 0 {
+            println!("test result: ok. {} passed; 0 failed", passed);
+        } else {
+            println!(
+                "test result: FAILED. {} passed; {} failed (seed {}, repro: ailc-rs test {} --repro {})",
+                passed, failed, seed, target_label, seed
+            );
+        }
+    }
+    if failed == 0 {
+        0
+    } else {
+        1
+    }
+}
+
 pub const AIL_VERSION: &str = "1.0.0";
 
 fn main() {
@@ -433,7 +909,7 @@ fn main() {
         return;
     }
     if args.len() < 2 {
-        eprintln!("Usage: ailc-rs <init|lock|lex|parse|ast|hir|check|fix|emit-c|build|run|bench|map|mcp|lsp> [options] [file]");
+        eprintln!("Usage: ailc-rs <init|lock|lex|parse|ast|hir|check|fix|emit-c|build|run|bench|test|fmt|lint|map|mcp|lsp> [options] [file]");
         process::exit(2);
     }
     let mut opts = parse_cli_args(&args);
@@ -485,6 +961,15 @@ fn main() {
                 process::exit(1);
             }
         }
+    }
+
+    // Tool commands take a file-or-dir (or `-` for fmt stdin) and must not
+    // go through workspace entry-file resolution.
+    match opts.mode.as_str() {
+        "test" => process::exit(cmd_test(&opts)),
+        "fmt" => process::exit(cmd_fmt(&opts)),
+        "lint" => process::exit(cmd_lint(&opts)),
+        _ => {}
     }
 
     // Workspace-aware resolution for check / build / run / emit-c / hir
@@ -551,7 +1036,7 @@ fn main() {
     let path = match resolved_path {
         Some(p) => p,
         None => {
-            eprintln!("Usage: ailc-rs <init|lock|lex|parse|ast|hir|check|fix|emit-c|build|run|bench|map|mcp|lsp> [options] [file]");
+            eprintln!("Usage: ailc-rs <init|lock|lex|parse|ast|hir|check|fix|emit-c|build|run|bench|test|fmt|lint|map|mcp|lsp> [options] [file]");
             process::exit(2);
         }
     };
@@ -574,6 +1059,7 @@ fn main() {
             let cg_opts = ailc_codegen::CodegenOptions {
                 release: opts.release,
                 source_file: path.clone(),
+                test_mode: false,
             };
             let c_code = match ailc_codegen::emit_c(&hir.merged, &cg_opts) {
                 Ok(c) => c,
@@ -603,6 +1089,7 @@ fn main() {
             let cg_opts = ailc_codegen::CodegenOptions {
                 release: opts.release,
                 source_file: path.clone(),
+                test_mode: false,
             };
             let c_code = match ailc_codegen::emit_c(&hir.merged, &cg_opts) {
                 Ok(c) => c,
@@ -646,6 +1133,7 @@ fn main() {
             let cg_opts = ailc_codegen::CodegenOptions {
                 release: opts.release,
                 source_file: path.clone(),
+                test_mode: false,
             };
             let c_code = match ailc_codegen::emit_c(&hir.merged, &cg_opts) {
                 Ok(c) => c,

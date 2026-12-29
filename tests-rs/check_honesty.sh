@@ -1,7 +1,9 @@
 #!/bin/sh
-# Honesty regression tests (v2 Phase 1): unknown/unimplemented attributes must
-# error (E0002, exit 1), @pre/@post/@diff must keep working, and spawn/async
-# must warn loudly on stderr (W0601/W0602) while keeping sequential behavior.
+# Honesty regression tests (v2 Phase 1, updated Phase 2): unknown and
+# still-unimplemented attributes (@derive/@bench/@kernel) must error
+# (E0002, exit 1); @pre/@post/@diff/@test/@prop are implemented and must
+# keep working; spawn/async must warn loudly on stderr (W0601/W0602)
+# while keeping sequential behavior.
 # Usage: sh tests-rs/check_honesty.sh   (builds ailc-rs first)
 set -u
 cd "$(dirname "$0")/.." || exit 1
@@ -47,8 +49,8 @@ printf 'async fn h() -> i64 { return 1; }\nfn main() -> i64 { return h().await; 
 
 expect_fail unknown_attr   "$TMP/unknown.ail"      'unknown attribute @frobnicate'
 expect_fail derive_attr    "$TMP/derive.ail"       '@derive is not yet supported'
-expect_fail test_attr      "$TMP/test.ail"         '@test is not yet supported'
-expect_fail prop_attr      "$TMP/prop.ail"         '@prop is not yet supported'
+expect_ok   test_attr      "$TMP/test.ail"
+expect_ok   prop_attr      "$TMP/prop.ail"
 expect_fail kernel_attr    "$TMP/kernel.ail"       '@kernel is not yet supported'
 expect_fail bench_attr     "$TMP/bench.ail"        '@bench is not yet supported'
 expect_fail method_attr    "$TMP/method_attr.ail"  'not yet supported on impl methods'

@@ -268,3 +268,31 @@ This document separates what is **implemented & verified by execution**, **emitt
   none exist in the Rust CLI today (they are Python-compiler commands).
   Treat spec-mini's command list as aspirational until Phase 2 ports or
   removes them.
+
+## v2 Phase 2 slice 1 — native `test`/`fmt`/`lint` (2026-12-29)
+
+- **`ailc-rs test [file-or-dir] [--json] [--repro SEED]` is native now**:
+  `@test`/`@prop(n)` parse with signature validation (test fns take no
+  args; prop fns return `bool` with scalar params), compile through the
+  C11 backend in test mode, and run with per-case process isolation.
+  Prop generation matches the Python compiler (splitmix64, seed env
+  `AIL_TEST_SEED`, default 20261220, edge values first, then -1000..=1000,
+  state = seed XOR crc32(fn name)); failures report the counterexample as
+  `{"prop_failure":{...}}` JSON. Test/prop fns are emitted as ordinary
+  functions in normal builds and simply never called by the entrypoint
+  (Python exe-mode parity). Verified: `tools/ail_kv/main.ail` 4/4 pass;
+  fixtures in `tests-rs/fixtures/` cover passing, failing, isolation, and
+  counterexample reporting via `tests-rs/check_toolchain.sh`.
+- **`ailc-rs fmt [file-or-dir|-] [--check] [--json]` is native now**
+  (new `ailc-tools` crate): canonical 4-space brace-depth formatting,
+  idempotent across the whole repo corpus, comments/strings preserved,
+  stdin mode via `-`. The repo itself was not reformatted in this slice.
+- **`ailc-rs lint [file-or-dir] [--json] [--deny-warnings]` is native
+  now**: W0001 snake_case fns, W0002 PascalCase structs, W0003
+  never-mutated `mut`, W0004 unused locals, same codes/messages as
+  Python `ailc/lint.py`.
+- **Still pending**: `@derive`, `@bench`, `@kernel` remain hard `E0002`
+  errors ("not yet supported"); `examples/05_generic_library` and
+  `examples/07_gpu_kernel` are the only corpus files failing `check`
+  (59/61 pass). `ail query` remains MCP-only, so spec-mini no longer
+  advertises it as a CLI command.

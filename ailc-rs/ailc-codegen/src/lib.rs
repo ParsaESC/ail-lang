@@ -17,6 +17,11 @@ use std::collections::{HashMap, HashSet};
 pub struct CodegenOptions {
     pub release: bool,
     pub source_file: String,
+    /// Emit the `@test`/`@prop` runner as the C entrypoint instead of `main`
+    /// (v2 Phase 2, `ailc-rs test`). Test/prop fns are always emitted as
+    /// ordinary functions; in normal mode they are simply never called by
+    /// the entrypoint, matching the Python compiler's exe mode.
+    pub test_mode: bool,
 }
 
 impl Default for CodegenOptions {
@@ -24,6 +29,7 @@ impl Default for CodegenOptions {
         Self {
             release: false,
             source_file: "<input>.ail".to_string(),
+            test_mode: false,
         }
     }
 }
@@ -99,6 +105,23 @@ fn split_generic(ty: &str) -> Option<(String, Vec<String>)> {
         args.push(s);
     }
     Some((base, args))
+}
+
+/// CRC-32 (IEEE) matching Python `zlib.crc32`, used to seed `@prop` state
+/// per function name exactly as the Python compiler did.
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xffff_ffff;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
 }
 
 fn sanitize_ident(s: &str) -> String {
@@ -930,8 +953,10 @@ impl<'a> Codegen<'a> {
             out.push('\n');
         }
 
-        // C entrypoint `main`
-        if let Some(mf) = self.fn_defs.get("main").copied() {
+        // C entrypoint: `@test`/`@prop` runner in test mode, else `main`
+        if self.opts.test_mode {
+            out.push_str(&self.emit_test_runner());
+        } else if let Some(mf) = self.fn_defs.get("main").copied() {
             out.push_str("int main(int argc, char** argv) {\n");
             out.push_str("    ail_init_args(argc, argv);\n");
             let ret = mf.return_type.trim();
@@ -945,6 +970,134 @@ impl<'a> Codegen<'a> {
         }
 
         Ok(out)
+    }
+
+    /// `@test`/`@prop` runner entrypoint (v2 Phase 2), mirroring the Python
+    /// compiler's test mode: splitmix64 generator, `AIL_TEST_SEED` env
+    /// (default 20261220), edge values first (0,1,-1,2,-2,7,-7,42), then
+    /// uniform -1000..=1000; per-prop state is seed XOR crc32(fn name);
+    /// failure reports `{"prop_failure":{...}}` JSON on stderr via the
+    /// runtime and exits 1. Extensions over Python: `--ail-list` prints
+    /// `test|prop <name> [iters]` lines and `--ail-run <name>` runs one
+    /// case, so `ailc-rs test` can report per-test pass/fail with process
+    /// isolation (an assert failure cannot hide later tests).
+    fn emit_test_runner(&self) -> String {
+        let test_fns: Vec<&FnDecl> = self.prog.functions.iter().filter(|f| f.is_test).collect();
+        let prop_fns: Vec<&FnDecl> = self
+            .prog
+            .functions
+            .iter()
+            .filter(|f| f.prop_iters.is_some())
+            .collect();
+        let total = test_fns.len() + prop_fns.len();
+        let mut out = String::new();
+        out.push_str("static uint64_t __ail_prop_next(uint64_t* st) {\n");
+        out.push_str("    uint64_t z = (*st += 0x9e3779b97f4a7c15ULL);\n");
+        out.push_str("    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;\n");
+        out.push_str("    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;\n");
+        out.push_str("    return z ^ (z >> 31);\n");
+        out.push_str("}\n");
+        // One runner fn per case so main can dispatch all / single.
+        for tfn in &test_fns {
+            out.push_str(&format!(
+                "static void __ail_run_test_{}(void) {{\n    printf(\"  test {} ... \"); fflush(stdout);\n    __ail_fn_{}();\n    printf(\"ok\\n\");\n}}\n",
+                tfn.name, tfn.name, tfn.name
+            ));
+        }
+        for pfn in &prop_fns {
+            let iters = pfn.prop_iters.unwrap_or(50);
+            let arity = pfn.param_types.len();
+            out.push_str(&format!(
+                "static void __ail_run_prop_{}(int64_t __prop_seed) {{\n",
+                pfn.name
+            ));
+            out.push_str(&format!(
+                "    printf(\"  prop {} ({} iters) ... \"); fflush(stdout);\n",
+                pfn.name, iters
+            ));
+            out.push_str("    static const int64_t __edges[8] = {0, 1, -1, 2, -2, 7, -7, 42};\n");
+            out.push_str(&format!(
+                "    uint64_t __st = (uint64_t)__prop_seed ^ 0x{:08x}ULL;\n",
+                crc32(pfn.name.as_bytes())
+            ));
+            out.push_str(&format!(
+                "    for (int64_t __it = 0; __it < {}; ++__it) {{\n",
+                iters
+            ));
+            out.push_str(&format!(
+                "        int64_t __raw_args[{}] = {{0}};\n",
+                arity.max(1)
+            ));
+            let mut call_args: Vec<String> = Vec::new();
+            for (pi, (_, pty)) in pfn.param_types.iter().enumerate() {
+                out.push_str(&format!(
+                    "        int64_t __v{} = (__it < 8) ? __edges[(__it + {}) & 7] : ((int64_t)(__ail_prop_next(&__st) % 2001ULL) - 1000LL);\n",
+                    pi, pi
+                ));
+                out.push_str(&format!("        __raw_args[{}] = __v{};\n", pi, pi));
+                call_args.push(match pty.trim() {
+                    "bool" => format!("((__v{} & 1) != 0)", pi),
+                    "f64" | "f32" => format!("((double)__v{} * 0.5)", pi),
+                    "i32" => format!("((int32_t)__v{})", pi),
+                    "u64" | "usize" => format!("((uint64_t)__v{})", pi),
+                    _ => format!("__v{}", pi),
+                });
+            }
+            out.push_str(&format!(
+                "        if (!__ail_fn_{}({})) {{\n            ail_prop_fail_i64({}, __prop_seed, __it, __raw_args, {});\n        }}\n",
+                pfn.name,
+                call_args.join(", "),
+                c_escape_str(&pfn.name),
+                arity
+            ));
+            out.push_str("    }\n    printf(\"ok\\n\");\n}\n");
+        }
+        out.push_str("int main(int argc, char** argv) {\n");
+        out.push_str("    ail_init_args(argc, argv);\n");
+        out.push_str("    const char* __seed_env = getenv(\"AIL_TEST_SEED\");\n");
+        out.push_str("    int64_t __prop_seed = (__seed_env && __seed_env[0]) ? strtoll(__seed_env, NULL, 10) : 20261220LL;\n");
+        out.push_str("    if (argc > 1 && strcmp(argv[1], \"--ail-list\") == 0) {\n");
+        for tfn in &test_fns {
+            out.push_str(&format!("        printf(\"test {}\\n\");\n", tfn.name));
+        }
+        for pfn in &prop_fns {
+            out.push_str(&format!(
+                "        printf(\"prop {} {}\\n\");\n",
+                pfn.name,
+                pfn.prop_iters.unwrap_or(50)
+            ));
+        }
+        out.push_str("        return 0;\n    }\n");
+        out.push_str("    if (argc > 2 && strcmp(argv[1], \"--ail-run\") == 0) {\n");
+        for tfn in &test_fns {
+            out.push_str(&format!(
+                "        if (strcmp(argv[2], \"{}\") == 0) {{ __ail_run_test_{}(); return 0; }}\n",
+                tfn.name, tfn.name
+            ));
+        }
+        for pfn in &prop_fns {
+            out.push_str(&format!(
+                "        if (strcmp(argv[2], \"{}\") == 0) {{ __ail_run_prop_{}(__prop_seed); return 0; }}\n",
+                pfn.name, pfn.name
+            ));
+        }
+        out.push_str("        fprintf(stderr, \"unknown test: %s\\n\", argv[2]);\n        return 2;\n    }\n");
+        out.push_str(&format!(
+            "    printf(\"Running %d AIL tests...\\n\", {});\n",
+            total
+        ));
+        for tfn in &test_fns {
+            out.push_str(&format!("    __ail_run_test_{}();\n", tfn.name));
+        }
+        for pfn in &prop_fns {
+            out.push_str(&format!("    __ail_run_prop_{}(__prop_seed);\n", pfn.name));
+        }
+        out.push_str(&format!(
+            "    printf(\"test result: ok. {} passed; 0 failed\\n\");\n",
+            total
+        ));
+        out.push_str("    return 0;\n}\n");
+        out
     }
 
     fn scan_stmts_for_types(&mut self, stmts: &[Stmt]) {

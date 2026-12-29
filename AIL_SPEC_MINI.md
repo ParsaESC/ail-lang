@@ -25,8 +25,8 @@ Statically typed zero-GC RAII systems & AI language (C11/LLVM/WASM).
 - Str/AD: str_eq str_len str_find str_slice str_split_lines str_is_i64 str_parse_i64 tensor_zeros tensor_get tensor_set tensor_clone ad_matmul ad_add ad_tanh ad_relu ad_mse ad_backward ad_sgd_step
 
 ## CLI & Errors
-- `ail check f.ail --json --compact` `ail fix f.ail --all --json` `ail test f.ail --json`
-- `ail map --compact` `ail query SYM` `ail fmt --check` `ail run` `ail build --release` `ailc-rs init|lock|mcp|lsp`
+- `ailc-rs check f.ail --compact-json` `ailc-rs fix f.ail --all --json` `ailc-rs test f.ail --json --repro SEED`
+- `ailc-rs fmt f.ail --check` `ailc-rs lint f.ail --json` `ailc-rs run|build --release|map|init|lock|mcp|lsp`
 - E0001 lex E0002 syntax E0201 type E0202 undef E0204 match E0205 trait E0301 shape E0401 move E0403 mut E0603 backend
 
 ## Example

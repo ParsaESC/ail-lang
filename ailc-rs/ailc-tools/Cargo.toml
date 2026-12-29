@@ -1,0 +1,8 @@
+[package]
+name = "ailc-tools"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ailc-lexer = { path = "../ailc-lexer" }
+ailc-parser = { path = "../ailc-parser" }
