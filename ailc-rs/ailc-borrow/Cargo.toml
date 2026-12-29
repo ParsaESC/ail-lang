@@ -7,3 +7,4 @@ license.workspace = true
 [dependencies]
 ailc-lexer = { path = "../ailc-lexer" }
 ailc-parser = { path = "../ailc-parser" }
+ailc-typeck = { path = "../ailc-typeck" }

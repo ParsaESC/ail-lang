@@ -1,5 +1,5 @@
 # AIL 1.0.0 Spec Mini (1.0 Frozen)
-Statically typed zero-GC RAII systems & AI language (C11/LLVM/WASM).
+Statically typed zero-GC RAII systems & AI language (C11).
 
 ## Types & Bindings
 - Prim: i64 i32 u64 usize f64 f32 bool str void
@@ -16,6 +16,7 @@ Statically typed zero-GC RAII systems & AI language (C11/LLVM/WASM).
 ## Attributes
 - `@pre(c)` `@post(result >= 0)` (JSON contract_failure; stripped in `--release`)
 - `@prop(50) fn p(a: i64)->bool` (`ail test --json --repro SEED`) `@test` `@bench` `@diff` (`f_grad`)
+- `@derive(Debug, Clone, Eq, Serialize)` on structs -> `debug_print()` `clone()` `eq(o)` `schema_json()`
 
 ## Builtins
 - IO/Math: print println assert assert_eq assert_near min max clamp abs sqrt exp log sin cos pow
@@ -26,7 +27,8 @@ Statically typed zero-GC RAII systems & AI language (C11/LLVM/WASM).
 
 ## CLI & Errors
 - `ailc-rs check f.ail --compact-json` `ailc-rs fix f.ail --all --json` `ailc-rs test f.ail --json --repro SEED`
-- `ailc-rs fmt f.ail --check` `ailc-rs lint f.ail --json` `ailc-rs run|build --release|map|init|lock|mcp|lsp`
+- `ailc-rs fmt f.ail --check` `ailc-rs lint f.ail --json` `ailc-rs bench f.ail [iters] --json` (`--check` = check timing)
+- `ailc-rs run|build --release|map|init|lock|mcp|lsp`
 - E0001 lex E0002 syntax E0201 type E0202 undef E0204 match E0205 trait E0301 shape E0401 move E0403 mut E0603 backend
 
 ## Example

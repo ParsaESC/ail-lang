@@ -1,7 +1,7 @@
 #!/bin/sh
-# Honesty regression tests (v2 Phase 1, updated Phase 2): unknown and
-# still-unimplemented attributes (@derive/@bench/@kernel) must error
-# (E0002, exit 1); @pre/@post/@diff/@test/@prop are implemented and must
+# Honesty regression tests (v2 Phase 1, updated Phase 2): unknown
+# attributes and @kernel must error (E0002, exit 1);
+# @pre/@post/@diff/@test/@prop/@bench/@derive are implemented and must
 # keep working; spawn/async must warn loudly on stderr (W0601/W0602)
 # while keeping sequential behavior.
 # Usage: sh tests-rs/check_honesty.sh   (builds ailc-rs first)
@@ -40,6 +40,9 @@ printf '@test\nfn t() -> i64 { return 1; }\nfn main() -> i64 { return 0; }\n' > 
 printf '@prop(40)\nfn p(x: i64) -> bool { return x == x; }\nfn main() -> i64 { return 0; }\n' > "$TMP/prop.ail"
 printf '@kernel\nfn k(x: f64) -> f64 { return x; }\nfn main() -> i64 { return 0; }\n' > "$TMP/kernel.ail"
 printf '@bench\nfn b() -> i64 { return 1; }\nfn main() -> i64 { return 0; }\n' > "$TMP/bench.ail"
+printf '@derive(Frobnicate)\npub struct P { x: i64 }\nfn main() -> i64 { return 0; }\n' > "$TMP/derive_unknown.ail"
+printf '@derive(Debug)\nfn f() -> i64 { return 1; }\nfn main() -> i64 { return f(); }\n' > "$TMP/derive_on_fn.ail"
+printf '@bench\nfn b(x: i64) -> i64 { return x; }\nfn main() -> i64 { return 0; }\n' > "$TMP/bench_args.ail"
 printf 'struct P { x: i64 }\nimpl P { @pre(x > 0) fn get(&self) -> i64 { return self.x; } }\nfn main() -> i64 { return 0; }\n' > "$TMP/method_attr.ail"
 printf '@pre(x > 0)\npub struct P { x: i64 }\nfn main() -> i64 { return 0; }\n' > "$TMP/pre_on_struct.ail"
 printf '@pre\nfn f(x: i64) -> i64 { return x; }\nfn main() -> i64 { return f(1); }\n' > "$TMP/pre_no_parens.ail"
@@ -48,11 +51,14 @@ printf 'fn main() -> i64 { spawn { println(1); } return 0; }\n' > "$TMP/spawn.ai
 printf 'async fn h() -> i64 { return 1; }\nfn main() -> i64 { return h().await; }\n' > "$TMP/async.ail"
 
 expect_fail unknown_attr   "$TMP/unknown.ail"      'unknown attribute @frobnicate'
-expect_fail derive_attr    "$TMP/derive.ail"       '@derive is not yet supported'
+expect_ok   derive_attr    "$TMP/derive.ail"
+expect_fail derive_unknown "$TMP/derive_unknown.ail" "unknown derive 'Frobnicate'"
+expect_fail derive_on_fn   "$TMP/derive_on_fn.ail"  '@derive is only valid on struct'
+expect_fail bench_args     "$TMP/bench_args.ail"    '@bench function'
 expect_ok   test_attr      "$TMP/test.ail"
 expect_ok   prop_attr      "$TMP/prop.ail"
 expect_fail kernel_attr    "$TMP/kernel.ail"       '@kernel is not yet supported'
-expect_fail bench_attr     "$TMP/bench.ail"        '@bench is not yet supported'
+expect_ok   bench_attr     "$TMP/bench.ail"
 expect_fail method_attr    "$TMP/method_attr.ail"  'not yet supported on impl methods'
 expect_fail pre_on_struct  "$TMP/pre_on_struct.ail" 'only valid on fn'
 expect_fail pre_no_parens  "$TMP/pre_no_parens.ail" 'requires a parenthesized condition'

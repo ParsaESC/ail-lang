@@ -1,0 +1,9 @@
+// Broken on purpose: missing return (E0201). Fix adds `return result;`.
+fn compute() -> i64 {
+    let result = 40 + 2;
+}
+
+fn main() -> i64 {
+    println(compute());
+    return 0;
+}

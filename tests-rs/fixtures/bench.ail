@@ -1,0 +1,21 @@
+// @bench fixture (v2 Phase 2): `ailc-rs bench` runs this with warmup +
+// timed iterations and reports ns/iter.
+@bench
+fn bench_sum() -> i64 {
+    let mut total = 0;
+    for i in 0..100 {
+        total = total + i;
+    }
+    return total;
+}
+
+@bench
+fn bench_string() -> i64 {
+    let s = string_new("ail");
+    return s.len();
+}
+
+fn main() -> i64 {
+    println("bench fixture main");
+    return 0;
+}

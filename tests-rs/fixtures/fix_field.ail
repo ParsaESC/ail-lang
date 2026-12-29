@@ -1,0 +1,11 @@
+// Broken on purpose: missing struct field (E0201). Fix inserts `y: 0`.
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+fn main() -> i64 {
+    let p = Point { x: 1 };
+    println(p.x + p.y);
+    return 0;
+}

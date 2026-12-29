@@ -35,6 +35,9 @@ pub struct StructDecl {
     pub is_pub: bool,
     pub type_params: Vec<GenericParam>,
     pub fields: Vec<(String, String)>,
+    /// `@derive(...)` names in source order (v2 Phase 2; expanded to impl
+    /// methods by the parser, mirroring Python `ailc/macros.py`).
+    pub derives: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -84,6 +87,7 @@ pub struct FnDecl {
     pub is_async: bool,
     pub is_diff: bool,
     pub is_test: bool,
+    pub is_bench: bool,
     pub prop_iters: Option<usize>,
     pub line: usize,
     pub col: usize,
@@ -290,26 +294,344 @@ impl ProgramSummary {
     }
 }
 
+/// Derive names ailc-rs implements (v2 Phase 2), same set as Python
+/// `ailc/macros.py`. Unknown names are a hard `E0002` at parse time.
+pub const KNOWN_DERIVES: [&str; 4] = ["Debug", "Clone", "Eq", "Serialize"];
+
+fn derive_is_owned_ty(ty: &str) -> bool {
+    let t = ty.trim();
+    matches!(
+        t,
+        "String" | "VecI64" | "VecF64" | "VecStr" | "MapI64" | "Tensor" | "Arena" | "Tape"
+    ) || t.starts_with("Tensor<")
+}
+
+fn derive_is_collection_ty(ty: &str) -> bool {
+    matches!(ty.trim(), "VecI64" | "VecF64" | "VecStr" | "MapI64")
+}
+
+fn self_field(field: &str) -> Expr {
+    Expr::Field {
+        object: Box::new(Expr::Ident("self".to_string())),
+        field: field.to_string(),
+    }
+}
+
+fn other_field(field: &str) -> Expr {
+    Expr::Field {
+        object: Box::new(Expr::Ident("other".to_string())),
+        field: field.to_string(),
+    }
+}
+
+fn call_expr(name: &str, args: Vec<Expr>, line: usize, col: usize) -> Expr {
+    Expr::Call {
+        callee: Box::new(Expr::Ident(name.to_string())),
+        args,
+        line,
+        col,
+    }
+}
+
+fn derive_method(
+    st: &StructDecl,
+    name: &str,
+    extra_params: Vec<(String, String)>,
+    return_type: &str,
+    body: Vec<Stmt>,
+    line: usize,
+    col: usize,
+) -> FnDecl {
+    let mut params = vec!["self".to_string()];
+    let mut param_types = vec![("self".to_string(), "&Self".to_string())];
+    for (pn, pt) in extra_params {
+        params.push(pn.clone());
+        param_types.push((pn, pt));
+    }
+    FnDecl {
+        name: name.to_string(),
+        is_pub: true,
+        is_async: false,
+        is_diff: false,
+        is_test: false,
+        is_bench: false,
+        prop_iters: None,
+        line,
+        col,
+        type_params: st.type_params.clone(),
+        params,
+        param_types,
+        return_type: return_type.to_string(),
+        pre_conds: Vec::new(),
+        post_conds: Vec::new(),
+        body,
+    }
+}
+
+/// Expand `@derive(...)` on a struct into synthesized impl methods,
+/// mirroring Python `ailc/macros.py` observable behavior:
+/// - `Debug` -> `debug_print(&self)` printing `Name { f: v, ... }`
+///   (collection fields print as `[len=N]`, since AIL has no generic
+///   value formatting for them; scalar/str/String/bool print directly).
+/// - `Clone` -> `clone(&self) -> Name`, deep-cloning owned fields via
+///   their `.clone()` (String/Vec/Map/Tensor and nested structs that
+///   themselves derive Clone), copying scalar fields.
+/// - `Eq` -> `eq(&self, other: &Name) -> bool`, field-wise equality;
+///   String fields compare by content, Vec fields by length + elements.
+///   (`other` is borrowed, unlike Python's by-value param, so comparing
+///   owned structs neither moves nor double-drops them; call sites are
+///   identical.)
+/// - `Serialize` -> `schema_json(&self) -> str` returning exactly the
+///   Python shape `{"struct":"Name","fields":"a,b"}`.
+fn expand_derives(st: &StructDecl, line: usize, col: usize) -> Vec<FnDecl> {
+    let mut methods = Vec::new();
+    for d in &st.derives {
+        match d.as_str() {
+            "Debug" => {
+                let mut body = vec![Stmt::Expr(call_expr(
+                    "print",
+                    vec![Expr::Str(format!("{} {{ ", st.name))],
+                    line,
+                    col,
+                ))];
+                for (idx, (fname, fty)) in st.fields.iter().enumerate() {
+                    let prefix = if idx == 0 {
+                        format!("{}: ", fname)
+                    } else {
+                        format!(", {}: ", fname)
+                    };
+                    body.push(Stmt::Expr(call_expr(
+                        "print",
+                        vec![Expr::Str(prefix)],
+                        line,
+                        col,
+                    )));
+                    if derive_is_collection_ty(fty) {
+                        body.push(Stmt::Expr(call_expr(
+                            "print",
+                            vec![Expr::Str("[len=".to_string())],
+                            line,
+                            col,
+                        )));
+                        body.push(Stmt::Expr(call_expr(
+                            "print",
+                            vec![Expr::MethodCall {
+                                receiver: Box::new(self_field(fname)),
+                                method: "len".to_string(),
+                                args: Vec::new(),
+                            }],
+                            line,
+                            col,
+                        )));
+                        body.push(Stmt::Expr(call_expr(
+                            "print",
+                            vec![Expr::Str("]".to_string())],
+                            line,
+                            col,
+                        )));
+                    } else if derive_is_owned_ty(fty) && fty.trim() != "String" {
+                        body.push(Stmt::Expr(call_expr(
+                            "print",
+                            vec![Expr::Str("<owned>".to_string())],
+                            line,
+                            col,
+                        )));
+                    } else {
+                        body.push(Stmt::Expr(call_expr(
+                            "print",
+                            vec![self_field(fname)],
+                            line,
+                            col,
+                        )));
+                    }
+                }
+                body.push(Stmt::Expr(call_expr(
+                    "println",
+                    vec![Expr::Str(" }".to_string())],
+                    line,
+                    col,
+                )));
+                methods.push(derive_method(st, "debug_print", Vec::new(), "void", body, line, col));
+            }
+            "Clone" => {
+                let fields: Vec<(String, Expr)> = st
+                    .fields
+                    .iter()
+                    .map(|(fname, fty)| {
+                        let v = if derive_is_owned_ty(fty)
+                            || (!matches!(
+                                fty.trim(),
+                                "i64" | "i32" | "u64" | "usize" | "f64" | "f32" | "bool" | "str"
+                            ) && !fty.trim().starts_with('&'))
+                        {
+                            Expr::MethodCall {
+                                receiver: Box::new(self_field(fname)),
+                                method: "clone".to_string(),
+                                args: Vec::new(),
+                            }
+                        } else {
+                            self_field(fname)
+                        };
+                        (fname.clone(), v)
+                    })
+                    .collect();
+                let body = vec![Stmt::Return {
+                    value: Some(Expr::StructLit {
+                        name: st.name.clone(),
+                        fields,
+                    }),
+                    line,
+                    col,
+                }];
+                methods.push(derive_method(st, "clone", Vec::new(), &st.name.clone(), body, line, col));
+            }
+            "Eq" => {
+                let mut body: Vec<Stmt> = Vec::new();
+                let mut cond: Option<Expr> = None;
+                for (fname, fty) in &st.fields {
+                    if derive_is_collection_ty(fty) && fty.trim() != "MapI64" {
+                        // Length + element-wise compare via early returns.
+                        body.push(Stmt::If {
+                            cond: Expr::Binary {
+                                op: "!=".to_string(),
+                                left: Box::new(Expr::MethodCall {
+                                    receiver: Box::new(self_field(fname)),
+                                    method: "len".to_string(),
+                                    args: Vec::new(),
+                                }),
+                                right: Box::new(Expr::MethodCall {
+                                    receiver: Box::new(other_field(fname)),
+                                    method: "len".to_string(),
+                                    args: Vec::new(),
+                                }),
+                            },
+                            then_body: vec![Stmt::Return {
+                                value: Some(Expr::Bool(false)),
+                                line,
+                                col,
+                            }],
+                            else_body: Vec::new(),
+                        });
+                        let idx = format!("__ail_eq_i_{}", fname);
+                        body.push(Stmt::For {
+                            var: idx.clone(),
+                            start: Expr::Int("0".to_string()),
+                            end: Expr::MethodCall {
+                                receiver: Box::new(self_field(fname)),
+                                method: "len".to_string(),
+                                args: Vec::new(),
+                            },
+                            inclusive: false,
+                            body: vec![Stmt::If {
+                                cond: Expr::Binary {
+                                    op: "!=".to_string(),
+                                    left: Box::new(Expr::MethodCall {
+                                        receiver: Box::new(self_field(fname)),
+                                        method: "get".to_string(),
+                                        args: vec![Expr::Ident(idx.clone())],
+                                    }),
+                                    right: Box::new(Expr::MethodCall {
+                                        receiver: Box::new(other_field(fname)),
+                                        method: "get".to_string(),
+                                        args: vec![Expr::Ident(idx)],
+                                    }),
+                                },
+                                then_body: vec![Stmt::Return {
+                                    value: Some(Expr::Bool(false)),
+                                    line,
+                                    col,
+                                }],
+                                else_body: Vec::new(),
+                            }],
+                        });
+                        continue;
+                    }
+                    let cmp = if fty.trim() == "String" {
+                        Expr::MethodCall {
+                            receiver: Box::new(self_field(fname)),
+                            method: "eq".to_string(),
+                            args: vec![other_field(fname)],
+                        }
+                    } else {
+                        Expr::Binary {
+                            op: "==".to_string(),
+                            left: Box::new(self_field(fname)),
+                            right: Box::new(other_field(fname)),
+                        }
+                    };
+                    cond = Some(match cond {
+                        None => cmp,
+                        Some(prev) => Expr::Binary {
+                            op: "&&".to_string(),
+                            left: Box::new(prev),
+                            right: Box::new(cmp),
+                        },
+                    });
+                }
+                body.push(Stmt::Return {
+                    value: Some(cond.unwrap_or(Expr::Bool(true))),
+                    line,
+                    col,
+                });
+                methods.push(derive_method(
+                    st,
+                    "eq",
+                    vec![("other".to_string(), format!("&{}", st.name))],
+                    "bool",
+                    body,
+                    line,
+                    col,
+                ));
+            }
+            "Serialize" => {
+                let field_names = st
+                    .fields
+                    .iter()
+                    .map(|(n, _)| n.clone())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let body = vec![Stmt::Return {
+                    value: Some(Expr::Str(format!(
+                        "{{\"struct\":\"{}\",\"fields\":\"{}\"}}",
+                        st.name, field_names
+                    ))),
+                    line,
+                    col,
+                }];
+                methods.push(derive_method(st, "schema_json", Vec::new(), "str", body, line, col));
+            }
+            _ => {}
+        }
+    }
+    methods
+}
+
 /// Signature rules for `@test` / `@prop` fns (v2 Phase 2), matching the
 /// Python compiler's observable behavior: `@test` fns take no arguments
 /// (assert inside; return value ignored), `@prop` fns return `bool` and take
 /// only scalar parameters the runner can generate (i64/i32/u64/usize/bool/
 /// f64/f32). Generic test/prop fns cannot be instantiated by the runner.
 fn validate_test_prop_fn(f: &FnDecl) -> Result<(), String> {
-    if !f.is_test && f.prop_iters.is_none() {
+    if !f.is_test && !f.is_bench && f.prop_iters.is_none() {
         return Ok(());
     }
-    let attr = if f.is_test { "@test" } else { "@prop" };
+    let attr = if f.is_test {
+        "@test"
+    } else if f.is_bench {
+        "@bench"
+    } else {
+        "@prop"
+    };
     if !f.type_params.is_empty() {
         return Err(format!(
             "E0002: {} function '{}' must not be generic at {}:{}",
             attr, f.name, f.line, f.col
         ));
     }
-    if f.is_test && !f.param_types.is_empty() {
+    if (f.is_test || f.is_bench) && !f.param_types.is_empty() {
         return Err(format!(
-            "E0002: @test function '{}' must take no arguments at {}:{}",
-            f.name, f.line, f.col
+            "E0002: {} function '{}' must take no arguments at {}:{}",
+            attr, f.name, f.line, f.col
         ));
     }
     if f.prop_iters.is_some() {
@@ -355,18 +677,19 @@ impl<'a> Parser<'a> {
     }
 
     /// Honesty gate (v2 Phase 1, extended Phase 2): only
-    /// `@pre`/`@post`/`@diff`/`@test`/`@prop` have semantics in ailc-rs.
-    /// Known-but-unimplemented attributes and unknown attributes are hard
-    /// errors, never silently skipped. `on_method` additionally rejects the
-    /// supported attributes, which impl/trait methods do not carry yet.
+    /// `@pre`/`@post`/`@diff`/`@test`/`@prop`/`@bench`/`@derive` have
+    /// semantics in ailc-rs. `@kernel` (CUDA/ROCm, retiring) and unknown
+    /// attributes are hard errors, never silently skipped. `on_method`
+    /// additionally rejects the supported attributes, which impl/trait
+    /// methods do not carry yet.
     fn check_attribute(&self, name: &str, line: usize, col: usize, on_method: bool) -> Result<(), String> {
         match name {
-            "pre" | "post" | "diff" | "test" | "prop" if !on_method => Ok(()),
-            "pre" | "post" | "diff" | "test" | "prop" => Err(format!(
+            "pre" | "post" | "diff" | "test" | "prop" | "bench" | "derive" if !on_method => Ok(()),
+            "pre" | "post" | "diff" | "test" | "prop" | "bench" | "derive" => Err(format!(
                 "E0002: attribute @{} is not yet supported on impl methods in ailc-rs at {}:{}",
                 name, line, col
             )),
-            "derive" | "bench" | "kernel" => Err(format!(
+            "kernel" => Err(format!(
                 "E0002: attribute @{} is not yet supported in ailc-rs (planned for v2 Phase 2) at {}:{}",
                 name, line, col
             )),
@@ -638,11 +961,17 @@ impl<'a> Parser<'a> {
         let mut impls = Vec::new();
         let mut functions = Vec::new();
         let mut extern_fns = Vec::new();
+        // Indices into `impls` synthesized by @derive, so a user-written
+        // method with the same name wins over the generated one.
+        let mut generated_impls: Vec<usize> = Vec::new();
 
         while self.cur().kind != "EOF" {
             while self.cur().kind == "DOC_COMMENT" { self.advance(); }
             let mut has_diff = false;
             let mut is_test = false;
+            let mut is_bench = false;
+            let mut derives: Vec<String> = Vec::new();
+            let mut derive_span = (1usize, 1usize);
             let mut prop_iters: Option<usize> = None;
             let mut pre_conds: Vec<(Expr, usize, usize)> = Vec::new();
             let mut post_conds: Vec<(Expr, usize, usize)> = Vec::new();
@@ -663,14 +992,63 @@ impl<'a> Parser<'a> {
                         at_span.line, at_span.col
                     ));
                 }
-                if attr_name == "test" {
+                if attr_name == "test" || attr_name == "bench" {
                     if self.cur().kind == "LPAREN" {
                         return Err(format!(
-                            "E0002: attribute @test takes no arguments at {}:{}",
+                            "E0002: attribute @{} takes no arguments at {}:{}",
+                            attr_name, at_span.line, at_span.col
+                        ));
+                    }
+                    if attr_name == "test" {
+                        is_test = true;
+                    } else {
+                        is_bench = true;
+                    }
+                }
+                if attr_name == "derive" {
+                    derive_span = (at_span.line, at_span.col);
+                    if self.cur().kind != "LPAREN" {
+                        return Err(format!(
+                            "E0002: attribute @derive expects a parenthesized list, e.g. @derive(Debug, Clone), at {}:{}",
                             at_span.line, at_span.col
                         ));
                     }
-                    is_test = true;
+                    self.advance(); // consume '('
+                    loop {
+                        if self.cur().kind != "IDENT" {
+                            return Err(format!(
+                                "E0002: attribute @derive expects derive names ({}), at {}:{}",
+                                KNOWN_DERIVES.join(", "),
+                                at_span.line, at_span.col
+                            ));
+                        }
+                        let dname = self.advance().value.clone();
+                        if !KNOWN_DERIVES.contains(&dname.as_str()) {
+                            return Err(format!(
+                                "E0002: unknown derive '{}' in @derive (known: {}) at {}:{}",
+                                dname,
+                                KNOWN_DERIVES.join(", "),
+                                at_span.line, at_span.col
+                            ));
+                        }
+                        if !derives.contains(&dname) {
+                            derives.push(dname);
+                        }
+                        if self.eat("COMMA") {
+                            if self.cur().kind == "RPAREN" {
+                                break;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                    if self.cur().kind != "RPAREN" {
+                        return Err(format!(
+                            "E0002: attribute @derive expects ')' after derive list at {}:{}",
+                            at_span.line, at_span.col
+                        ));
+                    }
+                    self.advance(); // consume ')'
                 }
                 if attr_name == "prop" {
                     // @prop or @prop(<iters>); iters clamp to 1..=10000 like Python.
@@ -733,13 +1111,19 @@ impl<'a> Parser<'a> {
             if self.cur().kind == "EOF" { break; }
 
             let is_pub = self.eat("PUB");
-            if (has_diff || is_test || prop_iters.is_some() || !pre_conds.is_empty() || !post_conds.is_empty())
+            if (has_diff || is_test || is_bench || prop_iters.is_some() || !pre_conds.is_empty() || !post_conds.is_empty())
                 && self.cur().kind != "FN"
                 && self.cur().kind != "ASYNC"
             {
                 return Err(format!(
-                    "E0002: @pre/@post/@diff/@test/@prop are only valid on fn declarations at {}:{}",
+                    "E0002: @pre/@post/@diff/@test/@prop/@bench are only valid on fn declarations at {}:{}",
                     self.cur().span.line, self.cur().span.col
+                ));
+            }
+            if !derives.is_empty() && self.cur().kind != "STRUCT" {
+                return Err(format!(
+                    "E0002: @derive is only valid on struct declarations at {}:{}",
+                    derive_span.0, derive_span.1
                 ));
             }
             match self.cur().kind.as_str() {
@@ -758,7 +1142,22 @@ impl<'a> Parser<'a> {
                     uses.push(UseDecl { path });
                 }
                 "STRUCT" => {
-                    structs.push(self.parse_struct(is_pub)?);
+                    let mut st = self.parse_struct(is_pub)?;
+                    if !derives.is_empty() {
+                        st.derives = derives.clone();
+                        let methods = expand_derives(&st, derive_span.0, derive_span.1);
+                        if !methods.is_empty() {
+                            generated_impls.push(impls.len());
+                            impls.push(ImplDecl {
+                                target: st.name.clone(),
+                                trait_name: None,
+                                line: derive_span.0,
+                                col: derive_span.1,
+                                methods,
+                            });
+                        }
+                    }
+                    structs.push(st);
                 }
                 "ENUM" => {
                     enums.push(self.parse_enum(is_pub)?);
@@ -776,6 +1175,7 @@ impl<'a> Parser<'a> {
                     let mut f = self.parse_fn(is_pub)?;
                     f.is_diff = has_diff;
                     f.is_test = is_test;
+                    f.is_bench = is_bench;
                     f.prop_iters = prop_iters;
                     f.pre_conds = pre_conds;
                     f.post_conds = post_conds;
@@ -811,6 +1211,28 @@ impl<'a> Parser<'a> {
                     ));
                 }
             }
+        }
+
+        // A user-written impl method wins over a @derive-generated one
+        // with the same target+name (Python would emit both and collide).
+        if !generated_impls.is_empty() {
+            let user_methods: HashSet<(String, String)> = impls
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !generated_impls.contains(i))
+                .flat_map(|(_, imp)| {
+                    imp.methods
+                        .iter()
+                        .map(move |m| (imp.target.clone(), m.name.clone()))
+                })
+                .collect();
+            for &gi in &generated_impls {
+                let target = impls[gi].target.clone();
+                impls[gi]
+                    .methods
+                    .retain(|m| !user_methods.contains(&(target.clone(), m.name.clone())));
+            }
+            impls.retain(|imp| !imp.methods.is_empty());
         }
 
         let mut stmt_count = 0usize;
@@ -860,7 +1282,7 @@ impl<'a> Parser<'a> {
             self.eat("COMMA");
         }
         self.expect("RBRACE")?;
-        Ok(StructDecl { name, is_pub, type_params, fields })
+        Ok(StructDecl { name, is_pub, type_params, fields, derives: Vec::new() })
     }
 
     fn parse_enum(&mut self, is_pub: bool) -> Result<EnumDecl, String> {
@@ -1017,7 +1439,7 @@ impl<'a> Parser<'a> {
             self.eat("SEMI");
             Vec::new()
         };
-        Ok(FnDecl { name, is_pub, is_async, is_diff: false, is_test: false, prop_iters: None, line, col, type_params, params, param_types, return_type, pre_conds: Vec::new(), post_conds: Vec::new(), body })
+        Ok(FnDecl { name, is_pub, is_async, is_diff: false, is_test: false, is_bench: false, prop_iters: None, line, col, type_params, params, param_types, return_type, pre_conds: Vec::new(), post_conds: Vec::new(), body })
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {

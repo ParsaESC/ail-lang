@@ -200,6 +200,12 @@ int64_t ail_vec_i64_len(const AilVecI64* v) { return v->len; }
 int64_t ail_vec_i64_pop(AilVecI64* v) { return v->data[--v->len]; }
 void ail_vec_i64_clear(AilVecI64* v) { if (v) v->len = 0; }
 void ail_vec_i64_free(AilVecI64* v) { if (!v) return; if (v->data) { atomic_fetch_sub_explicit(&g_live_allocs, 1, memory_order_relaxed); free(v->data); } v->data = NULL; v->len = v->cap = 0; }
+AilVecI64 ail_vec_i64_clone(const AilVecI64* v) {
+    AilVecI64 out = ail_vec_i64_new();
+    if (!v) return out;
+    for (int64_t i = 0; i < v->len; i++) ail_vec_i64_push(&out, v->data[i]);
+    return out;
+}
 
 AilVecF64 ail_vec_f64_new(void) { AilVecF64 v = { NULL, 0, 0 }; return v; }
 void ail_vec_f64_push(AilVecF64* v, double val) {
@@ -224,6 +230,12 @@ void ail_vec_f64_set(AilVecF64* v, int64_t idx, double val) { v->data[idx] = val
 int64_t ail_vec_f64_len(const AilVecF64* v) { return v->len; }
 void ail_vec_f64_clear(AilVecF64* v) { if (v) v->len = 0; }
 void ail_vec_f64_free(AilVecF64* v) { if (!v) return; if (v->data) { atomic_fetch_sub_explicit(&g_live_allocs, 1, memory_order_relaxed); free(v->data); } v->data = NULL; v->len = v->cap = 0; }
+AilVecF64 ail_vec_f64_clone(const AilVecF64* v) {
+    AilVecF64 out = ail_vec_f64_new();
+    if (!v) return out;
+    for (int64_t i = 0; i < v->len; i++) ail_vec_f64_push(&out, v->data[i]);
+    return out;
+}
 
 /* ── Strings & Filesystem ──────────────────────────────────────────── */
 int64_t ail_str_len(const char* s) { return s ? (int64_t)strlen(s) : 0; }

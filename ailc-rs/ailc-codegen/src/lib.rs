@@ -22,6 +22,10 @@ pub struct CodegenOptions {
     /// ordinary functions; in normal mode they are simply never called by
     /// the entrypoint, matching the Python compiler's exe mode.
     pub test_mode: bool,
+    /// Emit the `@bench` runner as the C entrypoint instead of `main`
+    /// (v2 Phase 2, `ailc-rs bench`). Bench fns are always emitted as
+    /// ordinary functions; in normal mode they are never called.
+    pub bench_mode: bool,
 }
 
 impl Default for CodegenOptions {
@@ -30,6 +34,7 @@ impl Default for CodegenOptions {
             release: false,
             source_file: "<input>.ail".to_string(),
             test_mode: false,
+            bench_mode: false,
         }
     }
 }
@@ -953,9 +958,12 @@ impl<'a> Codegen<'a> {
             out.push('\n');
         }
 
-        // C entrypoint: `@test`/`@prop` runner in test mode, else `main`
+        // C entrypoint: `@test`/`@prop` runner in test mode, `@bench`
+        // runner in bench mode, else `main`
         if self.opts.test_mode {
             out.push_str(&self.emit_test_runner());
+        } else if self.opts.bench_mode {
+            out.push_str(&self.emit_bench_runner());
         } else if let Some(mf) = self.fn_defs.get("main").copied() {
             out.push_str("int main(int argc, char** argv) {\n");
             out.push_str("    ail_init_args(argc, argv);\n");
@@ -970,6 +978,78 @@ impl<'a> Codegen<'a> {
         }
 
         Ok(out)
+    }
+
+    /// `@bench` runner entrypoint (v2 Phase 2). Python's bench mode ran
+    /// each bench fn once and printed total ms; this runner does warmup
+    /// iterations (iters/10, clamped 1..=1000) then timed iterations and
+    /// prints one JSON line per bench:
+    /// `{"name":...,"iters":N,"warmup":W,"ns_per_iter":X,"total_ns":T}`.
+    /// `--ail-bench <name> <iters>` runs a single bench (process
+    /// isolation per bench, like `ailc-rs test`); no args runs all with
+    /// the default iteration count. Return values are folded into a
+    /// volatile sink where the return type is numeric/bool so the call
+    /// cannot be optimized away entirely.
+    fn emit_bench_runner(&self) -> String {
+        let bench_fns: Vec<&FnDecl> = self.prog.functions.iter().filter(|f| f.is_bench).collect();
+        let mut out = String::new();
+        for bfn in &bench_fns {
+            let ret = bfn.return_type.trim();
+            let call = if matches!(ret, "i64" | "i32" | "u64" | "usize" | "bool") {
+                format!("__sink += (int64_t)__ail_fn_{}();", bfn.name)
+            } else if matches!(ret, "f64" | "f32") {
+                format!("__sink += (int64_t)__ail_fn_{}();", bfn.name)
+            } else {
+                format!("__ail_fn_{}();", bfn.name)
+            };
+            out.push_str(&format!(
+                "static void __ail_run_bench_{}(int64_t __iters) {{\n",
+                bfn.name
+            ));
+            out.push_str("    if (__iters < 1) __iters = 1;\n");
+            out.push_str("    int64_t __warmup = __iters / 10;\n");
+            out.push_str("    if (__warmup < 1) __warmup = 1;\n");
+            out.push_str("    if (__warmup > 1000) __warmup = 1000;\n");
+            out.push_str("    volatile int64_t __sink = 0;\n");
+            out.push_str("    for (int64_t __i = 0; __i < __warmup; ++__i) {\n");
+            out.push_str(&format!("        {}\n", call));
+            out.push_str("    }\n");
+            out.push_str("    int64_t __t0 = ail_now_ns();\n");
+            out.push_str("    for (int64_t __i = 0; __i < __iters; ++__i) {\n");
+            out.push_str(&format!("        {}\n", call));
+            out.push_str("    }\n");
+            out.push_str("    int64_t __t1 = ail_now_ns();\n");
+            out.push_str("    int64_t __total = __t1 - __t0;\n");
+            out.push_str(&format!(
+                "    printf(\"{{\\\"name\\\":\\\"{}\\\",\\\"iters\\\":%lld,\\\"warmup\\\":%lld,\\\"ns_per_iter\\\":%.1f,\\\"total_ns\\\":%lld,\\\"sink\\\":%lld}}\\n\", (long long)__iters, (long long)__warmup, (double)__total / (double)__iters, (long long)__total, (long long)__sink);\n",
+                bfn.name
+            ));
+            out.push_str("    fflush(stdout);\n");
+            out.push_str("}\n");
+        }
+        out.push_str("int main(int argc, char** argv) {\n");
+        out.push_str("    ail_init_args(argc, argv);\n");
+        out.push_str("    if (argc > 1 && strcmp(argv[1], \"--ail-list\") == 0) {\n");
+        for bfn in &bench_fns {
+            out.push_str(&format!("        printf(\"bench {}\\n\");\n", bfn.name));
+        }
+        out.push_str("        return 0;\n    }\n");
+        out.push_str("    int64_t __iters = 10000;\n");
+        out.push_str("    if (argc > 3 && strcmp(argv[1], \"--ail-bench\") == 0) {\n");
+        out.push_str("        __iters = strtoll(argv[3], NULL, 10);\n");
+        for bfn in &bench_fns {
+            out.push_str(&format!(
+                "        if (strcmp(argv[2], \"{}\") == 0) {{ __ail_run_bench_{}(__iters); return 0; }}\n",
+                bfn.name, bfn.name
+            ));
+        }
+        out.push_str("        return 1;\n    }\n");
+        out.push_str("    if (argc > 1) __iters = strtoll(argv[1], NULL, 10);\n");
+        for bfn in &bench_fns {
+            out.push_str(&format!("    __ail_run_bench_{}(__iters);\n", bfn.name));
+        }
+        out.push_str("    return 0;\n}\n");
+        out
     }
 
     /// `@test`/`@prop` runner entrypoint (v2 Phase 2), mirroring the Python
@@ -3115,8 +3195,13 @@ impl<'a> Codegen<'a> {
                     let (a0, _) = self.emit_expr(&args[0], Some(elem_ty))?;
                     (format!("{}_contains({}, {})", prefix, rptr, a0), "bool")
                 }
+                "clone" => (format!("{}_clone({})", prefix, rptr), inner),
                 _ => (format!("0 /* unknown {}.{} */", inner, method), "i64"),
             };
+            if self.is_owned_type(ret) {
+                let tmp = self.register_owned_tmp(ret, call);
+                return Ok((tmp, ret.to_string()));
+            }
             return Ok((call, ret.to_string()));
         }
 
@@ -3144,6 +3229,7 @@ impl<'a> Codegen<'a> {
                 }
                 "clear" => (format!("ail_map_i64_clear({})", rptr), "void"),
                 "keys" => (format!("ail_map_i64_keys({})", rptr), "VecStr"),
+                "clone" => (format!("ail_map_i64_clone({})", rptr), "MapI64"),
                 _ => (format!("0 /* unknown MapI64.{} */", method), "i64"),
             };
             if self.is_owned_type(ret) {

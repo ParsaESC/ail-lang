@@ -108,5 +108,62 @@ contains lint_json "$out" '"ok":false,"warnings":[{"c":"W0002"'
 out=$("$BIN" lint tests-rs/fixtures/passing.ail 2>&1); code=$?
 [ "$code" -eq 0 ] && contains lint_clean "$out" "0 warnings" || bad lint_clean "exit=$code: $out"
 
+# --- @derive (v2 Phase 2 slice 2) ---
+out=$("$BIN" run tests-rs/fixtures/derive.ail 2>&1); code=$?
+[ "$code" -eq 0 ] && ok derive_run_exit || bad derive_run_exit "exit=$code: $out"
+contains derive_debug "$out" "Profile { name: ada, scores: [len=2], age: 36 }"
+contains derive_schema "$out" '{"struct":"Profile","fields":"name,scores,age"}'
+out=$("$BIN" run examples/05_generic_library/main.ail 2>&1); code=$?
+[ "$code" -eq 0 ] && ok derive_example_exit || bad derive_example_exit "exit=$code: $out"
+contains derive_example_debug "$out" "Vec2 { x: 3.000000, y: 4.000000 }"
+contains derive_example_schema "$out" '{"struct":"Vec2","fields":"x,y"}'
+contains derive_example_dot "$out" "25.000000"
+
+# --- ailc-rs bench (@bench runner + --check timing) ---
+out=$("$BIN" bench tests-rs/fixtures/bench.ail 2000 2>&1); code=$?
+[ "$code" -eq 0 ] && ok bench_exit || bad bench_exit "exit=$code: $out"
+contains bench_sum_line "$out" "bench bench_sum:"
+contains bench_ns_per_iter "$out" "ns/iter (2000 iters, 200 warmup)"
+out=$("$BIN" bench tests-rs/fixtures/bench.ail 2000 --json 2>&1); code=$?
+[ "$code" -eq 0 ] && ok bench_json_exit || bad bench_json_exit "exit=$code: $out"
+contains bench_json_ok "$out" '"ok":true,"benches":[{"file":"tests-rs/fixtures/bench.ail","name":"bench_sum","iters":2000,"warmup":200,"ns_per_iter":'
+contains bench_json_second "$out" '"name":"bench_string","iters":2000,"warmup":200'
+out=$("$BIN" bench examples/01_hello_world/main.ail 2>&1); code=$?
+[ "$code" -eq 0 ] && contains bench_none "$out" "No @bench functions found." || bad bench_none "exit=$code: $out"
+out=$("$BIN" bench --check examples/01_hello_world/main.ail 5 2>&1); code=$?
+[ "$code" -eq 0 ] && ok bench_check_exit || bad bench_check_exit "exit=$code: $out"
+contains bench_check_json "$out" '"mode":"check","iters":5'
+contains bench_check_median "$out" '"median_ms":'
+
+# --- widened auto-fix classes: broken -> fix -> check ok -> idempotent ---
+for fx in fix_move fix_return fix_match fix_field fix_typo fix_field_typo fix_import; do
+    cp "tests-rs/fixtures/$fx.ail" "$TMP/$fx.ail"
+    "$BIN" check --compact-json "$TMP/$fx.ail" >/dev/null 2>&1; code=$?
+    [ "$code" -eq 1 ] && ok "${fx}_broken" || bad "${fx}_broken" "check exit=$code want 1"
+    out=$("$BIN" fix "$TMP/$fx.ail" --all --json 2>&1); code=$?
+    [ "$code" -eq 0 ] && contains "${fx}_fix_ok" "$out" '"ok":true' || bad "${fx}_fix_ok" "exit=$code: $out"
+    contains "${fx}_fix_changed" "$out" '"changed":true'
+    "$BIN" check --compact-json "$TMP/$fx.ail" >/dev/null 2>&1; code=$?
+    [ "$code" -eq 0 ] && ok "${fx}_check_fixed" || bad "${fx}_check_fixed" "check exit=$code want 0"
+    out=$("$BIN" fix "$TMP/$fx.ail" --all --json 2>&1); code=$?
+    [ "$code" -eq 0 ] && contains "${fx}_idempotent" "$out" '"fixes_applied":[],"changed":false' || bad "${fx}_idempotent" "exit=$code: $out"
+done
+# fix classes report their action names
+cp tests-rs/fixtures/fix_move.ail "$TMP/fix_move2.ail"
+out=$("$BIN" fix "$TMP/fix_move2.ail" --all --json 2>&1)
+contains fix_move_action "$out" 'Inserted `.clone()` on move of `a`'
+cp tests-rs/fixtures/fix_import.ail "$TMP/fix_import2.ail"
+out=$("$BIN" fix "$TMP/fix_import2.ail" --all --json 2>&1)
+contains fix_import_action "$out" 'Added missing import `use std::math;`'
+# CRLF + comments preserved by widened fixes
+printf '// keep me\r\nfn main() -> i64 {\r\n    let a = string_new("x"); // move site\r\n    let b = a;\r\n    println(a.as_str());\r\n    println(b.as_str());\r\n    return 0;\r\n}\r\n' > "$TMP/fix_crlf.ail"
+out=$("$BIN" fix "$TMP/fix_crlf.ail" --all --json 2>&1); code=$?
+[ "$code" -eq 0 ] && contains fix_crlf_ok "$out" '"ok":true' || bad fix_crlf_ok "exit=$code: $out"
+if grep -qU "$(printf '\r')" "$TMP/fix_crlf.ail" && grep -q '// keep me' "$TMP/fix_crlf.ail" && grep -q '// move site' "$TMP/fix_crlf.ail"; then
+    ok fix_crlf_preserved
+else
+    bad fix_crlf_preserved "CRLF or comments lost"
+fi
+
 if [ "$fail" -ne 0 ]; then echo "TOOLCHAIN TESTS FAILED"; exit 1; fi
 echo "ALL TOOLCHAIN TESTS PASSED"

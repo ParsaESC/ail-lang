@@ -10,7 +10,8 @@
 //!   ailc-rs emit-c <file> [-o out.c] [--release] [-I <dir>]        -> emit strict ISO C11
 //!   ailc-rs build <file> [-o out] [--release] [-I <dir>]           -> compile to native binary via cc/gcc
 //!   ailc-rs run <file> [--release] [-I <dir>] [-- args...]         -> compile to temp binary, execute, clean up
-//!   ailc-rs bench <file> [iters]                                   -> runs N check iterations and prints median ms
+//!   ailc-rs bench [file-or-dir] [iters] [--json]                   -> run @bench fns (warmup + timed iters, ns/iter)
+//!   ailc-rs bench --check <file> [iters]                           -> time N frontend check iterations, median ms
 //!   ailc-rs test [file-or-dir] [--json] [--repro SEED] [-I <dir>]  -> run @test/@prop cases (per-test isolation)
 //!   ailc-rs fmt [file-or-dir|-] [--check] [--json]                 -> canonical formatter (in place; `-` = stdin->stdout)
 //!   ailc-rs lint [file-or-dir] [--json] [--deny-warnings]          -> W0001-W0004 static lint warnings
@@ -636,6 +637,247 @@ struct TestCaseResult {
     failure_json: Option<String>,
 }
 
+/// `ailc-rs bench [file-or-dir] [iters] [--json]` runs `@bench` fns with
+/// warmup + timed iterations (v2 Phase 2, Python bench-mode parity plus
+/// ns/iter). The pre-v2 check-timing behavior moved to
+/// `ailc-rs bench --check <file> [iters]`.
+fn cmd_bench(opts: &CliOpts) -> i32 {
+    if opts.check_only {
+        let path = match &opts.path {
+            Some(p) => p.clone(),
+            None => {
+                eprintln!("Usage: ailc-rs bench --check <file> [iters]");
+                return 2;
+            }
+        };
+        let load_opts = ailc_hir::HirLoadOptions {
+            search_paths: opts.search_paths.clone(),
+            stdlib_dir: None,
+            repo_root: None,
+        };
+        let iters: usize = opts.bench_iters.unwrap_or(20).max(1);
+        let mut times: Vec<f64> = Vec::with_capacity(iters);
+        let mut last_tokens = 0usize;
+        let mut last_fns = 0usize;
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            let hir = match ailc_hir::load_and_lower(Path::new(&path), &load_opts) {
+                Ok(h) => h,
+                Err(diags) => {
+                    println!("{}", format_diags_compact(&diags));
+                    return 1;
+                }
+            };
+            let _diags = ailc_parser::check_symbols_and_arity(&hir.merged);
+            let _tc = ailc_typeck::check_program(&hir.merged);
+            let _bd = ailc_borrow::check_borrows(&hir.merged);
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+            last_tokens = hir.merged.token_count;
+            last_fns = hir.merged.functions.len();
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let median = times[times.len() / 2];
+        println!(
+            "{{\"mode\":\"check\",\"iters\":{},\"tokens\":{},\"functions\":{},\"median_ms\":{:.4}}}",
+            iters, last_tokens, last_fns, median
+        );
+        return 0;
+    }
+
+    let target_label = opts.path.clone().unwrap_or_else(|| ".".to_string());
+    let target = PathBuf::from(&target_label);
+    let iters: usize = opts.bench_iters.unwrap_or(10000).max(1);
+    let files = find_ail_files(&target);
+    // (file, name, iters, warmup, ns_per_iter, total_ns)
+    let mut results: Vec<(String, String, i64, i64, f64, i64)> = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
+
+    for f in &files {
+        let src = match fs::read_to_string(f) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        if !src.contains("@bench") {
+            continue;
+        }
+        let cases: Vec<String> =
+            match ailc_lexer::tokenize(&src).and_then(|t| ailc_parser::parse(&t)) {
+                Ok(prog) => prog
+                    .functions
+                    .iter()
+                    .filter(|fndecl| fndecl.is_bench)
+                    .map(|fndecl| fndecl.name.clone())
+                    .collect(),
+                Err(_) => Vec::new(),
+            };
+        let mut search_paths = opts.search_paths.clone();
+        if let Some(proj_dir) = ailc_pkg::find_project_root(f) {
+            if let Ok(ws) = ailc_pkg::load_workspace(&proj_dir, opts.locked) {
+                for sp in ws.search_paths {
+                    if !search_paths.contains(&sp) {
+                        search_paths.push(sp);
+                    }
+                }
+            }
+        }
+        let load_opts = ailc_hir::HirLoadOptions {
+            search_paths,
+            stdlib_dir: None,
+            repo_root: None,
+        };
+        let hir = match run_frontend_checks(f, &load_opts) {
+            Ok(h) => h,
+            Err(diags) => {
+                failures.push(format!(
+                    "{}: {}",
+                    f.display(),
+                    format_diags_compact(&diags)
+                ));
+                continue;
+            }
+        };
+        if cases.is_empty() {
+            continue;
+        }
+        let cg_opts = ailc_codegen::CodegenOptions {
+            release: true,
+            source_file: f.to_string_lossy().to_string(),
+            test_mode: false,
+            bench_mode: true,
+        };
+        let c_code = match ailc_codegen::emit_c(&hir.merged, &cg_opts) {
+            Ok(c) => c,
+            Err(e) => {
+                failures.push(format!("{}: codegen error: {}", f.display(), e));
+                continue;
+            }
+        };
+        let runtime_dir = match find_runtime_dir(f) {
+            Some(d) => d,
+            None => {
+                eprintln!("error: could not locate AIL runtime/src/ail_runtime.c");
+                return 1;
+            }
+        };
+        let stem = unique_tmp_stem("ailc_rs_bench");
+        let tmp_c = stem.with_extension("c");
+        let tmp_bin = stem.with_extension(if cfg!(windows) { "exe" } else { "out" });
+        if fs::write(&tmp_c, &c_code).is_err() {
+            eprintln!("error writing temp C file");
+            return 1;
+        }
+        let comp = compile_c_to_binary(&tmp_c, &tmp_bin, &runtime_dir, true);
+        let _ = fs::remove_file(&tmp_c);
+        if let Err(e) = comp {
+            let _ = fs::remove_file(&tmp_bin);
+            failures.push(format!("{}: {}", f.display(), e));
+            continue;
+        }
+        for name in &cases {
+            let output = Command::new(&tmp_bin)
+                .arg("--ail-bench")
+                .arg(name)
+                .arg(iters.to_string())
+                .output();
+            match output {
+                Ok(o) if o.status.success() => {
+                    let stdout = String::from_utf8_lossy(&o.stdout).to_string();
+                    let line = stdout
+                        .lines()
+                        .map(|l| l.trim())
+                        .find(|l| l.starts_with('{') && l.contains("\"ns_per_iter\""));
+                    match line {
+                        Some(l) => {
+                            let num = |key: &str| -> f64 {
+                                l.split(&format!("\"{}\":", key))
+                                    .nth(1)
+                                    .and_then(|rest| {
+                                        rest.trim_start()
+                                            .split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+                                            .next()
+                                            .and_then(|n| n.parse::<f64>().ok())
+                                    })
+                                    .unwrap_or(0.0)
+                            };
+                            results.push((
+                                f.to_string_lossy().to_string(),
+                                name.clone(),
+                                num("iters") as i64,
+                                num("warmup") as i64,
+                                num("ns_per_iter"),
+                                num("total_ns") as i64,
+                            ));
+                        }
+                        None => failures.push(format!(
+                            "{}: bench {} produced no result: {}",
+                            f.display(),
+                            name,
+                            stdout.trim()
+                        )),
+                    }
+                }
+                Ok(o) => failures.push(format!(
+                    "{}: bench {} exited {}: {}",
+                    f.display(),
+                    name,
+                    o.status.code().unwrap_or(1),
+                    String::from_utf8_lossy(&o.stderr).trim()
+                )),
+                Err(e) => failures.push(format!(
+                    "{}: failed to run bench binary: {}",
+                    f.display(),
+                    e
+                )),
+            }
+        }
+        let _ = fs::remove_file(&tmp_bin);
+    }
+
+    if opts.json {
+        let items: Vec<String> = results
+            .iter()
+            .map(|(file, name, it, warm, ns, total)| {
+                format!(
+                    "{{\"file\":\"{}\",\"name\":\"{}\",\"iters\":{},\"warmup\":{},\"ns_per_iter\":{:.1},\"total_ns\":{}}}",
+                    escape_json(file),
+                    escape_json(name),
+                    it,
+                    warm,
+                    ns,
+                    total
+                )
+            })
+            .collect();
+        let fails: Vec<String> = failures
+            .iter()
+            .map(|e| format!("\"{}\"", escape_json(e)))
+            .collect();
+        println!(
+            "{{\"ok\":{},\"benches\":[{}],\"failures\":[{}]}}",
+            failures.is_empty(),
+            items.join(","),
+            fails.join(",")
+        );
+    } else if results.is_empty() && failures.is_empty() {
+        println!("No @bench functions found.");
+    } else {
+        for (_, name, it, warm, ns, _) in &results {
+            println!(
+                "bench {}: {:.1} ns/iter ({} iters, {} warmup)",
+                name, ns, it, warm
+            );
+        }
+        for e in &failures {
+            eprintln!("error: {}", e);
+        }
+    }
+    if failures.is_empty() {
+        0
+    } else {
+        1
+    }
+}
+
 fn cmd_test(opts: &CliOpts) -> i32 {
     let target_label = opts.path.clone().unwrap_or_else(|| ".".to_string());
     let target = PathBuf::from(&target_label);
@@ -709,6 +951,7 @@ fn cmd_test(opts: &CliOpts) -> i32 {
             release: false,
             source_file: f.to_string_lossy().to_string(),
             test_mode: true,
+            bench_mode: false,
         };
         let c_code = match ailc_codegen::emit_c(&hir.merged, &cg_opts) {
             Ok(c) => c,
@@ -967,6 +1210,7 @@ fn main() {
     // go through workspace entry-file resolution.
     match opts.mode.as_str() {
         "test" => process::exit(cmd_test(&opts)),
+        "bench" => process::exit(cmd_bench(&opts)),
         "fmt" => process::exit(cmd_fmt(&opts)),
         "lint" => process::exit(cmd_lint(&opts)),
         _ => {}
@@ -1060,6 +1304,7 @@ fn main() {
                 release: opts.release,
                 source_file: path.clone(),
                 test_mode: false,
+            bench_mode: false,
             };
             let c_code = match ailc_codegen::emit_c(&hir.merged, &cg_opts) {
                 Ok(c) => c,
@@ -1090,6 +1335,7 @@ fn main() {
                 release: opts.release,
                 source_file: path.clone(),
                 test_mode: false,
+            bench_mode: false,
             };
             let c_code = match ailc_codegen::emit_c(&hir.merged, &cg_opts) {
                 Ok(c) => c,
@@ -1134,6 +1380,7 @@ fn main() {
                 release: opts.release,
                 source_file: path.clone(),
                 test_mode: false,
+            bench_mode: false,
             };
             let c_code = match ailc_codegen::emit_c(&hir.merged, &cg_opts) {
                 Ok(c) => c,
@@ -1317,28 +1564,6 @@ fn main() {
                 process::exit(1);
             });
             println!("{}", prog.to_ast_json());
-        }
-        "bench" => {
-            let iters: usize = opts.bench_iters.unwrap_or(20);
-            let mut times: Vec<f64> = Vec::with_capacity(iters);
-            let mut last_tokens = 0usize;
-            let mut last_fns = 0usize;
-            for _ in 0..iters {
-                let t0 = Instant::now();
-                let hir = ailc_hir::load_and_lower(Path::new(&path), &load_opts).unwrap();
-                let _diags = ailc_parser::check_symbols_and_arity(&hir.merged);
-                let _tc = ailc_typeck::check_program(&hir.merged);
-                let _bd = ailc_borrow::check_borrows(&hir.merged);
-                times.push(t0.elapsed().as_secs_f64() * 1000.0);
-                last_tokens = hir.merged.token_count;
-                last_fns = hir.merged.functions.len();
-            }
-            times.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            let median = times[times.len() / 2];
-            println!(
-                "{{\"iters\":{},\"tokens\":{},\"functions\":{},\"median_ms\":{:.4}}}",
-                iters, last_tokens, last_fns, median
-            );
         }
         "map" => {
             let tokens = ailc_lexer::tokenize(&source).unwrap_or_else(|e| {

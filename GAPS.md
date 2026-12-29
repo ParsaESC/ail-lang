@@ -296,3 +296,39 @@ This document separates what is **implemented & verified by execution**, **emitt
   `examples/07_gpu_kernel` are the only corpus files failing `check`
   (59/61 pass). `ail query` remains MCP-only, so spec-mini no longer
   advertises it as a CLI command.
+
+## v2 Phase 2 slice 2 — native `@derive`/`@bench`, widened auto-fix (2026-12-29)
+
+- **`@derive(Debug, Clone, Eq, Serialize)` is native now** (struct-only;
+  unknown derive names and `@derive` on non-structs are hard `E0002`).
+  Expansion mirrors Python `ailc/macros.py`: `debug_print()` prints
+  `Name { f: v, ... }` (collection fields as `[len=N]`), `clone()` deep-
+  clones owned fields (new runtime `ail_vec_i64_clone`/`ail_vec_f64_clone`
+  plus existing String/VecStr/Map clones), `eq(other)` compares field-wise
+  (String by content, Vec by length + elements; `other` is borrowed
+  `&Name`, unlike Python's by-value param, so owned structs are neither
+  moved nor double-dropped — call sites identical), and `schema_json()`
+  returns exactly `{"struct":"Name","fields":"a,b"}`. A user-written impl
+  method wins over a generated one with the same name.
+  `examples/05_generic_library` now checks/builds/runs in ailc-rs with
+  byte-identical output to the Python compiler.
+- **`@bench` + `ailc-rs bench [file-or-dir] [iters] [--json]` are native
+  now**: bench fns take no arguments (validated like `@test`), compile in
+  release bench mode, and run per-bench isolated with warmup
+  (iters/10, clamped 1..=1000) plus timed iterations reporting ns/iter.
+  The pre-v2 check-timing behavior moved to `ailc-rs bench --check
+  <file> [iters]` (`{"mode":"check",...,"median_ms":...}`).
+- **Auto-fix widened from 3 to 10 classes** (Python `fix_source` parity):
+  missing `;`, missing `mut`, redundant `mut`, use-after-move ->
+  `.clone()` at the move site, missing return (new typeck `E0201`
+  "may exit without returning" diagnostic; fix inserts `return <var>;`
+  or a typed default), non-exhaustive match stub arms (enum payload
+  bindings and bool), missing struct field with typed default, typo
+  rename via Levenshtein <= 2 (function and field names), and missing
+  stdlib import (`use std::<module>;` from the Python symbol index).
+  Each fix is idempotent and preserves comments/CRLF; `--json` reports
+  `fixes_applied` actions. Fixtures: `tests-rs/fixtures/fix_*.ail`.
+- **Still pending**: `@kernel` remains a hard `E0002` error
+  ("not yet supported"; CUDA/ROCm backends are retiring, not porting).
+  `examples/07_gpu_kernel` is now the only corpus file failing `check`
+  (60/61 pass).

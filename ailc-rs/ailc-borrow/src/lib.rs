@@ -12,6 +12,7 @@
 
 extern crate ailc_lexer;
 extern crate ailc_parser;
+extern crate ailc_typeck;
 
 use ailc_parser::{Diag, Expr, FnDecl, ProgramSummary, Stmt};
 use std::collections::{HashMap, HashSet};
@@ -1188,6 +1189,570 @@ fn find_unmutated_mut_vars(source: &str) -> Vec<(usize, String)> {
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// v2 Phase 2: widened auto-fix classes (Python `ailc/agent_tools.py`
+// fix_source parity). Classes now: missing `;`, missing `mut`, redundant
+// `mut`, use-after-move -> `.clone()`, missing return, non-exhaustive
+// match arm stubs, missing struct field, typo rename (Levenshtein <= 2,
+// fn + field), missing stdlib import.
+// ---------------------------------------------------------------------------
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    if a == b {
+        return 0;
+    }
+    if a.len().abs_diff(b.len()) > 2 {
+        return 3;
+    }
+    let b_chars: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut curr = vec![i + 1];
+        for (j, cb) in b_chars.iter().enumerate() {
+            let cost = if ca == *cb { 0 } else { 1 };
+            curr.push((prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost));
+        }
+        prev = curr;
+    }
+    prev[b_chars.len()]
+}
+
+fn closest_match<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut best: Option<String> = None;
+    let mut best_d = 3usize;
+    let mut sorted: Vec<&str> = candidates.collect();
+    sorted.sort();
+    sorted.dedup();
+    for cand in sorted {
+        if cand == name {
+            continue;
+        }
+        let d = levenshtein(name, cand);
+        if d < best_d {
+            best_d = d;
+            best = Some(cand.to_string());
+        }
+    }
+    if best_d <= 2 {
+        best
+    } else {
+        None
+    }
+}
+
+/// Stdlib symbol -> module index for missing-import fixes, same table as
+/// Python `STDLIB_SYMBOL_INDEX` in `ailc/agent_tools.py`.
+fn stdlib_module_for(symbol: &str) -> Option<&'static str> {
+    Some(match symbol {
+        "min_i64" | "max_i64" | "clamp_i64" | "abs_i64" => "core",
+        "make_arena" => "alloc",
+        "sum_vec_i64" | "mean_vec_f64" => "collections",
+        "print_metric_i64" | "print_metric_f64" => "io",
+        "file_line_count" | "file_word_count" => "fs",
+        "http_health_body" => "net",
+        "async_now_ms" => "async",
+        "counter_new" | "counter_inc" | "counter_get" => "sync",
+        "pi" | "sigmoid_f64" | "relu_f64" | "sq_f64" => "math",
+        "tensor_frobenius_sq" => "tensor",
+        "new_tape" => "autodiff",
+        "linear_tanh" | "linear_sigmoid" | "linear_relu" => "nn",
+        "json_quote" => "serde",
+        "check" => "test",
+        "elapsed_ms" => "bench",
+        "numpy_eval" => "interop",
+        _ => return None,
+    })
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Replace the first whole-word occurrence of `old` with `new` in the code
+/// part of a line (comments preserved). Returns true if replaced.
+fn replace_word_in_line(line: &mut String, old: &str, new: &str) -> bool {
+    let (code, comment) = split_code_and_comment(line);
+    let code = code.to_string();
+    let comment = comment.to_string();
+    let mut search_from = 0usize;
+    while let Some(pos) = code[search_from..].find(old) {
+        let start = search_from + pos;
+        let end = start + old.len();
+        let before_ok = start == 0
+            || !is_word_char(old.chars().next().unwrap())
+            || !is_word_char(code[..start].chars().last().unwrap());
+        let after_ok = end >= code.len() || !is_word_char(code[end..].chars().next().unwrap());
+        // Skip occurrences inside string literals (odd quote count before).
+        let quotes_before = code[..start].matches('"').count();
+        if before_ok && after_ok && quotes_before % 2 == 0 {
+            *line = format!("{}{}{}{}", &code[..start], new, &code[end..], comment);
+            return true;
+        }
+        search_from = start + 1;
+        if search_from >= code.len() {
+            break;
+        }
+    }
+    false
+}
+
+/// Net brace delta of a line's code part, ignoring braces in strings.
+fn brace_delta(line: &str) -> i64 {
+    let (code, _) = split_code_and_comment(line);
+    let mut delta = 0i64;
+    let mut in_str = false;
+    let mut chars = code.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_str {
+            if c == '\\' {
+                chars.next();
+            } else if c == '"' {
+                in_str = false;
+            }
+        } else if c == '"' {
+            in_str = true;
+        } else if c == '{' {
+            delta += 1;
+        } else if c == '}' {
+            delta -= 1;
+        }
+    }
+    delta
+}
+
+/// Index of the line closing the brace block that opens at/after `start`.
+fn find_block_close(lines: &[String], start: usize) -> Option<usize> {
+    let mut depth = 0i64;
+    let mut seen_open = false;
+    for (i, line) in lines.iter().enumerate().skip(start) {
+        let d = brace_delta(line);
+        if d > 0 {
+            seen_open = true;
+        }
+        depth += d;
+        if seen_open && depth <= 0 {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn default_value_for_type(ty: &str, prog: &ProgramSummary) -> String {
+    match ty.trim() {
+        "i64" | "i32" | "u64" | "usize" => "0".to_string(),
+        "f64" | "f32" => "0.0".to_string(),
+        "bool" => "false".to_string(),
+        "str" => "\"\"".to_string(),
+        "String" => "string_new(\"\")".to_string(),
+        "VecI64" => "vec_i64_new()".to_string(),
+        "VecF64" => "vec_f64_new()".to_string(),
+        "VecStr" => "vec_str_new()".to_string(),
+        "MapI64" => "map_i64_new()".to_string(),
+        other => {
+            if let Some(st) = prog.structs.iter().find(|s| s.name == other) {
+                let fields: Vec<String> = st
+                    .fields
+                    .iter()
+                    .map(|(n, t)| format!("{}: {}", n, default_value_for_type(t, prog)))
+                    .collect();
+                format!("{} {{ {} }}", other, fields.join(", "))
+            } else if let Some(en) = prog.enums.iter().find(|e| e.name == other) {
+                match en.variants.first() {
+                    Some(v) if v.payload_types.is_empty() => format!("{}::{}", other, v.name),
+                    Some(v) => {
+                        let args: Vec<String> = v
+                            .payload_types
+                            .iter()
+                            .map(|t| default_value_for_type(t, prog))
+                            .collect();
+                        format!("{}::{}({})", other, v.name, args.join(", "))
+                    }
+                    None => "0".to_string(),
+                }
+            } else {
+                "0".to_string()
+            }
+        }
+    }
+}
+
+/// Apply one widened-class fix for the first applicable diagnostic.
+/// Returns the applied fix, if any. One fix per call so the caller can
+/// re-parse between fixes (idempotence + accurate line numbers).
+fn apply_widened_fix(
+    lines: &mut Vec<String>,
+    prog: &ProgramSummary,
+    diags: &[Diag],
+) -> Option<AppliedFix> {
+    for d in diags {
+        let msg = d.msg.as_str();
+        // Use-after-move (E0401) -> insert `.clone()` at the move site.
+        if d.code == "E0401" {
+            let var = msg
+                .strip_prefix("use of moved value ")
+                .and_then(|r| r.split_whitespace().next())
+                .or_else(|| {
+                    msg.strip_prefix("moved outer var ")
+                        .and_then(|r| r.split_whitespace().next())
+                });
+            if let Some(var) = var {
+                let err_idx = d.line.saturating_sub(1).min(lines.len());
+                // Search backwards from the error for `= var;` / `= var,` /
+                // `(var,` / `, var)` move sites, skipping the error line.
+                for i in (0..err_idx).rev() {
+                    let (code, _) = split_code_and_comment(&lines[i]);
+                    let code = code.to_string();
+                    for pat in [
+                        format!("= {};", var),
+                        format!("= {},", var),
+                        format!("= {})", var),
+                        format!("return {};", var),
+                    ] {
+                        if let Some(pos) = code.find(&pat) {
+                            let insert_at = pos + pat.len() - 1;
+                            let (c, comment) = split_code_and_comment(&lines[i]);
+                            let (c, comment) = (c.to_string(), comment.to_string());
+                            lines[i] = format!(
+                                "{}.clone(){}{}",
+                                &c[..insert_at],
+                                &c[insert_at..],
+                                comment
+                            );
+                            return Some(AppliedFix {
+                                code: d.code.to_string(),
+                                action: format!("Inserted `.clone()` on move of `{}`", var),
+                            });
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        // Missing return (E0201).
+        if d.code == "E0201" && msg.contains("may exit without returning") {
+            let fname = msg
+                .split('\'')
+                .nth(1)
+                .unwrap_or("")
+                .to_string();
+            if fname.is_empty() {
+                continue;
+            }
+            let fn_idx = lines.iter().position(|l| {
+                let (code, _) = split_code_and_comment(l);
+                code.contains(&format!("fn {}(", fname)) || code.contains(&format!("fn {}<", fname))
+            });
+            if let Some(fn_idx) = fn_idx {
+                if let Some(close_idx) = find_block_close(lines, fn_idx) {
+                    // Last meaningful line inside the body.
+                    let mut last_idx: Option<usize> = None;
+                    for i in (fn_idx + 1..close_idx).rev() {
+                        let (code, _) = split_code_and_comment(&lines[i]);
+                        if !code.trim().is_empty() {
+                            last_idx = Some(i);
+                            break;
+                        }
+                    }
+                    let indent = "    ".to_string();
+                    if let Some(li) = last_idx {
+                        let (code, _) = split_code_and_comment(&lines[li]);
+                        let trimmed = code.trim().to_string();
+                        // `let x = ...;` -> append `return x;`
+                        if let Some(rest) = trimmed.strip_prefix("let ") {
+                            let rest = rest.strip_prefix("mut ").unwrap_or(rest);
+                            if let Some(vname) = rest
+                                .split(|c: char| c == ' ' || c == ':' || c == '=')
+                                .next()
+                                .filter(|s| !s.is_empty())
+                            {
+                                lines.insert(li + 1, format!("{}return {};", indent, vname));
+                                return Some(AppliedFix {
+                                    code: d.code.to_string(),
+                                    action: format!(
+                                        "Added missing `return {};` in `{}`",
+                                        vname, fname
+                                    ),
+                                });
+                            }
+                        }
+                        // Assignment `x = ...;` -> append `return x;`
+                        if !trimmed.starts_with("return")
+                            && trimmed.ends_with(';')
+                            && trimmed.contains('=')
+                            && !trimmed.contains("==")
+                        {
+                            if let Some(vname) = trimmed
+                                .split('=')
+                                .next()
+                                .map(|s| s.trim())
+                                .filter(|s| {
+                                    !s.is_empty()
+                                        && s.chars().all(|c| is_word_char(c) || c == '.')
+                                })
+                            {
+                                lines.insert(li + 1, format!("{}return {};", indent, vname));
+                                return Some(AppliedFix {
+                                    code: d.code.to_string(),
+                                    action: format!(
+                                        "Added missing `return {};` in `{}`",
+                                        vname, fname
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    // Fallback: default value for the declared return type.
+                    let ret_ty = prog
+                        .functions
+                        .iter()
+                        .find(|f| f.name == fname)
+                        .map(|f| f.return_type.clone())
+                        .unwrap_or_else(|| "i64".to_string());
+                    let dv = default_value_for_type(&ret_ty, prog);
+                    lines.insert(close_idx, format!("{}return {};", indent, dv));
+                    return Some(AppliedFix {
+                        code: d.code.to_string(),
+                        action: format!("Added missing `return {};` in `{}`", dv, fname),
+                    });
+                }
+            }
+            continue;
+        }
+        // Missing struct field (E0201): "{Struct} missing field {field}".
+        if d.code == "E0201" && msg.contains(" missing field ") {
+            let mut parts = msg.splitn(2, " missing field ");
+            let st_name = parts.next().unwrap_or("").trim().to_string();
+            let field = parts.next().unwrap_or("").trim().to_string();
+            if st_name.is_empty() || field.is_empty() {
+                continue;
+            }
+            let fty = prog
+                .structs
+                .iter()
+                .find(|s| s.name == st_name)
+                .and_then(|s| s.fields.iter().find(|(n, _)| n == &field))
+                .map(|(_, t)| t.clone())
+                .unwrap_or_else(|| "i64".to_string());
+            let dv = default_value_for_type(&fty, prog);
+            // Struct literal starts near the diagnostic line; find its
+            // closing brace (same line or block close).
+            let start = d.line.saturating_sub(1).min(lines.len().saturating_sub(1));
+            for i in start..lines.len() {
+                let (code, comment) = split_code_and_comment(&lines[i]);
+                let (code, comment) = (code.to_string(), comment.to_string());
+                if let Some(rbrace) = code.rfind('}') {
+                    // Only insert if this literal does not already set it.
+                    let literal_so_far: String = lines[start..=i].join("\n");
+                    if literal_so_far.contains(&format!("{}:", field)) {
+                        break;
+                    }
+                    let before = code[..rbrace].trim_end().to_string();
+                    let sep = if before.ends_with('{') || before.ends_with(',') {
+                        " "
+                    } else {
+                        ", "
+                    };
+                    lines[i] = format!(
+                        "{}{}{}: {} {}{}",
+                        before,
+                        sep,
+                        field,
+                        dv,
+                        &code[rbrace..],
+                        comment
+                    );
+                    return Some(AppliedFix {
+                        code: d.code.to_string(),
+                        action: format!(
+                            "Inserted missing field `{}: {}` in `{}` literal",
+                            field, dv, st_name
+                        ),
+                    });
+                }
+                if i > start + 20 {
+                    break;
+                }
+            }
+            continue;
+        }
+        // Non-exhaustive match (E0204): insert stub arms.
+        if d.code == "E0204" {
+            // "non-exhaustive match on {Enum|bool}: missing A, B"
+            let rest = msg.strip_prefix("non-exhaustive match on ");
+            if let Some(rest) = rest {
+                if let Some((ename, missing)) = rest.split_once(": missing ") {
+                    let ename = ename.trim();
+                    let missing: Vec<String> = missing
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    // Locate the match block at/after the diagnostic line.
+                    let start = d.line.saturating_sub(1).min(lines.len().saturating_sub(1));
+                    let mut match_idx: Option<usize> = None;
+                    for i in start..lines.len() {
+                        let (code, _) = split_code_and_comment(&lines[i]);
+                        if code.contains("match ") || code.contains("match(") {
+                            match_idx = Some(i);
+                            break;
+                        }
+                        if i > start + 5 {
+                            break;
+                        }
+                    }
+                    if let Some(mi) = match_idx {
+                        if let Some(close_idx) = find_block_close(lines, mi) {
+                            // Ensure previous arm ends with a comma.
+                            for prev in (mi + 1..close_idx).rev() {
+                                let (code, comment) = split_code_and_comment(&lines[prev]);
+                                let (code, comment) =
+                                    (code.to_string(), comment.to_string());
+                                if code.trim().is_empty() {
+                                    continue;
+                                }
+                                if !code.trim_end().ends_with(',')
+                                    && !code.trim_end().ends_with('{')
+                                {
+                                    lines[prev] =
+                                        format!("{},{}", code.trim_end(), comment);
+                                }
+                                break;
+                            }
+                            let indent = {
+                                let close_line = &lines[close_idx];
+                                let base: String = close_line
+                                    .chars()
+                                    .take_while(|c| *c == ' ' || *c == '\t')
+                                    .collect();
+                                format!("{}    ", base)
+                            };
+                            let mut arms: Vec<String> = Vec::new();
+                            for mv in &missing {
+                                if ename == "bool" {
+                                    arms.push(format!("{}{} => 0,", indent, mv));
+                                } else {
+                                    let arity = prog
+                                        .enums
+                                        .iter()
+                                        .find(|e| e.name == ename)
+                                        .and_then(|e| {
+                                            e.variants.iter().find(|v| &v.name == mv)
+                                        })
+                                        .map(|v| v.payload_types.len())
+                                        .unwrap_or(0);
+                                    if arity > 0 {
+                                        let binds: Vec<String> =
+                                            (0..arity).map(|k| format!("_p{}", k)).collect();
+                                        arms.push(format!(
+                                            "{}{}::{}({}) => 0,",
+                                            indent,
+                                            ename,
+                                            mv,
+                                            binds.join(", ")
+                                        ));
+                                    } else {
+                                        arms.push(format!(
+                                            "{}{}::{} => 0,",
+                                            indent, ename, mv
+                                        ));
+                                    }
+                                }
+                            }
+                            for (off, arm) in arms.iter().enumerate() {
+                                lines.insert(close_idx + off, arm.clone());
+                            }
+                            return Some(AppliedFix {
+                                code: d.code.to_string(),
+                                action: format!(
+                                    "Inserted missing match arm(s) for `{}`: {}",
+                                    ename,
+                                    missing.join(", ")
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        // Undefined fn (E0202): missing stdlib import, else typo rename.
+        if d.code == "E0202" {
+            if let Some(name) = msg.strip_prefix("undefined fn ") {
+                let name = name.trim();
+                if let Some(module) = stdlib_module_for(name) {
+                    let imp = format!("use std::{};", module);
+                    if !lines.iter().any(|l| l.trim() == imp) {
+                        lines.insert(0, imp.clone());
+                        return Some(AppliedFix {
+                            code: d.code.to_string(),
+                            action: format!("Added missing import `{}` for `{}`", imp, name),
+                        });
+                    }
+                    continue;
+                }
+                let mut cands: Vec<&str> = prog.functions.iter().map(|f| f.name.as_str()).collect();
+                cands.extend([
+                    "print", "println", "assert", "assert_eq", "assert_near", "min", "max",
+                    "clamp", "abs", "sqrt", "exp", "log", "sin", "cos", "pow",
+                ]);
+                if let Some(guess) = closest_match(name, cands.into_iter()) {
+                    let idx = d.line.saturating_sub(1);
+                    if idx < lines.len() && replace_word_in_line(&mut lines[idx], name, &guess) {
+                        return Some(AppliedFix {
+                            code: d.code.to_string(),
+                            action: format!("Renamed typo `{}` -> `{}`", name, guess),
+                        });
+                    }
+                }
+                continue;
+            }
+            // Field typo (E0202): "{Struct} has no field {field}".
+            if let Some((st_name, bad)) = msg.split_once(" has no field ") {
+                let bad = bad.trim();
+                if let Some(st) = prog.structs.iter().find(|s| s.name == st_name.trim()) {
+                    let cands: Vec<&str> = st.fields.iter().map(|(n, _)| n.as_str()).collect();
+                    if let Some(guess) = closest_match(bad, cands.into_iter()) {
+                        let idx = d.line.saturating_sub(1);
+                        if idx < lines.len()
+                            && replace_word_in_line(
+                                &mut lines[idx],
+                                &format!(".{}", bad),
+                                &format!(".{}", guess),
+                            )
+                        {
+                            return Some(AppliedFix {
+                                code: d.code.to_string(),
+                                action: format!(
+                                    "Renamed struct field typo `.{}` -> `.{}`",
+                                    bad, guess
+                                ),
+                            });
+                        }
+                        // Struct-literal field form `bad:`.
+                        if idx < lines.len()
+                            && replace_word_in_line(
+                                &mut lines[idx],
+                                &format!("{}:", bad),
+                                &format!("{}:", guess),
+                            )
+                        {
+                            return Some(AppliedFix {
+                                code: d.code.to_string(),
+                                action: format!(
+                                    "Renamed struct field typo `{}:` -> `{}:`",
+                                    bad, guess
+                                ),
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+    }
+    None
+}
+
 /// Deterministic, idempotent auto-fixer preserving comments and `\r\n` vs `\n` line endings.
 pub fn fix_source(source: &str) -> FixOutcome {
     let has_crlf = source.contains("\r\n");
@@ -1204,7 +1769,7 @@ pub fn fix_source(source: &str) -> FixOutcome {
     let mut fixes_applied = Vec::new();
     let mut any_changed = false;
 
-    for _pass in 0..3 {
+    for _pass in 0..10 {
         let cur_src = {
             let mut s = lines.join(eol);
             if has_trailing_nl {
@@ -1260,7 +1825,19 @@ pub fn fix_source(source: &str) -> FixOutcome {
                     }
                 }
 
-                // 3. Redundant `mut` cleanup (only when no E0403 fixes were just applied in this pass)
+                // 3. Widened classes (v2 Phase 2): one fix per pass, then
+                // re-parse so line numbers stay accurate.
+                if !pass_changed {
+                    let mut diags = ailc_parser::check_symbols_and_arity(&prog);
+                    diags.extend(ailc_typeck::check_program(&prog).diags);
+                    diags.extend(bdiags.iter().cloned());
+                    if let Some(fx) = apply_widened_fix(&mut lines, &prog, &diags) {
+                        fixes_applied.push(fx);
+                        pass_changed = true;
+                    }
+                }
+
+                // 4. Redundant `mut` cleanup (only when no other fixes were just applied in this pass)
                 if !pass_changed {
                     let redundant = find_unmutated_mut_vars(&cur_src);
                     for (line_no, var_name) in redundant {

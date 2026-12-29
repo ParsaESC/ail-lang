@@ -1185,6 +1185,53 @@ impl<'a> TypeChecker<'a> {
     }
 }
 
+/// Does this statement list guarantee a return value? A top-level
+/// `return`, a trailing expression statement (AIL trailing-expr return),
+/// or an if/else whose branches both guarantee one. Used for the
+/// missing-return diagnostic (E0201, v2 Phase 2) that the auto-fixer
+/// repairs by inserting `return`.
+fn stmts_guarantee_return(stmts: &[Stmt]) -> bool {
+    match stmts.last() {
+        None => false,
+        Some(Stmt::Return { value: Some(_), .. }) => true,
+        Some(Stmt::Expr(_)) => true,
+        Some(Stmt::If {
+            then_body,
+            else_body,
+            ..
+        }) => {
+            !else_body.is_empty()
+                && stmts_guarantee_return(then_body)
+                && stmts_guarantee_return(else_body)
+        }
+        Some(_) => stmts
+            .iter()
+            .any(|s| matches!(s, Stmt::Return { value: Some(_), .. })),
+    }
+}
+
+fn check_missing_return(tc: &mut TypeChecker, f: &FnDecl, ret_ty: &Ty) {
+    if f.body.is_empty() {
+        return;
+    }
+    if matches!(ret_ty, Ty::Void | Ty::Any) {
+        return;
+    }
+    if !stmts_guarantee_return(&f.body) {
+        tc.err(
+            "E0201",
+            f.line,
+            f.col,
+            format!(
+                "function '{}' may exit without returning {}",
+                f.name,
+                ret_ty.label()
+            ),
+            "add return",
+        );
+    }
+}
+
 pub fn check_program(prog: &ProgramSummary) -> TypeckResult {
     let struct_names: HashSet<String> = prog.structs.iter().map(|s| s.name.clone()).collect();
     let enum_names: HashSet<String> = prog.enums.iter().map(|e| e.name.clone()).collect();
@@ -1301,6 +1348,7 @@ pub fn check_program(prog: &ProgramSummary) -> TypeckResult {
             tc.def(pn, sty);
         }
         tc.check_contracts(f, &ret_ty);
+        check_missing_return(&mut tc, f, &ret_ty);
         if !f.body.is_empty() {
             tc.check_stmts(&f.body, true, f.line, f.col, true);
         }
@@ -1323,6 +1371,7 @@ pub fn check_program(prog: &ProgramSummary) -> TypeckResult {
                 tc.def(pn, sty);
             }
             tc.check_contracts(m, &ret_ty);
+            check_missing_return(&mut tc, m, &ret_ty);
             if !m.body.is_empty() {
                 tc.check_stmts(&m.body, true, m.line, m.col, true);
             }
