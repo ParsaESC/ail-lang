@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #define _GNU_SOURCE
+#define _DARWIN_C_SOURCE
 #include "ail_runtime.h"
 
 #include <time.h>
@@ -129,7 +130,12 @@ int64_t ail_peak_rss_kb(void) {
     return 0;
 #else
     struct rusage ru;
-    return (getrusage(RUSAGE_SELF, &ru) == 0) ? (int64_t)ru.ru_maxrss : 0;
+    if (getrusage(RUSAGE_SELF, &ru) != 0) return 0;
+#ifdef __APPLE__
+    return (int64_t)(ru.ru_maxrss / 1024); /* macOS reports bytes */
+#else
+    return (int64_t)ru.ru_maxrss; /* Linux reports KiB */
+#endif
 #endif
 }
 
