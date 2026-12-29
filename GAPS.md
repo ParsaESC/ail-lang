@@ -332,3 +332,43 @@ This document separates what is **implemented & verified by execution**, **emitt
   ("not yet supported"; CUDA/ROCm backends are retiring, not porting).
   `examples/07_gpu_kernel` is now the only corpus file failing `check`
   (60/61 pass).
+
+## v2 Phase 2 slice 3 — agent-core commands native (2026-12-29)
+
+- **`explain`/`index`/`context`/`query`/`refactor rename`/`verify`/`repl`
+  are native in ailc-rs now** (core in `ailc-tools`, ported from Python
+  `ailc/agent_tools.py` + `ailc/repl.py`): `explain <CODE> [--json]` covers
+  E0001-E0603 plus W0001-W0004/W0403/W0601/W0602 (Python catalog lacked the
+  W codes; E0501 corrected to the ailc-rs package-manifest meaning), with
+  edit-distance suggestion on unknown codes. `index [dir] [--json]` emits
+  compact symbol + call-graph JSON (signatures, spans, imports) plus the
+  HIR module graph/fingerprint when an entry file resolves; human summary
+  without `--json`. `context [dir] [--out FILE]` generates deterministic
+  `AIL.agent.md` content (stable ordering, no timestamps; stdout by
+  default). `query <symbol> [dir] [--json]` is CLI parity for the former
+  MCP-only query (exact symbol, def/sig/callers/callees). `verify
+  [file-or-dir] [--json]` is the fmt-check + lint + check gate with
+  per-stage JSON. `repl` persists `let` bindings and fn/struct/enum/
+  trait/const/use declarations, supports `:help`/`:reset`/`:quit`, and
+  scripted stdin (prompt only on a terminal).
+- **`refactor rename <file> <old> <new> [--dry-run] [--json]` is
+  scope-aware** (token-based): strings/comments untouched, field/method
+  positions (`.old`, `old:`) skipped, shadowed locals/params/for-vars/
+  closure params skipped to the end of their brace block, f-string
+  `{old}` interpolations renamed, collisions with existing top-level
+  names refused, result re-parsed before writing. Single-file only;
+  cross-file rename is not implemented. **`refactor extract` remains
+  pending**: Python never shipped it (docstring only in
+  `ailc/agent_tools.py`), so there is no semantics to port faithfully yet.
+- **MCP gained `ail_explain`, `ail_index`, `ail_verify`, `ail_context`**
+  (13 tools total) returning the same compact JSON/markdown; stdout
+  hygiene unchanged. `ailc-mcp` now depends on `ailc-tools`
+  (build.sh/build.ps1 updated in parity).
+- **Known checker hole found via REPL**: the frontend rejects undefined
+  functions but not undefined *variables* (`println(y)` checks ok, then
+  fails in C compilation). The REPL guards this locally (clean E0202);
+  a proper frontend fix is still pending and was out of this slice.
+- Spec-mini CLI section now lists only real ailc-rs commands
+  (2,590 chars, ~648 BPE-proxy tokens, under the 650 budget).
+- **Still pending**: `@kernel` hard `E0002` (retiring, not porting);
+  `examples/07_gpu_kernel` remains the only corpus file failing `check`.

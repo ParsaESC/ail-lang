@@ -11,6 +11,7 @@ extern crate ailc_hir;
 extern crate ailc_lexer;
 extern crate ailc_parser;
 extern crate ailc_pkg;
+extern crate ailc_tools;
 extern crate ailc_typeck;
 
 use std::collections::HashMap;
@@ -591,7 +592,7 @@ fn resolve_input_file(args: &HashMap<String, JsonVal>) -> Result<InputFile, Stri
 
 // ── MCP Tools Catalog & Dispatch ────────────────────────────────────────
 
-const TOOLS_LIST_JSON: &str = r#"{"tools":[{"name":"ail_check","description":"Type, symbol, and borrow check an AIL file or inline source; returns compact JSON diagnostics.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_fix","description":"Apply idempotent deterministic auto-fixes (e.g. missing mut) and re-check an AIL file or inline source.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_hir","description":"Resolve transitive imports and emit HIR JSON + SHA-256 fingerprint.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_map","description":"Return a compact symbol map (structs, enums, traits, consts, functions) for an AIL file or inline source.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"compact":{"type":"boolean"}}}},{"name":"ail_query","description":"Search AIL declarations matching a symbol name in a file, inline source, or across stdlib/tools/examples.","inputSchema":{"type":"object","properties":{"symbol":{"type":"string"},"path":{"type":"string"},"source":{"type":"string"}},"required":["symbol"]}},{"name":"ail_emit_c","description":"Emit strict ISO C11 code for an AIL file or inline source.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"release":{"type":"boolean"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_build","description":"Compile an AIL file or inline source to a native binary via strict ISO C11.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"output":{"type":"string"},"output_path":{"type":"string"},"release":{"type":"boolean"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_run","description":"Compile and execute an AIL file or inline source in a temp binary, returning exit code and captured stdout/stderr.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"release":{"type":"boolean"},"args":{"type":"array","items":{"type":"string"}},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_spec_mini","description":"Return AIL_SPEC_MINI.md (<650 tokens) to bootstrap agent AIL syntax/type knowledge in 1 call.","inputSchema":{"type":"object","properties":{}}}]}"#;
+const TOOLS_LIST_JSON: &str = r#"{"tools":[{"name":"ail_check","description":"Type, symbol, and borrow check an AIL file or inline source; returns compact JSON diagnostics.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_fix","description":"Apply idempotent deterministic auto-fixes (e.g. missing mut) and re-check an AIL file or inline source.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_hir","description":"Resolve transitive imports and emit HIR JSON + SHA-256 fingerprint.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_map","description":"Return a compact symbol map (structs, enums, traits, consts, functions) for an AIL file or inline source.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"compact":{"type":"boolean"}}}},{"name":"ail_query","description":"Search AIL declarations matching a symbol name in a file, inline source, or across stdlib/tools/examples.","inputSchema":{"type":"object","properties":{"symbol":{"type":"string"},"path":{"type":"string"},"source":{"type":"string"}},"required":["symbol"]}},{"name":"ail_emit_c","description":"Emit strict ISO C11 code for an AIL file or inline source.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"release":{"type":"boolean"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_build","description":"Compile an AIL file or inline source to a native binary via strict ISO C11.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"output":{"type":"string"},"output_path":{"type":"string"},"release":{"type":"boolean"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_run","description":"Compile and execute an AIL file or inline source in a temp binary, returning exit code and captured stdout/stderr.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"release":{"type":"boolean"},"args":{"type":"array","items":{"type":"string"}},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_explain","description":"Explain a diagnostic code (E0001-E0603, W0001-W0602): title, explanation, failing/passing examples, fix guidance.","inputSchema":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}},{"name":"ail_index","description":"Compact project symbol + call graph index (modules, symbols with signatures, call edges) for a file or directory.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}}}},{"name":"ail_verify","description":"Agent pre-commit gate: fmt check + lint + type/borrow check per file, compact JSON per stage.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}}}},{"name":"ail_context","description":"Generate deterministic AIL.agent.md project context (graph, entry points, public API, conventions) as markdown text.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}}}},{"name":"ail_spec_mini","description":"Return AIL_SPEC_MINI.md (<650 tokens) to bootstrap agent AIL syntax/type knowledge in 1 call.","inputSchema":{"type":"object","properties":{}}}]}"#;
 
 fn handle_tool_call(
     id_json: &str,
@@ -599,6 +600,103 @@ fn handle_tool_call(
     args: &HashMap<String, JsonVal>,
 ) -> String {
     match tool_name {
+        "ail_explain" => {
+            let code = match args.get("code").and_then(|v| v.as_str()) {
+                Some(c) if !c.is_empty() => c,
+                _ => return jsonrpc_err(id_json, -32602, "missing required parameter 'code'"),
+            };
+            let txt = ailc_tools::explain_json(code);
+            let is_err = ailc_tools::explain_lookup(code).is_none();
+            jsonrpc_ok(id_json, &mcp_tool_result(&txt, is_err))
+        }
+        "ail_index" | "ail_context" | "ail_verify" => {
+            let target = PathBuf::from(
+                args.get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("."),
+            );
+            let sources = collect_sources_mcp(&target);
+            if tool_name == "ail_verify" {
+                let mut issues: Vec<String> = Vec::new();
+                let mut stage_ok = [true, true, true]; // fmt, lint, check
+                for (rel, src) in &sources {
+                    if ailc_tools::format_source(src) != *src {
+                        stage_ok[0] = false;
+                        issues.push(format!(
+                            "{{\"stage\":\"fmt\",\"file\":\"{}\",\"c\":\"FMT\"}}",
+                            esc_json(rel)
+                        ));
+                    }
+                    match ailc_tools::lint_source(src) {
+                        Ok(diags) => {
+                            for d in diags {
+                                stage_ok[1] = false;
+                                issues.push(format!(
+                                    "{{\"stage\":\"lint\",\"file\":\"{}\",\"c\":\"{}\",\"m\":\"{}:{} {}\"}}",
+                                    esc_json(rel),
+                                    d.code,
+                                    d.line,
+                                    d.col,
+                                    esc_json(&d.msg)
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            stage_ok[1] = false;
+                            issues.push(format!(
+                                "{{\"stage\":\"lint\",\"file\":\"{}\",\"c\":\"E0002\",\"m\":\"{}\"}}",
+                                esc_json(rel),
+                                esc_json(&e)
+                            ));
+                        }
+                    }
+                    let file_path = if target.is_dir() {
+                        target.join(rel)
+                    } else {
+                        target.clone()
+                    };
+                    let opts = ailc_hir::HirLoadOptions {
+                        search_paths: extract_include_dirs(args),
+                        stdlib_dir: None,
+                        repo_root: None,
+                    };
+                    if let Err(diags) = run_frontend_checks(&file_path, &opts) {
+                        stage_ok[2] = false;
+                        for d in diags {
+                            issues.push(format!(
+                                "{{\"stage\":\"check\",\"file\":\"{}\",\"c\":\"{}\",\"m\":\"{}:{} {}\"}}",
+                                esc_json(rel),
+                                d.code,
+                                d.line,
+                                d.col,
+                                esc_json(&d.msg)
+                            ));
+                        }
+                    }
+                }
+                let ok = stage_ok.iter().all(|b| *b);
+                let txt = format!(
+                    "{{\"ok\":{},\"files_checked\":{},\"issue_count\":{},\"stages\":{{\"fmt\":{{\"ok\":{}}},\"lint\":{{\"ok\":{}}},\"check\":{{\"ok\":{}}}}},\"issues\":[{}]}}",
+                    ok,
+                    sources.len(),
+                    issues.len(),
+                    stage_ok[0],
+                    stage_ok[1],
+                    stage_ok[2],
+                    issues.join(",")
+                );
+                return jsonrpc_ok(id_json, &mcp_tool_result(&txt, !ok));
+            }
+            let idx = ailc_tools::index_sources(&sources);
+            if tool_name == "ail_index" {
+                let txt = ailc_tools::index_json(&idx, &target.to_string_lossy());
+                jsonrpc_ok(id_json, &mcp_tool_result(&txt, !idx.errors.is_empty()))
+            } else {
+                let md =
+                    ailc_tools::agent_context_markdown(&idx, &target.to_string_lossy());
+                jsonrpc_ok(id_json, &mcp_tool_result(&md, false))
+            }
+        }
         "ail_spec_mini" => {
             let text = find_repo_root(None)
                 .and_then(|r| fs::read_to_string(r.join("AIL_SPEC_MINI.md")).ok())
@@ -1020,6 +1118,35 @@ fn handle_tool_call(
         }
         _ => jsonrpc_err(id_json, -32602, &format!("unknown tool '{}'", tool_name)),
     }
+}
+
+/// `(relative_path, source)` pairs for a file-or-dir target, sorted.
+fn collect_sources_mcp(target: &Path) -> Vec<(String, String)> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    if target.is_file() {
+        files.push(target.to_path_buf());
+    } else {
+        collect_ail_files(target, &mut files);
+    }
+    files.sort();
+    let mut out: Vec<(String, String)> = Vec::new();
+    for f in &files {
+        if let Ok(src) = fs::read_to_string(f) {
+            let rel = if target.is_dir() {
+                f.strip_prefix(target)
+                    .unwrap_or(f)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            } else {
+                f.file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| f.to_string_lossy().to_string())
+            };
+            out.push((rel, src));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 fn collect_ail_files(dir: &Path, out: &mut Vec<PathBuf>) {

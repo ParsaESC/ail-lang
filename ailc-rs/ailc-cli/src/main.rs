@@ -71,6 +71,8 @@ fn format_diags_compact(diags: &[ailc_parser::Diag]) -> String {
 struct CliOpts {
     mode: String,
     path: Option<String>,
+    positionals: Vec<String>,
+    dry_run: bool,
     out_path: Option<String>,
     release: bool,
     locked: bool,
@@ -87,6 +89,8 @@ struct CliOpts {
 fn parse_cli_args(args: &[String]) -> CliOpts {
     let mode = args[1].clone();
     let mut path: Option<String> = None;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut dry_run = false;
     let mut out_path: Option<String> = None;
     let mut release = false;
     let mut locked = false;
@@ -162,9 +166,22 @@ fn parse_cli_args(args: &[String]) -> CliOpts {
             i += 1;
             continue;
         }
-        if a == "-o" && i + 1 < args.len() {
+        if (a == "-o" || a == "--out" || a == "--output") && i + 1 < args.len() {
             out_path = Some(args[i + 1].clone());
             i += 2;
+            continue;
+        }
+        if let Some(rest) = a
+            .strip_prefix("--out=")
+            .or_else(|| a.strip_prefix("--output="))
+        {
+            out_path = Some(rest.to_string());
+            i += 1;
+            continue;
+        }
+        if a == "--dry-run" {
+            dry_run = true;
+            i += 1;
             continue;
         }
         if a == "-I" && i + 1 < args.len() {
@@ -179,6 +196,7 @@ fn parse_cli_args(args: &[String]) -> CliOpts {
                 continue;
             }
         }
+        positionals.push(args[i].clone());
         if path.is_none() {
             path = Some(args[i].clone());
         } else if mode == "bench" && bench_iters.is_none() {
@@ -192,6 +210,8 @@ fn parse_cli_args(args: &[String]) -> CliOpts {
     CliOpts {
         mode,
         path,
+        positionals,
+        dry_run,
         out_path,
         release,
         locked,
@@ -1131,6 +1151,772 @@ fn cmd_test(opts: &CliOpts) -> i32 {
     }
 }
 
+// ── Agent-core commands (v2 Phase 2 slice 3) ────────────────────────────
+
+/// `(relative_path, source)` pairs for a file-or-dir target, sorted.
+fn collect_sources(target: &Path) -> Vec<(String, String)> {
+    let files = find_ail_files(target);
+    let mut out: Vec<(String, String)> = Vec::new();
+    for f in &files {
+        if let Ok(src) = fs::read_to_string(f) {
+            let rel = if target.is_dir() {
+                f.strip_prefix(target)
+                    .unwrap_or(f)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            } else {
+                f.file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| f.to_string_lossy().to_string())
+            };
+            out.push((rel, src));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// HIR module graph for an entry file (multi-file `use` resolution), as a
+/// compact JSON fragment; empty string when no entry resolves.
+fn hir_fragment(entry: Option<&Path>, search_paths: &[PathBuf]) -> String {
+    let entry = match entry {
+        Some(e) if e.is_file() => e,
+        _ => return String::new(),
+    };
+    let load_opts = ailc_hir::HirLoadOptions {
+        search_paths: search_paths.to_vec(),
+        stdlib_dir: None,
+        repo_root: None,
+    };
+    match ailc_hir::load_and_lower(entry, &load_opts) {
+        Ok(hir) => {
+            let mods: Vec<String> = hir
+                .modules
+                .iter()
+                .map(|m| format!("\"{}\"", escape_json(&m.path)))
+                .collect();
+            format!(
+                ",\"hir\":{{\"entry\":\"{}\",\"modules\":[{}],\"fp\":\"{}\"}}",
+                escape_json(&entry.to_string_lossy()),
+                mods.join(","),
+                &hir.fingerprint[..16.min(hir.fingerprint.len())]
+            )
+        }
+        Err(_) => String::new(),
+    }
+}
+
+fn index_entry_file(target: &Path) -> Option<PathBuf> {
+    if target.is_file() {
+        return Some(target.to_path_buf());
+    }
+    for cand in ["main.ail", "src/main.ail"] {
+        let p = target.join(cand);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn cmd_explain(opts: &CliOpts) -> i32 {
+    let code = match opts.positionals.first() {
+        Some(c) => c.clone(),
+        None => {
+            eprintln!("Usage: ailc-rs explain <CODE> [--json]");
+            return 2;
+        }
+    };
+    if opts.json {
+        println!("{}", ailc_tools::explain_json(&code));
+    } else {
+        match ailc_tools::explain_lookup(&code) {
+            Some(e) => {
+                println!(
+                    "[{}] {}\n\n{}\n\nFailing:\n{}\n\nPassing:\n{}\n\nFix: {}",
+                    e.code, e.title, e.explanation, e.failing, e.passing, e.fix
+                );
+            }
+            None => {
+                eprintln!("Unknown error code '{}'", code.to_uppercase());
+                if let Some(s) = ailc_tools::explain_suggestion(&code) {
+                    eprintln!("Did you mean {}?", s);
+                }
+                return 1;
+            }
+        }
+    }
+    if ailc_tools::explain_lookup(&code).is_some() {
+        0
+    } else {
+        1
+    }
+}
+
+fn cmd_index(opts: &CliOpts) -> i32 {
+    let target_label = opts.path.clone().unwrap_or_else(|| ".".to_string());
+    let target = PathBuf::from(&target_label);
+    let sources = collect_sources(&target);
+    let idx = ailc_tools::index_sources(&sources);
+    if opts.json {
+        let base = ailc_tools::index_json(&idx, &target_label);
+        let frag = hir_fragment(index_entry_file(&target).as_deref(), &opts.search_paths);
+        if frag.is_empty() {
+            println!("{}", base);
+        } else {
+            println!("{}{}}}", &base[..base.len() - 1], frag);
+        }
+    } else {
+        println!(
+            "index {}: {} module(s), {} symbol(s), {} call edge(s), {} parse error(s)",
+            target_label,
+            idx.modules.len(),
+            idx.symbols.len(),
+            idx.call_graph.values().map(|v| v.len()).sum::<usize>(),
+            idx.errors.len()
+        );
+        for m in &idx.modules {
+            println!(
+                "  {} ({} loc, {} fns, {} structs, imports: {})",
+                m.file,
+                m.loc,
+                m.functions,
+                m.structs,
+                if m.imports.is_empty() {
+                    "none".to_string()
+                } else {
+                    m.imports.join(", ")
+                }
+            );
+        }
+        for (f, e) in &idx.errors {
+            eprintln!("  parse error {}: {}", f, e);
+        }
+    }
+    if idx.errors.is_empty() {
+        0
+    } else {
+        1
+    }
+}
+
+fn cmd_context(opts: &CliOpts) -> i32 {
+    let target_label = opts.path.clone().unwrap_or_else(|| ".".to_string());
+    let target = PathBuf::from(&target_label);
+    let sources = collect_sources(&target);
+    let idx = ailc_tools::index_sources(&sources);
+    let md = ailc_tools::agent_context_markdown(&idx, &target_label);
+    match &opts.out_path {
+        Some(out) => match fs::write(out, &md) {
+            Ok(()) => {
+                if opts.json {
+                    println!(
+                        "{{\"ok\":true,\"out\":\"{}\",\"modules\":{},\"symbols\":{}}}",
+                        escape_json(out),
+                        idx.modules.len(),
+                        idx.symbols.len()
+                    );
+                } else {
+                    println!("Generated agent context -> {}", out);
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("error writing {}: {}", out, e);
+                1
+            }
+        },
+        None => {
+            print!("{}", md);
+            0
+        }
+    }
+}
+
+fn cmd_query(opts: &CliOpts) -> i32 {
+    let symbol = match opts.positionals.first() {
+        Some(s) => s.clone(),
+        None => {
+            eprintln!("Usage: ailc-rs query <symbol> [dir] [--json]");
+            return 2;
+        }
+    };
+    let target_label = opts
+        .positionals
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| ".".to_string());
+    let target = PathBuf::from(&target_label);
+    let sources = collect_sources(&target);
+    let idx = ailc_tools::index_sources(&sources);
+    let json = ailc_tools::query_json(&idx, &symbol);
+    let found = json.contains("\"ok\":true");
+    if opts.json {
+        println!("{}", json);
+    } else if found {
+        // Human form from the same data.
+        if let Some(s) = idx
+            .symbols
+            .iter()
+            .find(|s| s.name == symbol)
+            .or_else(|| {
+                idx.symbols
+                    .iter()
+                    .find(|s| s.name.rsplit("::").next() == Some(symbol.as_str()))
+            })
+        {
+            println!("{} {} ({}:{})", s.kind, s.sig, s.file, s.line);
+        }
+        println!("{}", json);
+    } else {
+        eprintln!("symbol '{}' not found under {}", symbol, target_label);
+    }
+    if found {
+        0
+    } else {
+        1
+    }
+}
+
+fn cmd_refactor(opts: &CliOpts) -> i32 {
+    // ailc-rs refactor rename <file> <old> <new> [--dry-run] [--json]
+    let sub = opts.positionals.first().map(|s| s.as_str()).unwrap_or("");
+    if sub != "rename" {
+        eprintln!("Usage: ailc-rs refactor rename <file> <old> <new> [--dry-run] [--json]");
+        eprintln!("note: `refactor extract` is not implemented (Python never shipped it either; see GAPS.md)");
+        return 2;
+    }
+    let (file, old, new) = match (
+        opts.positionals.get(1),
+        opts.positionals.get(2),
+        opts.positionals.get(3),
+    ) {
+        (Some(f), Some(o), Some(n)) => (f.clone(), o.clone(), n.clone()),
+        _ => {
+            eprintln!("Usage: ailc-rs refactor rename <file> <old> <new> [--dry-run] [--json]");
+            return 2;
+        }
+    };
+    let source = match fs::read_to_string(&file) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error reading {}: {}", file, e);
+            return 1;
+        }
+    };
+    match ailc_tools::rename_symbol(&source, &old, &new) {
+        Ok(outcome) => {
+            if !opts.dry_run {
+                if let Err(e) = fs::write(&file, &outcome.new_source) {
+                    eprintln!("error writing {}: {}", file, e);
+                    return 1;
+                }
+            }
+            if opts.json {
+                let edits: Vec<String> = outcome
+                    .edits
+                    .iter()
+                    .map(|(l, c)| format!("{{\"l\":{},\"col\":{}}}", l, c))
+                    .collect();
+                println!(
+                    "{{\"ok\":true,\"action\":\"rename\",\"file\":\"{}\",\"old\":\"{}\",\"new\":\"{}\",\"dry_run\":{},\"edits\":[{}]}}",
+                    escape_json(&file),
+                    escape_json(&old),
+                    escape_json(&new),
+                    opts.dry_run,
+                    edits.join(",")
+                );
+            } else {
+                println!(
+                    "rename {} -> {} in {}: {} edit(s){}",
+                    old,
+                    new,
+                    file,
+                    outcome.edits.len(),
+                    if opts.dry_run { " (dry run)" } else { "" }
+                );
+                for (l, c) in &outcome.edits {
+                    println!("  {}:{}:{}", file, l, c);
+                }
+            }
+            0
+        }
+        Err(e) => {
+            if opts.json {
+                println!(
+                    "{{\"ok\":false,\"action\":\"rename\",\"error\":\"{}\"}}",
+                    escape_json(&e)
+                );
+            } else {
+                eprintln!("rename refused: {}", e);
+            }
+            1
+        }
+    }
+}
+
+/// Agent pre-commit gate: fmt --check + lint + check per file, one exit code.
+fn cmd_verify(opts: &CliOpts) -> i32 {
+    let target_label = opts.path.clone().unwrap_or_else(|| ".".to_string());
+    let target = PathBuf::from(&target_label);
+    let files = find_ail_files(&target);
+    // (stage, file, code, message)
+    let mut issues: Vec<(&'static str, String, String, String)> = Vec::new();
+    for f in &files {
+        let label = f.to_string_lossy().to_string();
+        let src = match fs::read_to_string(f) {
+            Ok(s) => s,
+            Err(e) => {
+                issues.push(("check", label, "E0001".to_string(), e.to_string()));
+                continue;
+            }
+        };
+        if ailc_tools::format_source(&src) != src {
+            issues.push((
+                "fmt",
+                label.clone(),
+                "FMT".to_string(),
+                "File is not canonically formatted (run `ailc-rs fmt`)".to_string(),
+            ));
+        }
+        match ailc_tools::lint_source(&src) {
+            Ok(diags) => {
+                for d in diags {
+                    issues.push((
+                        "lint",
+                        label.clone(),
+                        d.code.to_string(),
+                        format!("{}:{} {}", d.line, d.col, d.msg),
+                    ));
+                }
+            }
+            Err(e) => issues.push(("lint", label.clone(), "E0002".to_string(), e)),
+        }
+        let mut search_paths = opts.search_paths.clone();
+        if let Some(proj_dir) = ailc_pkg::find_project_root(f) {
+            if let Ok(ws) = ailc_pkg::load_workspace(&proj_dir, opts.locked) {
+                for sp in ws.search_paths {
+                    if !search_paths.contains(&sp) {
+                        search_paths.push(sp);
+                    }
+                }
+            }
+        }
+        let load_opts = ailc_hir::HirLoadOptions {
+            search_paths,
+            stdlib_dir: None,
+            repo_root: None,
+        };
+        // Suppress per-file honesty warnings on stderr during verify by
+        // checking directly instead of run_frontend_checks.
+        let check_diags: Vec<ailc_parser::Diag> =
+            match ailc_hir::load_and_lower(f, &load_opts) {
+                Ok(hir) => {
+                    let mut diags = ailc_parser::check_symbols_and_arity(&hir.merged);
+                    for d in ailc_typeck::check_program(&hir.merged).diags {
+                        if !diags
+                            .iter()
+                            .any(|x| x.code == d.code && x.line == d.line && x.col == d.col)
+                        {
+                            diags.push(d);
+                        }
+                    }
+                    for d in ailc_borrow::check_borrows(&hir.merged) {
+                        if !diags
+                            .iter()
+                            .any(|x| x.code == d.code && x.line == d.line && x.col == d.col)
+                        {
+                            diags.push(d);
+                        }
+                    }
+                    diags
+                }
+                Err(ds) => ds,
+            };
+        for d in check_diags {
+            issues.push((
+                "check",
+                label.clone(),
+                d.code.to_string(),
+                format!("{}:{} {}", d.line, d.col, d.msg),
+            ));
+        }
+    }
+    let ok = issues.is_empty();
+    if opts.json {
+        let stage_json = |stage: &str| {
+            let items: Vec<String> = issues
+                .iter()
+                .filter(|(s, _, _, _)| *s == stage)
+                .map(|(_, file, code, msg)| {
+                    format!(
+                        "{{\"file\":\"{}\",\"c\":\"{}\",\"m\":\"{}\"}}",
+                        escape_json(file),
+                        escape_json(code),
+                        escape_json(msg)
+                    )
+                })
+                .collect();
+            format!(
+                "{{\"ok\":{},\"issues\":[{}]}}",
+                items.is_empty(),
+                items.join(",")
+            )
+        };
+        println!(
+            "{{\"ok\":{},\"files_checked\":{},\"issue_count\":{},\"stages\":{{\"fmt\":{},\"lint\":{},\"check\":{}}}}}",
+            ok,
+            files.len(),
+            issues.len(),
+            stage_json("fmt"),
+            stage_json("lint"),
+            stage_json("check")
+        );
+    } else {
+        for (stage, file, code, msg) in &issues {
+            println!("[{}] {} {}: {}", stage, file, code, msg);
+        }
+        println!(
+            "verify: {} ({} files, {} issue(s))",
+            if ok { "PASS" } else { "FAIL" },
+            files.len(),
+            issues.len()
+        );
+    }
+    if ok {
+        0
+    } else {
+        1
+    }
+}
+
+/// Incremental REPL (Python `ailc/repl.py` parity, plus fn/struct/const/use
+/// declarations persist): each line compiles with prior `let`/decl history
+/// through the native C11 pipeline and runs. Scripted stdin works: the
+/// prompt is printed only on a terminal.
+fn cmd_repl(_opts: &CliOpts) -> i32 {
+    use std::io::{BufRead, IsTerminal, Write};
+    let stdin = std::io::stdin();
+    let interactive = stdin.is_terminal();
+    if interactive {
+        println!("AIL 1.0.0 Interactive REPL (type :help, :quit to exit, :reset to clear state)");
+    }
+    let mut decls: Vec<String> = Vec::new();
+    let mut history: Vec<String> = Vec::new();
+    let mut pending = String::new();
+    let reader = stdin.lock();
+    for line in reader.lines() {
+        let line = match line {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        if interactive {
+            print!("ail> ");
+            let _ = std::io::stdout().flush();
+        }
+        let trimmed = line.trim().to_string();
+        if pending.is_empty() {
+            match trimmed.as_str() {
+                "" => continue,
+                ":quit" | ":q" | "exit" => break,
+                ":reset" => {
+                    decls.clear();
+                    history.clear();
+                    println!("Session reset.");
+                    continue;
+                }
+                ":help" => {
+                    println!("Enter AIL expressions or statements. `let` bindings and fn/struct/enum/trait/const/use declarations persist. :reset clears state, :quit exits.");
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if !pending.is_empty() {
+            pending.push('\n');
+        }
+        pending.push_str(&line);
+        // Wait for balanced braces before evaluating (multi-line input).
+        let opens = pending.matches('{').count();
+        let closes = pending.matches('}').count();
+        if opens > closes {
+            continue;
+        }
+        let stmt = pending.trim().to_string();
+        pending.clear();
+        if stmt.is_empty() {
+            continue;
+        }
+        let is_decl = ["fn ", "pub fn ", "struct ", "pub struct ", "enum ", "trait ", "impl ", "const ", "use ", "extern ", "@"]
+            .iter()
+            .any(|p| stmt.starts_with(p));
+        let is_stmt = is_decl
+            || stmt.starts_with("let ")
+            || stmt.starts_with("if ")
+            || stmt.starts_with("while ")
+            || stmt.starts_with("for ")
+            || stmt.starts_with("loop")
+            || stmt.starts_with("spawn")
+            || stmt.ends_with(';')
+            || stmt.ends_with('}');
+        let mut src = String::new();
+        for d in &decls {
+            src.push_str(d);
+            src.push('\n');
+        }
+        if is_decl {
+            src.push_str(&stmt);
+            src.push_str("\nfn main() -> i64 { return 0; }\n");
+        } else {
+            src.push_str("fn main() -> i64 {\n");
+            for h in &history {
+                src.push_str("    ");
+                src.push_str(h);
+                src.push('\n');
+            }
+            if is_stmt {
+                src.push_str("    ");
+                src.push_str(&stmt);
+                if !stmt.ends_with(';') && !stmt.ends_with('}') {
+                    src.push(';');
+                }
+                src.push('\n');
+            } else {
+                src.push_str(&format!("    println({});\n", stmt));
+            }
+            src.push_str("    return 0;\n}\n");
+        }
+        match repl_eval(&src) {
+            Ok(out) => {
+                if is_decl {
+                    decls.push(stmt.clone());
+                } else if stmt.starts_with("let ") {
+                    history.push(if stmt.ends_with(';') {
+                        stmt.clone()
+                    } else {
+                        format!("{};", stmt)
+                    });
+                }
+                print!("{}", out);
+                let _ = std::io::stdout().flush();
+            }
+            Err(e) => println!("error: {}", e),
+        }
+    }
+    0
+}
+
+/// First variable ident in `main` that is neither a local, parameter,
+/// top-level declaration, nor enum variant. Callees/methods/fields are
+/// checked by the frontend proper and skipped here.
+fn repl_undefined_ident(prog: &ailc_parser::ProgramSummary) -> Option<String> {
+    use ailc_parser::{Expr, Stmt};
+    let mut declared: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for f in prog.functions.iter().chain(prog.extern_fns.iter()) {
+        declared.insert(f.name.clone());
+    }
+    for s in &prog.structs {
+        declared.insert(s.name.clone());
+    }
+    for e in &prog.enums {
+        declared.insert(e.name.clone());
+        for v in &e.variants {
+            declared.insert(v.name.clone());
+        }
+    }
+    for c in &prog.consts {
+        declared.insert(c.name.clone());
+    }
+    fn collect_locals(stmts: &[Stmt], declared: &mut std::collections::HashSet<String>) {
+        for s in stmts {
+            match s {
+                Stmt::Let { name, .. } => {
+                    declared.insert(name.clone());
+                }
+                Stmt::For { var, body, .. } => {
+                    declared.insert(var.clone());
+                    collect_locals(body, declared);
+                }
+                Stmt::If { then_body, else_body, .. } => {
+                    collect_locals(then_body, declared);
+                    collect_locals(else_body, declared);
+                }
+                Stmt::While { body, .. } | Stmt::Loop { body } | Stmt::Spawn { body } => {
+                    collect_locals(body, declared)
+                }
+                _ => {}
+            }
+        }
+    }
+    fn find_undef_expr(
+        e: &Expr,
+        declared: &std::collections::HashSet<String>,
+    ) -> Option<String> {
+        match e {
+            Expr::Ident(n) => {
+                if declared.contains(n) {
+                    None
+                } else {
+                    Some(n.clone())
+                }
+            }
+            Expr::Call { args, .. } => args.iter().find_map(|a| find_undef_expr(a, declared)),
+            Expr::MethodCall { receiver, args, .. } => find_undef_expr(receiver, declared)
+                .or_else(|| args.iter().find_map(|a| find_undef_expr(a, declared))),
+            Expr::Unary { operand, .. } | Expr::Try(operand) => {
+                find_undef_expr(operand, declared)
+            }
+            Expr::Binary { left, right, .. } => {
+                find_undef_expr(left, declared).or_else(|| find_undef_expr(right, declared))
+            }
+            Expr::Field { object, .. } => find_undef_expr(object, declared),
+            Expr::Index { object, index } => find_undef_expr(object, declared)
+                .or_else(|| find_undef_expr(index, declared)),
+            Expr::StructLit { fields, .. } => fields
+                .iter()
+                .find_map(|(_, v)| find_undef_expr(v, declared)),
+            Expr::ArrayLit(es) | Expr::TupleLit(es) => {
+                es.iter().find_map(|x| find_undef_expr(x, declared))
+            }
+            Expr::IfExpr { cond, then_e, else_e } => find_undef_expr(cond, declared)
+                .or_else(|| find_undef_expr(then_e, declared))
+                .or_else(|| find_undef_expr(else_e, declared)),
+            Expr::Match { scrutinee, arm_bodies, .. } => find_undef_expr(scrutinee, declared)
+                .or_else(|| {
+                    arm_bodies
+                        .iter()
+                        .find_map(|b| find_undef_stmts(b, declared))
+                }),
+            Expr::Closure { params, body, .. } => {
+                let mut inner = declared.clone();
+                for p in params {
+                    inner.insert(p.clone());
+                }
+                collect_locals(body, &mut inner);
+                find_undef_stmts(body, &inner)
+            }
+            _ => None,
+        }
+    }
+    fn find_undef_stmts(
+        stmts: &[Stmt],
+        declared: &std::collections::HashSet<String>,
+    ) -> Option<String> {
+        for s in stmts {
+            let found = match s {
+                Stmt::Let { value, .. } => find_undef_expr(value, declared),
+                Stmt::Assign { value, .. } => find_undef_expr(value, declared),
+                Stmt::Return { value, .. } => {
+                    value.as_ref().and_then(|v| find_undef_expr(v, declared))
+                }
+                Stmt::If { cond, then_body, else_body } => find_undef_expr(cond, declared)
+                    .or_else(|| find_undef_stmts(then_body, declared))
+                    .or_else(|| find_undef_stmts(else_body, declared)),
+                Stmt::While { cond, body } => find_undef_expr(cond, declared)
+                    .or_else(|| find_undef_stmts(body, declared)),
+                Stmt::For { start, end, body, .. } => find_undef_expr(start, declared)
+                    .or_else(|| find_undef_expr(end, declared))
+                    .or_else(|| find_undef_stmts(body, declared)),
+                Stmt::Loop { body } | Stmt::Spawn { body } => {
+                    find_undef_stmts(body, declared)
+                }
+                Stmt::Expr(e) => find_undef_expr(e, declared),
+                Stmt::Break | Stmt::Continue => None,
+            };
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
+    }
+    let main = prog.functions.iter().find(|f| f.name == "main")?;
+    collect_locals(&main.body, &mut declared);
+    find_undef_stmts(&main.body, &declared)
+}
+
+fn repl_eval(src: &str) -> Result<String, String> {
+    let stem = unique_tmp_stem("ailc_rs_repl");
+    let tmp_ail = stem.with_extension("ail");
+    let tmp_c = stem.with_extension("c");
+    let tmp_bin = stem.with_extension(if cfg!(windows) { "exe" } else { "out" });
+    let cleanup = |extra: &[&Path]| {
+        let _ = fs::remove_file(&tmp_ail);
+        let _ = fs::remove_file(&tmp_c);
+        let _ = fs::remove_file(&tmp_bin);
+        for p in extra {
+            let _ = fs::remove_file(p);
+        }
+    };
+    fs::write(&tmp_ail, src).map_err(|e| e.to_string())?;
+    let load_opts = ailc_hir::HirLoadOptions {
+        search_paths: Vec::new(),
+        stdlib_dir: None,
+        repo_root: None,
+    };
+    let hir = match ailc_hir::load_and_lower(&tmp_ail, &load_opts) {
+        Ok(h) => h,
+        Err(ds) => {
+            cleanup(&[]);
+            return Err(ds
+                .iter()
+                .map(|d| format!("{} {}:{} {}", d.code, d.line, d.col, d.msg))
+                .collect::<Vec<_>>()
+                .join("; "));
+        }
+    };
+    let mut diags = ailc_parser::check_symbols_and_arity(&hir.merged);
+    diags.extend(ailc_typeck::check_program(&hir.merged).diags);
+    diags.extend(ailc_borrow::check_borrows(&hir.merged));
+    // The frontend does not yet reject undefined *variables* (only
+    // undefined functions), which would surface as a raw C compiler error;
+    // guard the REPL so `:reset` + stale name reports E0202 cleanly.
+    if let Some(name) = repl_undefined_ident(&hir.merged) {
+        cleanup(&[]);
+        return Err(format!("E0202 undefined variable '{}'", name));
+    }
+    if !diags.is_empty() {
+        cleanup(&[]);
+        return Err(diags
+            .iter()
+            .map(|d| format!("{} {}:{} {}", d.code, d.line, d.col, d.msg))
+            .collect::<Vec<_>>()
+            .join("; "));
+    }
+    let cg_opts = ailc_codegen::CodegenOptions {
+        release: false,
+        source_file: "<repl>".to_string(),
+        test_mode: false,
+        bench_mode: false,
+    };
+    let c_code = ailc_codegen::emit_c(&hir.merged, &cg_opts).map_err(|e| {
+        cleanup(&[]);
+        e
+    })?;
+    let runtime_dir = find_runtime_dir(&tmp_ail).ok_or_else(|| {
+        cleanup(&[]);
+        "could not locate AIL runtime/src/ail_runtime.c".to_string()
+    })?;
+    fs::write(&tmp_c, &c_code).map_err(|e| e.to_string())?;
+    if let Err(e) = compile_c_to_binary(&tmp_c, &tmp_bin, &runtime_dir, false) {
+        cleanup(&[]);
+        return Err(e);
+    }
+    let output = Command::new(&tmp_bin).output();
+    cleanup(&[]);
+    match output {
+        Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).to_string()),
+        Ok(o) => Err({
+            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            if err.is_empty() {
+                format!("exit code {}", o.status.code().unwrap_or(1))
+            } else {
+                err
+            }
+        }),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 pub const AIL_VERSION: &str = "1.0.0";
 
 fn main() {
@@ -1152,7 +1938,7 @@ fn main() {
         return;
     }
     if args.len() < 2 {
-        eprintln!("Usage: ailc-rs <init|lock|lex|parse|ast|hir|check|fix|emit-c|build|run|bench|test|fmt|lint|map|mcp|lsp> [options] [file]");
+        eprintln!("Usage: ailc-rs <init|lock|lex|parse|ast|hir|check|fix|emit-c|build|run|bench|test|fmt|lint|explain|index|context|query|refactor|verify|repl|map|mcp|lsp> [options] [file]");
         process::exit(2);
     }
     let mut opts = parse_cli_args(&args);
@@ -1213,6 +1999,13 @@ fn main() {
         "bench" => process::exit(cmd_bench(&opts)),
         "fmt" => process::exit(cmd_fmt(&opts)),
         "lint" => process::exit(cmd_lint(&opts)),
+        "explain" => process::exit(cmd_explain(&opts)),
+        "index" => process::exit(cmd_index(&opts)),
+        "context" => process::exit(cmd_context(&opts)),
+        "query" => process::exit(cmd_query(&opts)),
+        "refactor" => process::exit(cmd_refactor(&opts)),
+        "verify" => process::exit(cmd_verify(&opts)),
+        "repl" => process::exit(cmd_repl(&opts)),
         _ => {}
     }
 
@@ -1280,7 +2073,7 @@ fn main() {
     let path = match resolved_path {
         Some(p) => p,
         None => {
-            eprintln!("Usage: ailc-rs <init|lock|lex|parse|ast|hir|check|fix|emit-c|build|run|bench|test|fmt|lint|map|mcp|lsp> [options] [file]");
+            eprintln!("Usage: ailc-rs <init|lock|lex|parse|ast|hir|check|fix|emit-c|build|run|bench|test|fmt|lint|explain|index|context|query|refactor|verify|repl|map|mcp|lsp> [options] [file]");
             process::exit(2);
         }
     };

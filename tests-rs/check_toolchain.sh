@@ -1,6 +1,8 @@
 #!/bin/sh
-# Toolchain regression tests (v2 Phase 2 slice 1): native `ailc-rs test`
-# (@test/@prop runner), `ailc-rs fmt`, and `ailc-rs lint`.
+# Toolchain regression tests (v2 Phase 2): native `ailc-rs test`
+# (@test/@prop runner), `fmt`, `lint`, `@derive`, `@bench`, auto-fix, and
+# agent-core commands (`explain`/`index`/`context`/`query`/`refactor`/
+# `verify`/`repl` + MCP tools).
 # Usage: sh tests-rs/check_toolchain.sh   (builds ailc-rs first)
 set -u
 cd "$(dirname "$0")/.." || exit 1
@@ -164,6 +166,124 @@ if grep -qU "$(printf '\r')" "$TMP/fix_crlf.ail" && grep -q '// keep me' "$TMP/f
 else
     bad fix_crlf_preserved "CRLF or comments lost"
 fi
+
+# --- agent-core commands (v2 Phase 2 slice 3) ---
+# explain: known, extended (W0601), unknown with suggestion
+out=$("$BIN" explain E0401 2>&1); code=$?
+[ "$code" -eq 0 ] && contains explain_known "$out" "[E0401] Use of Moved Value" || bad explain_known "exit=$code: $out"
+contains explain_fix "$out" "Fix: Clone at the move site"
+out=$("$BIN" explain W0601 --json 2>&1); code=$?
+[ "$code" -eq 0 ] && contains explain_w0601 "$out" '"code":"W0601","title":"spawn Executes Sequentially"' || bad explain_w0601 "exit=$code: $out"
+out=$("$BIN" explain W0003 --json 2>&1)
+contains explain_lint_code "$out" '"code":"W0003"'
+out=$("$BIN" explain E0409 --json 2>&1); code=$?
+[ "$code" -eq 1 ] && contains explain_unknown "$out" '"ok":false,"code":"E0409"' || bad explain_unknown "exit=$code: $out"
+contains explain_suggestion "$out" '"suggestion":"E0401"'
+out=$("$BIN" explain ZZZZ 2>&1); code=$?
+[ "$code" -eq 1 ] && contains explain_unknown_human "$out" "Unknown error code 'ZZZZ'" || bad explain_unknown_human "exit=$code: $out"
+
+# index: multi-file project, call edge, HIR graph
+out=$("$BIN" index tests-rs/fixtures/agentproj --json 2>&1); code=$?
+[ "$code" -eq 0 ] && ok index_exit || bad index_exit "exit=$code: $out"
+contains index_modules "$out" '"f":"main.ail","imp":["util"]'
+contains index_symbol "$out" '"k":"fn","n":"helper","f":"util.ail","l":5,"pub":true,"sig":"fn helper(x:i64)->i64"'
+contains index_call_edge "$out" '"util.ail::helper_plus":["helper"]'
+contains index_main_edge "$out" '"main.ail::main":["helper_plus","println"]'
+contains index_hir "$out" '"hir":{"entry":"tests-rs/fixtures/agentproj/main.ail"'
+out=$("$BIN" index tests-rs/fixtures/agentproj 2>&1); code=$?
+[ "$code" -eq 0 ] && contains index_human "$out" "2 module(s), 4 symbol(s), 3 call edge(s)" || bad index_human "exit=$code: $out"
+
+# query: exact symbol with callers, missing symbol
+out=$("$BIN" query helper tests-rs/fixtures/agentproj --json 2>&1); code=$?
+[ "$code" -eq 0 ] && contains query_found "$out" '"ok":true,"sym":"helper","kind":"fn","def":"util.ail:5"' || bad query_found "exit=$code: $out"
+contains query_callers "$out" '"callers":["util.ail::helper_plus"]'
+out=$("$BIN" query nosuch_symbol tests-rs/fixtures/agentproj --json 2>&1); code=$?
+[ "$code" -eq 1 ] && contains query_missing "$out" '"ok":false,"sym":"nosuch_symbol","err":"not_found"' || bad query_missing "exit=$code: $out"
+
+# context: deterministic (stdout == --out file == second run)
+"$BIN" context tests-rs/fixtures/agentproj > "$TMP/ctx_stdout.md" 2>&1; code=$?
+[ "$code" -eq 0 ] && ok context_exit || bad context_exit "exit=$code"
+"$BIN" context tests-rs/fixtures/agentproj --out "$TMP/ctx_a.md" >/dev/null 2>&1
+"$BIN" context tests-rs/fixtures/agentproj --out "$TMP/ctx_b.md" >/dev/null 2>&1
+if cmp -s "$TMP/ctx_stdout.md" "$TMP/ctx_a.md" && cmp -s "$TMP/ctx_a.md" "$TMP/ctx_b.md"; then
+    ok context_deterministic
+else
+    bad context_deterministic "context output differs between runs"
+fi
+contains context_entry "$(cat "$TMP/ctx_a.md")" '## Entry Points'
+contains context_api "$(cat "$TMP/ctx_a.md")" '`fn helper(x:i64)->i64` (`util.ail:5`)'
+contains context_spec_pointer "$(cat "$TMP/ctx_a.md")" 'AIL_SPEC_MINI.md'
+
+# refactor rename: scope-aware (shadow/field/string/comment untouched)
+cp tests-rs/fixtures/rename.ail "$TMP/rename.ail"
+out=$("$BIN" refactor rename "$TMP/rename.ail" helper assist --json 2>&1); code=$?
+[ "$code" -eq 0 ] && contains rename_ok "$out" '"ok":true,"action":"rename"' || bad rename_ok "exit=$code: $out"
+contains rename_edits "$out" '"edits":[{"l":2,"col":8},{"l":18,"col":13},{"l":19,"col":22}]'
+renamed=$(cat "$TMP/rename.ail")
+contains rename_decl "$renamed" "pub fn assist(x: i64)"
+contains rename_shadow_untouched "$renamed" "let helper = 41;"
+contains rename_field_untouched "$renamed" "Box { helper: 7 }"
+contains rename_string_untouched "$renamed" '"helper in a string stays"'
+contains rename_comment_untouched "$renamed" "// helper mentioned in a comment stays"
+contains rename_fstring "$renamed" 'f"value={assist(1)}"'
+out=$("$BIN" run "$TMP/rename.ail" 2>&1); code=$?
+[ "$code" -eq 0 ] && contains rename_runs "$out" "value=2" || bad rename_runs "exit=$code: $out"
+# collision refused, file unchanged
+out=$("$BIN" refactor rename "$TMP/rename.ail" assist shadowed --json 2>&1); code=$?
+[ "$code" -eq 1 ] && contains rename_collision "$out" "collision: 'shadowed' is already declared" || bad rename_collision "exit=$code: $out"
+contains rename_collision_unchanged "$(cat "$TMP/rename.ail")" "pub fn assist(x: i64)"
+# unknown symbol + dry-run
+out=$("$BIN" refactor rename "$TMP/rename.ail" nosuch other --json 2>&1); code=$?
+[ "$code" -eq 1 ] && contains rename_unknown "$out" "no top-level declaration named 'nosuch'" || bad rename_unknown "exit=$code: $out"
+out=$("$BIN" refactor rename "$TMP/rename.ail" assist helper --dry-run --json 2>&1); code=$?
+[ "$code" -eq 0 ] && contains rename_dry_run "$out" '"dry_run":true' || bad rename_dry_run "exit=$code: $out"
+contains rename_dry_run_unchanged "$(cat "$TMP/rename.ail")" "pub fn assist(x: i64)"
+
+# verify: pass gate, lint-stage failure, fmt-stage failure, check-stage failure
+out=$("$BIN" verify tests-rs/fixtures/agentproj --json 2>&1); code=$?
+[ "$code" -eq 0 ] && contains verify_pass "$out" '"ok":true,"files_checked":2,"issue_count":0' || bad verify_pass "exit=$code: $out"
+contains verify_stages "$out" '"stages":{"fmt":{"ok":true,"issues":[]},"lint":{"ok":true,"issues":[]},"check":{"ok":true,"issues":[]}}'
+out=$("$BIN" verify tests-rs/fixtures/linty.ail --json 2>&1); code=$?
+[ "$code" -eq 1 ] && contains verify_lint_stage "$out" '"lint":{"ok":false' || bad verify_lint_stage "exit=$code: $out"
+contains verify_lint_code "$out" '"c":"W0001"'
+cp tests-rs/fixtures/unformatted.ail "$TMP/verify_fmt.ail"
+out=$("$BIN" verify "$TMP/verify_fmt.ail" --json 2>&1); code=$?
+[ "$code" -eq 1 ] && contains verify_fmt_stage "$out" '"fmt":{"ok":false' || bad verify_fmt_stage "exit=$code: $out"
+printf 'fn main() -> i64 {\n    return missing_fn();\n}\n' > "$TMP/verify_check.ail"
+out=$("$BIN" verify "$TMP/verify_check.ail" --json 2>&1); code=$?
+[ "$code" -eq 1 ] && contains verify_check_stage "$out" '"check":{"ok":false' || bad verify_check_stage "exit=$code: $out"
+contains verify_check_code "$out" '"c":"E0202"'
+out=$("$BIN" verify tests-rs/fixtures/agentproj 2>&1); code=$?
+[ "$code" -eq 0 ] && contains verify_human "$out" "verify: PASS (2 files, 0 issue(s))" || bad verify_human "exit=$code: $out"
+
+# repl: scripted stdin, let persists, fn decl persists, :help/:quit
+out=$(printf 'let x = 40;\nx + 2\nfn double(v: i64) -> i64 { return v * 2; }\ndouble(x)\n:help\n:quit\n' | "$BIN" repl 2>&1); code=$?
+[ "$code" -eq 0 ] && ok repl_exit || bad repl_exit "exit=$code: $out"
+contains repl_expr "$out" "42"
+contains repl_fn_decl "$out" "80"
+contains repl_help "$out" ":reset clears state"
+out=$(printf 'let y = 1;\n:reset\ny\n:quit\n' | "$BIN" repl 2>&1); code=$?
+[ "$code" -eq 0 ] && contains repl_reset "$out" "Session reset." || bad repl_reset "exit=$code: $out"
+contains repl_reset_error "$out" "error: E0202"
+
+# MCP: tools/list has new tools; ail_explain/index/verify/context call ok
+printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
+    '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ail_explain","arguments":{"code":"E0204"}}}' \
+    '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ail_index","arguments":{"path":"tests-rs/fixtures/agentproj"}}}' \
+    '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ail_verify","arguments":{"path":"tests-rs/fixtures/agentproj"}}}' \
+    '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ail_context","arguments":{"path":"tests-rs/fixtures/agentproj"}}}' \
+    | "$BIN" mcp > "$TMP/mcp_out.jsonl" 2>"$TMP/mcp_err.txt"; code=$?
+[ "$code" -eq 0 ] && ok mcp_exit || bad mcp_exit "exit=$code: $(cat "$TMP/mcp_err.txt")"
+mcp_out=$(cat "$TMP/mcp_out.jsonl")
+contains mcp_list_explain "$mcp_out" '"name":"ail_explain"'
+contains mcp_list_index "$mcp_out" '"name":"ail_index"'
+contains mcp_list_verify "$mcp_out" '"name":"ail_verify"'
+contains mcp_list_context "$mcp_out" '"name":"ail_context"'
+contains mcp_explain_result "$mcp_out" 'Non-Exhaustive Match'
+contains mcp_index_result "$mcp_out" 'util.ail::helper_plus'
+contains mcp_verify_result "$mcp_out" '\"ok\":true,\"files_checked\":2'
+contains mcp_context_result "$mcp_out" 'AIL Agent Context'
 
 if [ "$fail" -ne 0 ]; then echo "TOOLCHAIN TESTS FAILED"; exit 1; fi
 echo "ALL TOOLCHAIN TESTS PASSED"

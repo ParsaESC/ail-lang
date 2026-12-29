@@ -1,0 +1,11 @@
+pub struct Counter {
+    value: i64,
+}
+
+pub fn helper(x: i64) -> i64 {
+    return x * 2;
+}
+
+pub fn helper_plus(x: i64) -> i64 {
+    return helper(x) + 1;
+}
