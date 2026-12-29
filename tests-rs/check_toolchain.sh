@@ -32,7 +32,14 @@ CC_BIN=${AIL_CC:-}
 [ -n "$CC_BIN" ] || CC_BIN=$(command -v cc || command -v gcc || true)
 
 ok() { echo "ok   $1"; }
-bad() { echo "FAIL $1: $2"; fail=1; }
+bad() {
+    echo "FAIL $1: $2"; fail=1
+    # Surface failures as check annotations so they are readable via API.
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then
+        _msg=$(printf '%s' "$2" | tr '\n' ' ' | cut -c1-400)
+        echo "::error title=toolchain::$1: $_msg"
+    fi
+}
 # contains <name> <haystack> <needle>
 contains() {
     case "$2" in

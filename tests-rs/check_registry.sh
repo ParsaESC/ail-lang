@@ -19,7 +19,10 @@ sha256_of() {
     fi
 }
 ok() { echo "ok   $1"; }
-bad() { echo "FAIL $1"; FAIL=1; }
+bad() {
+    echo "FAIL $1"; FAIL=1
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then echo "::error title=registry::$1"; fi
+}
 
 # --- a library package, published dry-run, served from a fake registry ---
 mkdir -p "$TMP/mathlib/src"
