@@ -63,15 +63,39 @@ fn is_builtin_owned_type(ty: &str) -> bool {
 
 fn strip_ref(ty: &str) -> (bool, bool, &str) {
     let t = ty.trim();
-    if let Some(rest) = t.strip_prefix("&mut ") {
-        (true, true, rest.trim())
-    } else if let Some(rest) = t.strip_prefix("&mut") {
-        (true, true, rest.trim())
-    } else if let Some(rest) = t.strip_prefix('&') {
-        (true, false, rest.trim())
-    } else {
-        (false, false, t)
+    if let Some(rest) = t.strip_prefix('&') {
+        let mut rest = rest.trim();
+        // Lifetime `&'a T` / `&'a mut T` (erased in C).
+        if let Some(lt) = rest.strip_prefix('\'') {
+            let end = lt
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(lt.len());
+            rest = lt[end..].trim();
+        }
+        if let Some(r) = rest.strip_prefix("mut ") {
+            return (true, true, r.trim());
+        }
+        if let Some(r) = rest.strip_prefix("mut") {
+            let r = r.trim();
+            if !r.is_empty() {
+                return (true, true, r);
+            }
+        }
+        return (true, false, rest);
     }
+    (false, false, t)
+}
+
+/// Trait name of a `dyn Trait` type (refs stripped), if any.
+fn dyn_trait_of(ty: &str) -> Option<String> {
+    let (_, _, inner) = strip_ref(ty);
+    inner
+        .strip_prefix("dyn ")
+        .map(|r| r.trim().split('<').next().unwrap_or(r).trim().to_string())
+}
+
+fn dyn_c_name(trait_name: &str) -> String {
+    format!("__ail_dyn_{}", sanitize_ident(trait_name))
 }
 
 /// Address-of for a lowered (C expr, AIL type) pair: references pass
@@ -512,6 +536,10 @@ struct Codegen<'a> {
     tuple_tys: Vec<String>,
     // Named fns used as closure values: trampoline wrappers needed
     trampolines: Vec<String>,
+    // dyn Trait objects (Phase 3 slice 4): traits needing typedefs and
+    // (trait, concrete) pairs needing vtable + box constructor.
+    dyn_traits: Vec<String>,
+    dyn_boxes: Vec<(String, String)>,
     // Spawn helper fns (env struct + body), like closures
     spawn_helpers: Vec<ClosureInfo>,
     next_spawn_id: usize,
@@ -596,6 +624,8 @@ impl<'a> Codegen<'a> {
             fn_handle_sigs: Vec::new(),
             tuple_tys: Vec::new(),
             trampolines: Vec::new(),
+            dyn_traits: Vec::new(),
+            dyn_boxes: Vec::new(),
             spawn_helpers: Vec::new(),
             next_spawn_id: 1,
             cur_task_group: None,
@@ -661,6 +691,12 @@ impl<'a> Codegen<'a> {
                 format!("const {}*", base_c)
             };
         }
+        if let Some(tname) = dyn_trait_of(inner) {
+            if !self.dyn_traits.contains(&tname) {
+                self.dyn_traits.push(tname.clone());
+            }
+            return dyn_c_name(&tname);
+        }
         if let Some((params, ret)) = parse_fn_ty(inner) {
             // Canonicalize spacing so `fn(i64)->i64` and `fn(i64) -> i64`
             // are the same handle type.
@@ -720,6 +756,12 @@ impl<'a> Codegen<'a> {
 
     fn ensure_type_registered_inner(&mut self, inner: &str) {
         if inner.starts_with("*mut") || inner.starts_with("*const") {
+            return;
+        }
+        if let Some(tname) = dyn_trait_of(inner) {
+            if !self.dyn_traits.contains(&tname) {
+                self.dyn_traits.push(tname);
+            }
             return;
         }
         if is_primitive_type(inner) || is_builtin_owned_type(inner) {
@@ -906,6 +948,10 @@ impl<'a> Codegen<'a> {
             // Escaping closure handle owns its heap env (slice 3).
             return true;
         }
+        if dyn_trait_of(inner).is_some() {
+            // Trait object owns its heap box (slice 4).
+            return true;
+        }
         if is_primitive_type(inner) {
             return false;
         }
@@ -951,6 +997,10 @@ impl<'a> Codegen<'a> {
             // params are excluded in emit_function (caller keeps ownership).
             "MutexI64" => Some(format!("ail_mutex_i64_free(*({}));", ptr_expr)),
             "ChannelI64" => Some(format!("ail_channel_i64_free(*({}));", ptr_expr)),
+            t if dyn_trait_of(t).is_some() => Some(format!(
+                "if (({0})->vt && ({0})->data) {{ ({0})->vt->__drop(({0})->data); ({0})->data = NULL; }}",
+                ptr_expr
+            )),
             t if is_generic_coll(t) => {
                 Some(format!("__ail_coll_{}_drop({});", mangle_type_name(t), ptr_expr))
             }
@@ -1007,6 +1057,12 @@ impl<'a> Codegen<'a> {
             return Ok(format!(
                 "__ail_coll_{}_clone({})",
                 mangle_type_name(&inner),
+                ptr
+            ));
+        }
+        if dyn_trait_of(&inner).is_some() {
+            return Ok(format!(
+                "(ail_panic(\"dyn Trait values are not Clone\"), (*({})))",
                 ptr
             ));
         }
@@ -1067,6 +1123,10 @@ impl<'a> Codegen<'a> {
             "str" => return format!("ail_str_eq(*({}), *({}))", a, b),
             "String" => return format!("ail_string_eq({}, {})", a, b),
             _ => {}
+        }
+        if dyn_trait_of(&inner).is_some() {
+            // Trait-object identity: same box.
+            return format!("(({0})->data == ({1})->data)", a, b);
         }
         if parse_fn_ty(&inner).is_some() {
             // Handle identity: same code + same env.
@@ -1843,6 +1903,39 @@ impl<'a> Codegen<'a> {
             out.push('\n');
         }
 
+        // dyn Trait handle + vtable typedefs (Phase 3 slice 4), early
+        // so struct fields and Vec<dyn Trait> see complete types.
+        {
+            let mut dyn_names = self.dyn_traits.clone();
+            dyn_names.sort();
+            dyn_names.dedup();
+            for tname in &dyn_names {
+                let td = self.prog.traits.iter().find(|t| &t.name == tname).cloned();
+                let Some(td) = td else { continue };
+                out.push_str(&format!("typedef struct {}_vt {{\n", dyn_c_name(tname)));
+                for m in &td.methods {
+                    let ret_c = self.c_type(&m.return_type);
+                    let mut ps = vec!["void*".to_string()];
+                    for (_, pt) in m.param_types.iter().skip(1) {
+                        ps.push(self.c_type(pt));
+                    }
+                    out.push_str(&format!(
+                        "    {} (*{})({});\n",
+                        ret_c,
+                        c_var_name(&m.name),
+                        ps.join(", ")
+                    ));
+                }
+                out.push_str("    void (*__drop)(void*);\n");
+                out.push_str(&format!("}} {}_vt;\n", dyn_c_name(tname)));
+                out.push_str(&format!(
+                    "typedef struct {{ void* data; const {}_vt* vt; }} {};\n\n",
+                    dyn_c_name(tname),
+                    dyn_c_name(tname)
+                ));
+            }
+        }
+
         // Fat closure handles (Phase 3 slice 3): fn + heap env + env
         // drop (NULL for named-fn trampolines). Emitted before the
         // topo-sorted types so fn-typed fields/elements are complete;
@@ -2101,6 +2194,137 @@ impl<'a> Codegen<'a> {
         out.push_str(&coll_defs);
         let clone_eq_defs = self.emit_clone_eq_defs()?;
         out.push_str(&clone_eq_defs);
+
+        // dyn Trait vtables + box constructors (Phase 3 slice 4).
+        {
+            let boxes = self.dyn_boxes.clone();
+            for (tname, concrete) in &boxes {
+                let td = self
+                    .prog
+                    .traits
+                    .iter()
+                    .find(|t| &t.name == tname)
+                    .cloned()
+                    .ok_or_else(|| format!("E0202: unknown trait {} in dyn {}", tname, tname))?;
+                let cct = self.c_type(concrete);
+                let mangled = mangle_type_name(concrete);
+                let mut vt_fields: Vec<String> = Vec::new();
+                for m in &td.methods {
+                    let has_method = self
+                        .method_defs
+                        .contains_key(&(concrete.clone(), m.name.clone()));
+                    if !has_method {
+                        return Err(format!(
+                            "E0205: dyn {} needs an explicit impl of {} for {} (default trait methods are not dyn-dispatched yet)",
+                            tname, m.name, concrete
+                        ));
+                    }
+                    let wname = format!(
+                        "__ail_vt_{}_{}_{}",
+                        sanitize_ident(tname),
+                        mangled,
+                        c_var_name(&m.name)
+                    );
+                    let ret_c = self.c_type(&m.return_type);
+                    let mut ps = vec!["void* __self".to_string()];
+                    let mut acs: Vec<String> = Vec::new();
+                    for (i, (_pn, pt)) in m.param_types.iter().enumerate().skip(1) {
+                        let an = format!("__a{}", i);
+                        ps.push(format!("{} {}", self.c_type(pt), an));
+                        acs.push(an);
+                    }
+                    let self_kind = match m.param_types.first() {
+                        Some((pn, pt)) if pn == "self" && pt.starts_with("&mut") => "mut",
+                        Some((pn, pt)) if pn == "self" && pt.starts_with('&') => "ref",
+                        _ => "value",
+                    };
+                    let call_args = if acs.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", {}", acs.join(", "))
+                    };
+                    let ret_prefix = if m.return_type.trim() == "void" {
+                        ""
+                    } else {
+                        "return "
+                    };
+                    out.push_str(&format!(
+                        "static {} {}({}) {{\n",
+                        ret_c,
+                        wname,
+                        ps.join(", ")
+                    ));
+                    match self_kind {
+                        "ref" => out.push_str(&format!(
+                            "    {}__ail_fn_{}__{}((const {}*)__self{});\n",
+                            ret_prefix,
+                            sanitize_ident(concrete),
+                            c_var_name(&m.name),
+                            cct,
+                            call_args
+                        )),
+                        "mut" => out.push_str(&format!(
+                            "    {}__ail_fn_{}__{}(({}*)__self{});\n",
+                            ret_prefix,
+                            sanitize_ident(concrete),
+                            c_var_name(&m.name),
+                            cct,
+                            call_args
+                        )),
+                        _ => {
+                            out.push_str(&format!(
+                                "    {} __v = *({}*)__self;\n    free(__self);\n",
+                                cct, cct
+                            ));
+                            out.push_str(&format!(
+                                "    {}__ail_fn_{}__{}(__v{});\n",
+                                ret_prefix,
+                                sanitize_ident(concrete),
+                                c_var_name(&m.name),
+                                call_args
+                            ));
+                        }
+                    }
+                    out.push_str("}\n");
+                    vt_fields.push(wname);
+                }
+                let drop_name = format!(
+                    "__ail_vt_{}_{}___drop",
+                    sanitize_ident(tname),
+                    mangled
+                );
+                out.push_str(&format!(
+                    "static void {}(void* __p) {{ if (!__p) return; ",
+                    drop_name
+                ));
+                if let Some(dc) = self.drop_call_for_type(concrete, &format!("({}*)__p", cct)) {
+                    out.push_str(&dc);
+                    out.push_str(" ");
+                }
+                out.push_str("free(__p); }\n");
+                vt_fields.push(drop_name);
+                out.push_str(&format!(
+                    "static const {}_vt __ail_vt_{}_{} = {{ {} }};\n",
+                    dyn_c_name(tname),
+                    sanitize_ident(tname),
+                    mangled,
+                    vt_fields.join(", ")
+                ));
+                out.push_str(&format!(
+                    "static {} __ail_box_{}_{}({} __v) {{ {}* __p = ({}*)malloc(sizeof({})); *__p = __v; {} __h; __h.data = __p; __h.vt = &__ail_vt_{}_{}; return __h; }}\n\n",
+                    dyn_c_name(tname),
+                    sanitize_ident(tname),
+                    mangled,
+                    cct,
+                    cct,
+                    cct,
+                    cct,
+                    dyn_c_name(tname),
+                    sanitize_ident(tname),
+                    mangled
+                ));
+            }
+        }
 
         // Top-level constants
         for c in &self.prog.consts.clone() {
@@ -3980,7 +4204,56 @@ impl<'a> Codegen<'a> {
         Ok((tmp, sig))
     }
 
+    /// Expression emission with `dyn Trait` coercion at expected-type
+    /// positions (let annotation, field, push/insert, arg, return,
+    /// Option payload): a concrete impl value moves into a heap box.
     fn emit_expr(&mut self, expr: &Expr, expected_ty: Option<&str>) -> Result<(String, String), String> {
+        if let Some(exp) = expected_ty {
+            if let Some(tname) = dyn_trait_of(exp) {
+                // Branching exprs coerce per-branch via expected_ty.
+                if matches!(expr, Expr::IfExpr { .. } | Expr::Match { .. }) {
+                    return self.emit_expr_inner(expr, expected_ty);
+                }
+                let (c, ty) = self.emit_expr_inner(expr, None)?;
+                if dyn_trait_of(&ty).as_deref() == Some(tname.as_str()) {
+                    return Ok((c, format!("dyn {}", tname)));
+                }
+                let concrete = strip_ref(&ty).2.to_string();
+                let base = split_generic(&concrete)
+                    .map(|(b, _)| b)
+                    .unwrap_or_else(|| concrete.clone());
+                let has_impl = self.prog.impls.iter().any(|imp| {
+                    imp.trait_name.as_deref() == Some(tname.as_str()) && imp.target == base
+                });
+                if !has_impl {
+                    return Err(format!(
+                        "E0201: {} does not impl {} for dyn {} coercion",
+                        concrete, tname, tname
+                    ));
+                }
+                self.ensure_type_registered(&concrete);
+                let pair = (tname.clone(), concrete.clone());
+                if !self.dyn_boxes.contains(&pair) {
+                    self.dyn_boxes.push(pair);
+                }
+                if !self.dyn_traits.contains(&tname) {
+                    self.dyn_traits.push(tname.clone());
+                }
+                self.consume_owned(expr, &c, &ty);
+                let boxed = format!(
+                    "__ail_box_{}_{}({})",
+                    sanitize_ident(&tname),
+                    mangle_type_name(&concrete),
+                    c
+                );
+                let tmp = self.register_owned_tmp(&format!("dyn {}", tname), boxed);
+                return Ok((tmp, format!("dyn {}", tname)));
+            }
+        }
+        self.emit_expr_inner(expr, expected_ty)
+    }
+
+    fn emit_expr_inner(&mut self, expr: &Expr, expected_ty: Option<&str>) -> Result<(String, String), String> {
         match expr {
             Expr::Int(s) => {
                 let ty = match expected_ty {
@@ -5646,6 +5919,86 @@ impl<'a> Codegen<'a> {
         let (rc, rty) = self.emit_expr(receiver, None)?;
         let (is_ref, _, inner) = strip_ref(&rty);
         let rptr = if is_ref { rc.clone() } else { format!("&{}", rc) };
+
+        // dyn Trait dispatch through the vtable (Phase 3 slice 4).
+        if let Some(tname) = dyn_trait_of(inner) {
+            let td = self
+                .prog
+                .traits
+                .iter()
+                .find(|t| t.name == tname)
+                .cloned()
+                .ok_or_else(|| format!("E0202: unknown trait {} in dyn {}", tname, tname))?;
+            let m = td
+                .methods
+                .iter()
+                .find(|m| m.name == method)
+                .cloned()
+                .ok_or_else(|| format!("E0202: unknown method {} on dyn {}", method, tname))?;
+            // Hoist the handle so receiver exprs evaluate once.
+            let pad = self.pad();
+            let handle = self.fresh_tmp("dyn");
+            let hct = self.c_type(&format!("dyn {}", tname));
+            if is_ref {
+                self.stmts_buf
+                    .push(format!("{}{} {} = *({});\n", pad, hct, handle, rc));
+            } else {
+                self.stmts_buf
+                    .push(format!("{}{} {} = {};\n", pad, hct, handle, rc));
+            }
+            let self_kind = match m.param_types.first() {
+                Some((pn, pt)) if pn == "self" && pt.starts_with("&mut") => "mut",
+                Some((pn, pt)) if pn == "self" && pt.starts_with('&') => "ref",
+                Some((pn, _)) if pn == "self" => "value",
+                _ => "none",
+            };
+            if self_kind == "value" {
+                // Consuming dispatch: null the source handle so its
+                // scope-exit drop is a no-op (box freed by wrapper).
+                if let Expr::Ident(rname) = receiver {
+                    if !is_ref {
+                        let cv = self
+                            .var_c_names
+                            .get(rname)
+                            .cloned()
+                            .unwrap_or_else(|| rc.clone());
+                        self.stmts_buf.push(format!("{}{}.data = NULL;\n", pad, cv));
+                        self.mark_moved_if_ident(receiver, true);
+                    }
+                }
+            }
+            let mut acs = vec![format!("{}.data", handle)];
+            for (i, a) in args.iter().enumerate() {
+                let pt = m.param_types.get(i + 1).map(|(_, t)| t.clone());
+                let (ac, aty) = self.emit_expr(a, pt.as_deref())?;
+                let final_ac = if let Some(ref pty) = pt {
+                    let (p_ref, _, _) = strip_ref(pty);
+                    let (a_ref, _, _) = strip_ref(&aty);
+                    if p_ref && !a_ref {
+                        format!("(&({}))", ac)
+                    } else {
+                        if !p_ref && self.is_owned_type(pty) {
+                            self.consume_owned(a, &ac, pty);
+                        }
+                        ac
+                    }
+                } else {
+                    ac
+                };
+                acs.push(final_ac);
+            }
+            let ret_ty = if m.return_type.trim().is_empty() {
+                "void".to_string()
+            } else {
+                m.return_type.clone()
+            };
+            let call = format!("{}.vt->{}({})", handle, c_var_name(method), acs.join(", "));
+            if self.is_owned_type(&ret_ty) {
+                let tmp = self.register_owned_tmp(&ret_ty, call);
+                return Ok((tmp, ret_ty));
+            }
+            return Ok((call, ret_ty));
+        }
 
         // Fn-typed struct field call: h.on_event(x), p.run(x).
         if let Some(fty) = self.lookup_field_type(inner, method) {

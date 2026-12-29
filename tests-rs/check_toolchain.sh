@@ -567,5 +567,48 @@ if command -v gcc >/dev/null 2>&1; then
     fi
 fi
 
+
+# Phase 3 slice 4: dyn Trait + lifetimes-lite (fixtures, negatives, ASan)
+out=$("$BIN" run tests-rs/fixtures/dyn_trait.ail 2>&1); code=$?
+expected='25
+rect
+9
+27
+12
+1
+2
+6
+60'
+[ "$code" -eq 0 ] && [ "$out" = "$expected" ] && ok dyn_trait_fixture_output || bad dyn_trait_fixture_output "exit=$code got: $out"
+out=$("$BIN" run tests-rs/fixtures/lifetimes.ail 2>&1); code=$?
+expected='8
+7
+3'
+[ "$code" -eq 0 ] && [ "$out" = "$expected" ] && ok lifetimes_fixture_output || bad lifetimes_fixture_output "exit=$code got: $out"
+printf 'trait Bad { fn dup(self) -> Self; }\nstruct S { x: i64 }\nimpl Bad for S { fn dup(self) -> Self { return S { x: self.x }; } }\nfn main() { let b: dyn Bad = S { x: 1 }; println(1); }\n' > "$TMP/dyn_self_ret.ail"
+out=$("$BIN" check --compact-json "$TMP/dyn_self_ret.ail" 2>&1); code=$?
+[ "$code" -eq 1 ] && contains dyn_self_return_rejected "$out" '"c":"E0205"' || bad dyn_self_return_rejected "exit=$code: $out"
+printf 'trait Bad { fn go<T>(&self, x: T) -> i64; }\nstruct S { x: i64 }\nimpl Bad for S { fn go<T>(&self, x: T) -> i64 { return self.x; } }\nfn main() { let b: dyn Bad = S { x: 1 }; println(b.go(2)); }\n' > "$TMP/dyn_generic.ail"
+out=$("$BIN" check --compact-json "$TMP/dyn_generic.ail" 2>&1); code=$?
+[ "$code" -eq 1 ] && contains dyn_generic_method_rejected "$out" '"c":"E0205"' || bad dyn_generic_method_rejected "exit=$code: $out"
+printf 'fn dangling() -> &i64 { let x = 5; return &x; }\nfn main() { println(*dangling()); }\n' > "$TMP/lt_dangling.ail"
+out=$("$BIN" check --compact-json "$TMP/lt_dangling.ail" 2>&1); code=$?
+[ "$code" -eq 1 ] && contains lifetime_dangling_rejected "$out" '"c":"E0402"' || bad lifetime_dangling_rejected "exit=$code: $out"
+printf "fn bad<'a>(a: &'a i64, b: &i64) -> &'a i64 { return b; }\nfn main() { let x = 1; println(*bad(&x, &x)); }\n" > "$TMP/lt_untied.ail"
+out=$("$BIN" check --compact-json "$TMP/lt_untied.ail" 2>&1); code=$?
+[ "$code" -eq 1 ] && contains lifetime_untied_rejected "$out" '"c":"E0402"' || bad lifetime_untied_rejected "exit=$code: $out"
+if command -v gcc >/dev/null 2>&1; then
+    "$BIN" emit-c tests-rs/fixtures/dyn_trait.ail -o "$TMP/dyn_trait.c" >/dev/null 2>&1
+    if gcc -std=c11 -Wall -Wextra -Werror -Wno-unknown-pragmas -O1 -g \
+        -fsanitize=address,undefined -Iruntime/include \
+        "$TMP/dyn_trait.c" runtime/src/ail_runtime.c \
+        -o "$TMP/dyn_trait_asan" -lm -lpthread 2>"$TMP/dyn_trait_cc.log"; then
+        out=$(ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 "$TMP/dyn_trait_asan" 2>&1); code=$?
+        [ "$code" -eq 0 ] && ok dyn_trait_asan_clean || bad dyn_trait_asan_clean "exit=$code: $out"
+    else
+        bad dyn_trait_asan_build "$(cat "$TMP/dyn_trait_cc.log")"
+    fi
+fi
+
 if [ "$fail" -ne 0 ]; then echo "TOOLCHAIN TESTS FAILED"; exit 1; fi
 echo "ALL TOOLCHAIN TESTS PASSED"

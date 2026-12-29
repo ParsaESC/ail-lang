@@ -28,6 +28,11 @@ struct VarInfo {
     is_once: bool,
     once_called: bool,
     moved: bool,
+    // Lifetime annotation on a reference binding (`&'a T`), if any.
+    lifetime: Option<String>,
+    // For `let r = &x`: the borrowed local (dangling-return check).
+    borrow_origin: Option<String>,
+    is_param: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -49,6 +54,10 @@ fn strip_ref_prefix(raw: &str) -> (&str, bool, bool) {
         } else if let Some(r) = s.strip_prefix('&') {
             is_ref = true;
             s = r.trim();
+            if let Some(lt) = s.strip_prefix('\'') {
+                let end = lt.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(lt.len());
+                s = lt[end..].trim();
+            }
         } else if let Some(r) = s.strip_prefix("mut ") {
             is_mut_ref = true;
             s = r.trim();
@@ -66,14 +75,37 @@ fn strip_ref_prefix(raw: &str) -> (&str, bool, bool) {
     if s.starts_with("fn(") || s.starts_with("fn (") {
         return ("fn", is_ref, is_mut_ref);
     }
+    if s.starts_with("dyn ") {
+        return ("dyn", is_ref, is_mut_ref);
+    }
     let base = s.split('<').next().unwrap_or(s).trim();
     (base, is_ref, is_mut_ref)
+}
+
+/// Lifetime name in `&'a T` / `&'a mut T`, if present.
+fn lifetime_of(raw: &str) -> Option<String> {
+    let t = raw.trim().strip_prefix('&')?.trim();
+    let lt = t.strip_prefix('\'')?;
+    let end = lt.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(lt.len());
+    if end == 0 { None } else { Some(format!("'{}", &lt[..end])) }
+}
+
+/// Root identifier of a place expression (`a`, `a.b`, `a[i]`, `a.m()`).
+fn root_ident(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Ident(n) => Some(n.clone()),
+        Expr::Field { object, .. } => root_ident(object),
+        Expr::Index { object, .. } => root_ident(object),
+        Expr::MethodCall { receiver, .. } => root_ident(receiver),
+        Expr::Unary { operand, .. } => root_ident(operand),
+        _ => None,
+    }
 }
 
 fn is_builtin_non_copy(base: &str) -> bool {
     matches!(
         base,
-        "VecI64" | "VecF64" | "VecStr" | "MapI64" | "Vec" | "HashMap" | "String" | "Tensor" | "Arena" | "fn"
+        "VecI64" | "VecF64" | "VecStr" | "MapI64" | "Vec" | "HashMap" | "String" | "Tensor" | "Arena" | "fn" | "dyn"
     )
 }
 
@@ -81,7 +113,7 @@ fn is_builtin_non_send(base: &str) -> bool {
     // Mutex and Channel are Send/Sync; raw heap collections, String, Tensor, Arena, Tape are non-Send.
     matches!(
         base,
-        "VecI64" | "VecF64" | "VecStr" | "MapI64" | "Vec" | "HashMap" | "String" | "Tensor" | "Arena" | "Tape" | "fn"
+        "VecI64" | "VecF64" | "VecStr" | "MapI64" | "Vec" | "HashMap" | "String" | "Tensor" | "Arena" | "Tape" | "fn" | "dyn"
     )
 }
 
@@ -709,13 +741,17 @@ struct BorrowChecker {
     loop_scope_depths: Vec<usize>,
     spawn_scope_depths: Vec<usize>,
     closure_scope_depths: Vec<usize>,
+    // (trait, method) -> self kind: "ref" | "mut" | "value"
+    trait_self_kinds: HashMap<(String, String), String>,
+    cur_ret_ty: String,
+    cur_params: Vec<(String, String)>,
     diags: Vec<Diag>,
 }
 
 impl BorrowChecker {
     fn new(prog: &ProgramSummary) -> Self {
         let mut non_copy_types: HashSet<String> = [
-            "VecI64", "VecF64", "VecStr", "MapI64", "Vec", "HashMap", "String", "Tensor", "Arena", "fn",
+            "VecI64", "VecF64", "VecStr", "MapI64", "Vec", "HashMap", "String", "Tensor", "Arena", "fn", "dyn",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -781,6 +817,23 @@ impl BorrowChecker {
             loop_scope_depths: Vec::new(),
             spawn_scope_depths: Vec::new(),
             closure_scope_depths: Vec::new(),
+            trait_self_kinds: {
+                let mut m = HashMap::new();
+                for td in &prog.traits {
+                    for meth in &td.methods {
+                        let kind = match meth.param_types.first() {
+                            Some((pn, pt)) if pn == "self" && pt.starts_with("&mut") => "mut",
+                            Some((pn, pt)) if pn == "self" && pt.starts_with('&') => "ref",
+                            Some((pn, _)) if pn == "self" => "value",
+                            _ => "none",
+                        };
+                        m.insert((td.name.clone(), meth.name.clone()), kind.to_string());
+                    }
+                }
+                m
+            },
+            cur_ret_ty: String::new(),
+            cur_params: Vec::new(),
             diags: Vec::new(),
         }
     }
@@ -804,8 +857,10 @@ impl BorrowChecker {
     }
 
     fn def_var(&mut self, name: &str, ty_name: String, is_mut: bool, is_ref_type: bool) {
-        let is_non_copy = !is_ref_type && self.non_copy_types.contains(&ty_name);
-        let is_non_send = !is_ref_type && self.non_send_types.contains(&ty_name);
+        let is_non_copy = !is_ref_type
+            && (self.non_copy_types.contains(&ty_name) || ty_name.starts_with("dyn "));
+        let is_non_send = !is_ref_type
+            && (self.non_send_types.contains(&ty_name) || ty_name.starts_with("dyn "));
         if let Some(top) = self.scopes.last_mut() {
             top.insert(
                 name.to_string(),
@@ -818,6 +873,9 @@ impl BorrowChecker {
                     is_once: false,
                     once_called: false,
                     moved: false,
+                    lifetime: None,
+                    borrow_origin: None,
+                    is_param: false,
                 },
             );
         }
@@ -896,6 +954,13 @@ impl BorrowChecker {
                 if op == "&" || op == "&mut" {
                     if let Expr::Ident(ref name) = operand.as_ref() {
                         self.check_ident_use(name, line, col);
+                        // &mut x while x is borrowed (e.g. by a
+                        // borrowed-view struct) conflicts.
+                        if op == "&mut" && active_borrows.iter().any(|b| b.target == *name) {
+                            self.err("E0402", line, col,
+                                format!("cannot mut-borrow {} while borrowed", name),
+                                "end borrow before mutation");
+                        }
                         return;
                     }
                 }
@@ -1000,6 +1065,25 @@ impl BorrowChecker {
                     }
                     if method == "free" {
                         self.move_var_if_non_copy(rname, line, col);
+                    }
+                    // dyn Trait dispatch: value-self consumes the box,
+                    // &mut-self needs a mut binding.
+                    if let Some(depth) = self.find_var_depth(rname) {
+                        let info = self.scopes[depth][rname].clone();
+                        if let Some(tname) = info.ty_name.strip_prefix("dyn ") {
+                            let kind = self
+                                .trait_self_kinds
+                                .get(&(tname.trim().to_string(), method.clone()))
+                                .cloned()
+                                .unwrap_or_default();
+                            if kind == "value" {
+                                self.move_var_if_non_copy(rname, line, col);
+                            } else if kind == "mut" && !info.is_mut {
+                                self.err("E0403", line, col,
+                                    format!("cannot call .{}() (&mut self) on immutable {}", method, rname),
+                                    &format!("declare let mut {}", rname));
+                            }
+                        }
                     }
                 } else {
                     self.check_expr(receiver, line, col, active_borrows);
@@ -1161,6 +1245,143 @@ impl BorrowChecker {
         }
     }
 
+    /// Lifetimes-lite (Phase 3 slice 4): a reference return must be
+    /// tied to an input. `-> &'a T` may only return a place rooted at
+    /// a param annotated `&'a ...` (or a local bound to one); plain
+    /// `-> &T` may not return `&local` or a local bound to one.
+    /// Struct returns containing `&local` fields are likewise rejected.
+    fn check_return_lifetime(&mut self, e: &Expr, line: usize, col: usize) {
+        // If/match branches each return.
+        match e {
+            Expr::IfExpr { then_e, else_e, .. } => {
+                self.check_return_lifetime(then_e, line, col);
+                self.check_return_lifetime(else_e, line, col);
+                return;
+            }
+            Expr::Match { arm_bodies, .. } => {
+                for ab in arm_bodies {
+                    if let Some(Stmt::Return { value: Some(v), .. }) = ab.last() {
+                        self.check_return_lifetime(v, line, col);
+                    } else if let Some(Stmt::Expr(v)) = ab.last() {
+                        self.check_return_lifetime(v, line, col);
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+        let ret_lt = lifetime_of(&self.cur_ret_ty);
+        let ret_is_ref = self.cur_ret_ty.trim().starts_with('&');
+        // Struct literal return: any `&local` field dangles.
+        if let Expr::StructLit { fields, .. } = e {
+            for (_, fv) in fields {
+                if let Expr::Unary { op, operand } = fv {
+                    if op == "&" || op == "&mut" {
+                        if let Some(root) = root_ident(operand) {
+                            let ok = self.find_var_depth(&root).map_or(false, |d| {
+                                let info = &self.scopes[d][&root];
+                                info.is_param
+                                    && match (&ret_lt, &info.lifetime) {
+                                        (Some(want), Some(have)) => want == have,
+                                        (Some(_), None) => false,
+                                        _ => true,
+                                    }
+                            });
+                            // Returning a view of a param by value also
+                            // dangles: param storage dies at return.
+                            let param_by_value = self.cur_params.iter().any(|(pn, pt)| {
+                                pn == &root && !pt.trim().starts_with('&')
+                            });
+                            if !ok || param_by_value {
+                                self.err("E0402", line, col,
+                                    format!("returned view borrows {} which does not live long enough", root),
+                                    "tie it to a &'a parameter");
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if !ret_is_ref {
+            return;
+        }
+        // Direct `&place` return.
+        if let Expr::Unary { op, operand } = e {
+            if op == "&" || op == "&mut" {
+                // `&*param` reborrows an input reference: fine if tied.
+                if let Expr::Unary { op: inner_op, operand: inner } = operand.as_ref() {
+                    if inner_op == "*" {
+                        if let Some(root) = root_ident(inner) {
+                            self.check_ref_root(&root, &ret_lt, line, col);
+                            return;
+                        }
+                    }
+                }
+                let root = root_ident(operand).unwrap_or_default();
+                // `&v[0]` / `&self.field` through a reference param
+                // reborrows the input: allowed when tied.
+                let through_ref_param = self.find_var_depth(&root).map_or(false, |d| {
+                    let info = &self.scopes[d][&root];
+                    info.is_param && info.is_ref
+                });
+                if through_ref_param {
+                    self.check_ref_root(&root, &ret_lt, line, col);
+                    return;
+                }
+                self.err("E0402", line, col,
+                    format!("cannot return reference to {}: it does not live long enough", root),
+                    "return an owned value or tie to a &'a parameter");
+                return;
+            }
+        }
+        if let Some(root) = root_ident(e) {
+            self.check_ref_root(&root, &ret_lt, line, col);
+        }
+        // Calls returning references are trusted to their signature.
+    }
+
+    fn check_ref_root(&mut self, root: &str, ret_lt: &Option<String>, line: usize, col: usize) {
+        if let Some(depth) = self.find_var_depth(root) {
+            let info = self.scopes[depth][root].clone();
+            if info.is_param {
+                if let Some(want) = ret_lt {
+                    if info.lifetime.as_deref() != Some(want.as_str()) {
+                        self.err("E0402", line, col,
+                            format!("returned reference must have lifetime {} but {} is not tied to it", want, root),
+                            "annotate the parameter with the return lifetime");
+                    }
+                }
+                return;
+            }
+            if let Some(origin) = &info.borrow_origin {
+                self.err("E0402", line, col,
+                    format!("cannot return {}: it borrows local {}", root, origin),
+                    "return an owned value or tie to a &'a parameter");
+                return;
+            }
+            if info.is_ref {
+                // Local reference from a call/param reborrow: tied only
+                // if annotated with the return lifetime.
+                if let Some(want) = ret_lt {
+                    if info.lifetime.as_deref() != Some(want.as_str()) {
+                        self.err("E0402", line, col,
+                            format!("returned reference must have lifetime {}", want),
+                            "annotate the binding with the return lifetime");
+                    }
+                }
+                return;
+            }
+            // Returning a non-reference local as &T: typeck's problem,
+            // but a place rooted at a local still dangles.
+            if ret_lt.is_some() {
+                self.err("E0402", line, col,
+                    format!("returned reference to local {} does not live long enough", root),
+                    "tie it to a &'a parameter");
+            }
+        }
+    }
+
     fn check_block(&mut self, stmts: &[Stmt], fn_line: usize, fn_col: usize) {
         let last_uses = compute_last_uses(stmts);
         let mut active_borrows: Vec<ActiveBorrow> = Vec::new();
@@ -1235,7 +1456,11 @@ impl BorrowChecker {
 
                     let (ty_name, is_ref_type) = if let Some(ref raw_t) = ty {
                         let (b, r, _) = strip_ref_prefix(raw_t);
-                        (b.to_string(), r)
+                        if raw_t.trim().starts_with("dyn ") {
+                            (raw_t.trim().to_string(), r)
+                        } else {
+                            (b.to_string(), r)
+                        }
                     } else if new_borrow.is_some() {
                         (String::new(), true)
                     } else {
@@ -1267,6 +1492,27 @@ impl BorrowChecker {
                             Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Ident(fnm) if fnm == "arena_alloc")
                         ) || ty.as_ref().map_or(false, |t| t.trim().starts_with("*mut"));
                         self.def_var(name, ty_name, *is_mut || is_raw_mut_ptr, is_ref_type);
+                        {
+                            let lt = ty.as_ref().and_then(|t| lifetime_of(t));
+                            let origin = match value {
+                                Expr::Unary { op, operand }
+                                    if op == "&" || op == "&mut" =>
+                                {
+                                    root_ident(operand).filter(|r| {
+                                        self.find_var_depth(r).map_or(false, |d| {
+                                            !self.scopes[d][r].is_param
+                                        })
+                                    })
+                                }
+                                _ => None,
+                            };
+                            if let Some(top) = self.scopes.last_mut() {
+                                if let Some(v) = top.get_mut(name) {
+                                    v.lifetime = lt;
+                                    v.borrow_origin = origin;
+                                }
+                            }
+                        }
                         if let_is_once {
                             if let Some(top) = self.scopes.last_mut() {
                                 if let Some(v) = top.get_mut(name) {
@@ -1277,6 +1523,28 @@ impl BorrowChecker {
                     }
                     if let Some(b) = new_borrow {
                         active_borrows.push(b);
+                    }
+                    // Borrowed-view struct literal: `let view = View
+                    // { data: &v }` borrows v for view's lifetime, so
+                    // mutating v while view is live is E0402.
+                    if let Expr::StructLit { fields, .. } = value {
+                        for (_, fv) in fields {
+                            if let Expr::Unary { op, operand } = fv {
+                                if op == "&" || op == "&mut" {
+                                    if let Some(root) = root_ident(operand) {
+                                        let lu = match last_uses.get(name) {
+                                            Some(&u) if u > idx => u,
+                                            _ => usize::MAX,
+                                        };
+                                        active_borrows.push(ActiveBorrow {
+                                            target: root,
+                                            is_mut: op == "&mut",
+                                            last_use_stmt: lu,
+                                        });
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 Stmt::Assign { target, value, line, col, .. } => {
@@ -1350,6 +1618,7 @@ impl BorrowChecker {
                 Stmt::Return { value, line, col } => {
                     if let Some(v) = value {
                         self.check_expr(v, *line, *col, &active_borrows);
+                        self.check_return_lifetime(v, *line, *col);
                     }
                 }
                 Stmt::If { cond, then_body, else_body } => {
@@ -1483,6 +1752,9 @@ impl BorrowChecker {
                 }
                 Stmt::Expr(e) => {
                     self.check_expr(e, fn_line, fn_col, &active_borrows);
+                    if idx + 1 == stmts.len() && self.scopes.len() == 1 {
+                        self.check_return_lifetime(e, fn_line, fn_col);
+                    }
                 }
                 Stmt::Break | Stmt::Continue => {}
             }
@@ -1493,14 +1765,30 @@ impl BorrowChecker {
         if f.body.is_empty() {
             return;
         }
+        let saved_ret = std::mem::replace(&mut self.cur_ret_ty, f.return_type.clone());
+        let saved_params = std::mem::replace(&mut self.cur_params, f.param_types.clone());
         self.push_scope();
         for (pn, raw_ty) in &f.param_types {
             let (base, is_ref, is_mut_flag) = strip_ref_prefix(raw_ty);
             let is_mut = is_mut_flag;
-            self.def_var(pn, base.to_string(), is_mut, is_ref);
+            // Keep full `dyn Trait` as ty_name for dispatch checks.
+            let ty_name = if raw_ty.trim().starts_with("dyn ") {
+                raw_ty.trim().to_string()
+            } else {
+                base.to_string()
+            };
+            self.def_var(pn, ty_name, is_mut, is_ref);
+            if let Some(top) = self.scopes.last_mut() {
+                if let Some(v) = top.get_mut(pn) {
+                    v.lifetime = lifetime_of(raw_ty);
+                    v.is_param = true;
+                }
+            }
         }
         self.check_block(&f.body, f.line, f.col);
         self.pop_scope();
+        self.cur_ret_ty = saved_ret;
+        self.cur_params = saved_params;
     }
 }
 

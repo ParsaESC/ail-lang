@@ -646,3 +646,42 @@ This document separates what is **implemented & verified by execution**, **emitt
   combinators with owned captures and a borrowed escaping handle),
   ASan/LSan/UBSan clean. Five frozen negative cases flipped to ok
   (escaping/mutating/owned captures now legal, sources unchanged).
+
+## v2 Phase 3 Slice 4 — dyn Trait + Lifetimes-Lite
+
+- `AIL_SPEC_MINI.md` documents dyn/lifetimes at 2577 chars (~644 BPE-proxy
+  tokens, under the 650 budget).
+
+- **dyn Trait shipped**: trait objects with vtables. `dyn Trait` is an
+  owned handle `{data, vt}` usable in struct fields, `Vec<dyn Trait>`,
+  fn params/returns, and `Option<dyn Trait>`. A concrete impl value
+  coerces at expected-type positions (let annotation, field, push/
+  insert, argument, return, `Some(..)`) by moving into a heap box;
+  scope-exit/field/element/match-binding drop runs the concrete drop
+  through the vtable then frees the box. Method dispatch goes through
+  the vtable for `&self`, `&mut self` (mut binding required, E0403),
+  and value `self` (consumes the box, E0401 on reuse). Handles are
+  non-Copy, non-Clone (E0205), non-Send; `==` is box identity.
+- **Object safety** (E0205 at check, in dyn position only): generic
+  trait, generic methods, `Self`-returning methods, `Self` in
+  non-receiver params, and receiver-less methods are rejected.
+  Default trait methods are not dyn-dispatched yet: boxing a type
+  whose impl omits a method is a codegen E0205, not silent.
+- **Lifetimes-lite shipped**: explicit `'a` where inference cannot
+  finish. Borrowed-view struct fields (`struct View<'a> { data:
+  &'a VecI64 }`, used as `View<'a>`/`View { data: &v }`) and
+  reference returns tied to an input (`fn pick<'a>(a: &'a i64, b:
+  &'a i64) -> &'a i64`, `fn view_of<'a>(v: &'a VecI64) -> View<'a>`).
+  Dangling returns are E0402: `&local`, a local bound to `&local`, an
+  untied param, and struct-literal views of locals/by-value params.
+  Mutating a value while a borrowed view of it is live is E0402.
+  Lifetimes are erased in C; no variance, bounds, or elision beyond
+  this subset, and `&v[i]` returns through runtime getters are not
+  lvalues yet (return `&self.field`-style places or views instead).
+- **Fixtures**: `tests-rs/fixtures/dyn_trait.ail` (heterogeneous
+  `Vec<dyn Shape>` area sum, plugin registry `Vec<dyn Plugin>`
+  ticked through vtables, struct-field plugin, `Option<dyn Shape>`,
+  value-self `finish`) and `tests-rs/fixtures/lifetimes.ail`
+  (borrowed view + tied return), asserted in
+  `tests-rs/check_toolchain.sh` with object-safety and dangling
+  negatives and ASan/LSan/UBSan on the dyn fixture.

@@ -246,6 +246,27 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, String> {
             });
             continue;
         }
+        // Lifetime ('a, 'static) vs char literal ('a'): a quote followed
+        // by an identifier NOT closed by a quote is a lifetime token.
+        if ch == b'\''
+            && i + 1 < n
+            && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
+        {
+            let mut j = i + 1;
+            while j < n && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if j >= n || bytes[j] != b'\'' {
+                tokens.push(Token {
+                    kind: "LIFETIME".to_string(),
+                    value: source[i..j].to_string(),
+                    span: Span { line, col, end_line: line, end_col: col + (j - i) },
+                });
+                col += j - i;
+                i = j;
+                continue;
+            }
+        }
         // Char literal ('a', '\n', etc.)
         if ch == b'\'' {
             let start_line = line;

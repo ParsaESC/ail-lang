@@ -867,8 +867,46 @@ impl<'a> Parser<'a> {
 
     fn parse_type_str(&mut self) -> String {
         let mut s = String::new();
-        while self.cur().kind == "AMP" || self.cur().kind == "STAR" || self.cur().kind == "MUT" {
-            s.push_str(&self.advance().value);
+        // Reference / raw-pointer prefixes, with optional lifetime:
+        // `&T`, `&mut T`, `&'a T`, `&'a mut T`, `*mut T`.
+        loop {
+            if self.cur().kind == "AMP" {
+                s.push_str(&self.advance().value);
+                if self.cur().kind == "LIFETIME" {
+                    s.push_str(&self.advance().value);
+                    s.push(' ');
+                }
+                if self.cur().kind == "MUT" {
+                    s.push_str(&self.advance().value);
+                    s.push(' ');
+                }
+            } else if self.cur().kind == "STAR" {
+                s.push_str(&self.advance().value);
+                if self.cur().kind == "MUT" {
+                    s.push_str(&self.advance().value);
+                    s.push(' ');
+                }
+            } else if self.cur().kind == "MUT" && s.is_empty() {
+                s.push_str(&self.advance().value);
+                s.push(' ');
+            } else {
+                break;
+            }
+        }
+        // Trait object: `dyn Trait` (Phase 3 slice 4).
+        if self.cur().kind == "IDENT" && self.cur().value == "dyn" {
+            self.advance();
+            s.push_str("dyn ");
+            if self.cur().kind == "IDENT" {
+                s.push_str(&self.advance().value);
+                while self.cur().kind == "COLONCOLON" {
+                    s.push_str(&self.advance().value);
+                    if self.cur().kind == "IDENT" {
+                        s.push_str(&self.advance().value);
+                    }
+                }
+            }
+            return s;
         }
         if self.cur().kind == "LPAREN" {
             s.push_str(&self.advance().value);
@@ -912,7 +950,12 @@ impl<'a> Parser<'a> {
                     if self.cur().kind == "LT" { d += 1; }
                     else if self.cur().kind == "GT" { d -= 1; }
                     else if self.cur().kind == "SHR" { d = d.saturating_sub(2); }
-                    s.push_str(&self.advance().value);
+                    let tok = self.advance().clone();
+                    s.push_str(&tok.value);
+                    // Keep `dyn Trait` / `&'a T` readable inside <...>.
+                    if tok.value == "dyn" || tok.kind == "LIFETIME" || tok.kind == "MUT" {
+                        s.push(' ');
+                    }
                 }
             }
         }
@@ -949,6 +992,12 @@ impl<'a> Parser<'a> {
                 self.advance();
                 if self.cur().kind == "IDENT" { self.advance(); }
                 if self.eat("COLON") { let _ = self.parse_type_str(); }
+                self.eat("COMMA");
+                continue;
+            }
+            if self.cur().kind == "LIFETIME" {
+                let name = self.advance().value.clone();
+                params.push(GenericParam { name, bounds: Vec::new() });
                 self.eat("COMMA");
                 continue;
             }

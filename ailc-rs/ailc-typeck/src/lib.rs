@@ -35,6 +35,8 @@ pub enum Ty {
     Fn(Vec<Ty>, Box<Ty>),
     /// Raw pointer `*mut T` / `*const T` (e.g. `arena_alloc` result).
     Ptr(Box<Ty>),
+    /// Trait object `dyn Trait` (Phase 3 slice 4): owned heap box + vtable.
+    Dyn(String),
     TypeParam(String),
     Any,
 }
@@ -69,6 +71,7 @@ impl Ty {
                 format!("fn({})->{}", inner.join(","), r.label())
             }
             Ty::Ptr(inner) => format!("*mut {}", inner.label()),
+            Ty::Dyn(t) => format!("dyn {}", t),
             Ty::TypeParam(n) => n.clone(),
             Ty::Any => "any".to_string(),
         }
@@ -86,6 +89,7 @@ impl Ty {
             Ty::VecStr => Some("VecStr".to_string()),
             Ty::MapI64 => Some("MapI64".to_string()),
             Ty::Struct(n, _) | Ty::Enum(n, _) => Some(n.clone()),
+            Ty::Dyn(t) => Some(format!("dyn {}", t)),
             _ => None,
         }
     }
@@ -99,6 +103,7 @@ impl Ty {
         matches!(
             self,
             Ty::Fn(_, _)
+                | Ty::Dyn(_)
                 | Ty::OwnedString
                 | Ty::VecI64
                 | Ty::VecF64
@@ -228,10 +233,21 @@ fn parse_ty(
     }
     loop {
         if let Some(r) = s.strip_prefix("&mut") { s = r.trim(); }
-        else if let Some(r) = s.strip_prefix('&') { s = r.trim(); }
+        else if let Some(r) = s.strip_prefix('&') {
+            s = r.trim();
+            // Lifetime annotation `&'a T` / `&'a mut T`: erased in Ty,
+            // enforced by the borrow checker.
+            if let Some(lt) = s.strip_prefix('\'') {
+                let end = lt.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(lt.len());
+                s = lt[end..].trim();
+            }
+        }
         else if let Some(r) = s.strip_prefix('*') { s = r.trim(); }
         else if let Some(r) = s.strip_prefix("mut ") { s = r.trim(); }
         else { break; }
+    }
+    if let Some(rest) = s.strip_prefix("dyn ") {
+        return Ty::Dyn(rest.trim().split('<').next().unwrap_or(rest).trim().to_string());
     }
     if s.starts_with("fn(") {
         if let Some(close) = s.find(')') {
@@ -912,6 +928,56 @@ impl<'a> TypeChecker<'a> {
         if t.is_empty() {
             return;
         }
+        if let Some(rest) = t.strip_prefix("dyn ") {
+            let tname = rest.trim().split('<').next().unwrap_or(rest).trim();
+            match self.trait_defs.get(tname).copied() {
+                None => self.err("E0202", line, col,
+                    format!("unknown trait {} in dyn {}", tname, tname),
+                    "declare trait or fix name"),
+                Some(td) => {
+                    if !td.type_params.iter().all(|g| g.name.starts_with('\'')) {
+                        self.err("E0205", line, col,
+                            format!("dyn {} is not object-safe: generic trait", tname),
+                            "use a non-generic trait for dyn");
+                    }
+                    for m in &td.methods {
+                        if !m.type_params.iter().all(|g| g.name.starts_with('\'')) {
+                            self.err("E0205", line, col,
+                                format!("dyn {} is not object-safe: method {} is generic", tname, m.name),
+                                "remove type params from trait method");
+                        }
+                        let ret = m.return_type.trim();
+                        if ret == "Self" || ret.starts_with("Self<") || ret.contains("Self") && !ret.starts_with("dyn") {
+                            self.err("E0205", line, col,
+                                format!("dyn {} is not object-safe: method {} returns Self", tname, m.name),
+                                "return a concrete or dyn type");
+                        }
+                        for (_, pt) in &m.param_types {
+                            let p = pt.trim().trim_start_matches('&').trim();
+                            let p = p.strip_prefix("mut ").unwrap_or(p).trim();
+                            if p == "Self" && pt.trim() != "Self" {
+                                // &Self / &mut Self receivers are fine;
+                                // Self by value as a later param is not.
+                            }
+                        }
+                        // Self in non-receiver params cannot be dispatched.
+                        for (pn, pt) in m.param_types.iter().skip(1) {
+                            if pt.contains("Self") {
+                                self.err("E0205", line, col,
+                                    format!("dyn {} is not object-safe: method {} param {} mentions Self", tname, m.name, pn),
+                                    "use a concrete or dyn param type");
+                            }
+                        }
+                        if m.param_types.first().map_or(true, |(pn, _)| pn != "self") {
+                            self.err("E0205", line, col,
+                                format!("dyn {} is not object-safe: method {} has no self receiver", tname, m.name),
+                                "add &self, &mut self, or self");
+                        }
+                    }
+                }
+            }
+            return;
+        }
         if let Some(rest) = t.strip_prefix('*') {
             let rest = rest.trim();
             let rest = rest.strip_prefix("mut ").map(|r| r.trim()).unwrap_or(rest);
@@ -920,6 +986,10 @@ impl<'a> TypeChecker<'a> {
         }
         if let Some(rest) = t.strip_prefix('&') {
             let rest = rest.trim();
+            let rest = if let Some(lt) = rest.strip_prefix('\'') {
+                let end = lt.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(lt.len());
+                lt[end..].trim()
+            } else { rest };
             let rest = if let Some(r) = rest.strip_prefix("mut ") {
                 r.trim()
             } else if rest.starts_with("mut")
@@ -1150,6 +1220,32 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Compatibility including `dyn Trait` coercion: a concrete type
+    /// that impls the trait coerces to the trait object; `Option<T>`
+    /// coerces elementwise so `Some(circle)` fits `Option<dyn Shape>`.
+    fn compat2(&self, expected: &Ty, actual: &Ty) -> bool {
+        if expected.compat_with(actual, &self.c_like_enums) {
+            return true;
+        }
+        match (expected, actual) {
+            (Ty::Dyn(t), Ty::Dyn(u)) => t == u,
+            (Ty::Dyn(t), other) => other
+                .base_name()
+                .map_or(false, |b| self.trait_impls.contains(&(t.clone(), b))),
+            (Ty::Enum(n1, a1), Ty::Enum(n2, a2)) if n1 == n2 => {
+                a1.len() == a2.len()
+                    && a1.iter().zip(a2.iter()).all(|(x, y)| {
+                        matches!(x, Ty::Any) || matches!(y, Ty::Any) || self.compat2(x, y)
+                    })
+            }
+            (Ty::Struct(n1, a1), Ty::Struct(n2, a2)) if n1 == n2 => {
+                a1.len() == a2.len()
+                    && a1.iter().zip(a2.iter()).all(|(x, y)| self.compat2(x, y))
+            }
+            _ => false,
+        }
+    }
+
     fn check_arg_ty(&mut self, expected: &Ty, arg: &Expr, what: &str, line: usize, col: usize) -> Ty {
         // Contextual inference: closure literal against fn(P) -> R.
         if let (Ty::Fn(eps, _), Expr::Closure { param_types, return_type, body, line: cl, col: cc, .. }) =
@@ -1167,7 +1263,7 @@ impl<'a> TypeChecker<'a> {
         let at = self.infer_expr(arg, line, col);
         // `&T` where T expected (contains(&x)) and String where str
         // expected are accepted spellings.
-        let ok = expected.compat_with(&at, &self.c_like_enums)
+        let ok = self.compat2(expected, &at)
             || matches!(at, Ty::Any)
             || (matches!(expected, Ty::Str) && matches!(at, Ty::OwnedString));
         if !ok {
@@ -1280,6 +1376,23 @@ impl<'a> TypeChecker<'a> {
                         self.instantiations.insert(inst);
                         return Ty::Struct(name.clone(), concrete);
                     }
+                    // Field types (dyn coercion + plain mismatches the
+                    // Stage-4 checker cannot see through generics).
+                    for (fnm, fty) in &sdecl.fields {
+                        if let Some((_, at)) = fvals.iter().find(|(k, _)| k == fnm) {
+                            let pt = parse_ty(fty, &self.struct_names, &self.enum_names,
+                                &HashSet::new(), Some(name));
+                            if !matches!(at, Ty::Any) && !matches!(pt, Ty::Any)
+                                && !self.compat2(&pt, at)
+                                && (matches!(pt, Ty::Dyn(_))
+                                    || matches!(pt, Ty::Enum(_, ref a) if a.iter().any(|x| matches!(x, Ty::Dyn(_)))))
+                            {
+                                self.err("E0201", line, col,
+                                    format!("{} field {} expected {}, got {}", name, fnm, pt.label(), at.label()),
+                                    "impl the trait or fix field type");
+                            }
+                        }
+                    }
                     return Ty::Struct(name.clone(), Vec::new());
                 }
                 Ty::Any
@@ -1389,6 +1502,15 @@ impl<'a> TypeChecker<'a> {
                                 self.instantiations.insert(format!("{}<{}>", fname, concrete_labels.join(",")));
                                 return ret.substitute(&env);
                             }
+                            // dyn params: concrete arg must impl trait.
+                            for (idx, (pt, at)) in params.iter().zip(arg_tys.iter()).enumerate() {
+                                if matches!(pt, Ty::Dyn(_)) && !matches!(at, Ty::Any)
+                                    && !self.compat2(pt, at) {
+                                    self.err("E0201", *cl, *cc,
+                                        format!("{} arg {} expected {}, got {}", fname, idx, pt.label(), at.label()),
+                                        "impl the trait or fix arg type");
+                                }
+                            }
                             return ret;
                         }
                         builtin_ret_ty(fname)
@@ -1421,6 +1543,21 @@ impl<'a> TypeChecker<'a> {
             }
             Expr::MethodCall { receiver, method, args } => {
                 let rty = self.infer_expr(receiver, line, col);
+                // dyn Trait dispatch (Phase 3 slice 4).
+                if let Ty::Dyn(ref tname) = rty {
+                    let tname = tname.clone();
+                    for a in args { self.infer_expr(a, line, col); }
+                    if let Some(td) = self.trait_defs.get(&tname).copied() {
+                        if let Some(m) = td.methods.iter().find(|m| m.name == *method) {
+                            let tp: HashSet<String> = td.type_params.iter().map(|g| g.name.clone()).collect();
+                            return parse_ty(&m.return_type, &self.struct_names, &self.enum_names, &tp, None);
+                        }
+                    }
+                    self.err("E0202", line, col,
+                        format!("unknown method {} on dyn {}", method, tname),
+                        "declare method in trait or fix name");
+                    return Ty::Any;
+                }
                 // Generic Vec<T> / HashMap<K, V> methods (Phase 3 slice 2).
                 // get yields &T / Option<&V> (ref-erased in Ty, as with
                 // &T params); pop moves out as Option<T>.
@@ -1925,10 +2062,11 @@ impl<'a> TypeChecker<'a> {
                     let final_ty = if let Some(ref raw_ty) = ty {
                         let ann = parse_ty(raw_ty, &self.struct_names, &self.enum_names, &self.cur_type_params, self.cur_self.as_deref());
                         // Catch generic-instantiated return type mismatches that Stage 4 treated as Any
-                        if !ann.compat_with(&vt, &self.c_like_enums) && !matches!(vt, Ty::Any) {
+                        if !self.compat2(&ann, &vt) && !matches!(vt, Ty::Any) {
                             // Only emit when generic/parametrized type adds new info over Stage 4
                             if matches!(vt, Ty::Struct(_, ref a) | Ty::Enum(_, ref a) if !a.is_empty())
                                 || matches!(ann, Ty::Struct(_, ref a) | Ty::Enum(_, ref a) if !a.is_empty())
+                                || matches!(ann, Ty::Dyn(_))
                                 || matches!(value, Expr::Call { .. })
                             {
                                 self.err(
@@ -1995,7 +2133,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     if matches!(target_expr, Expr::Ident(_)) {
                         let lhs_ty = self.lookup(target);
-                        if lhs_ty != Ty::Any && rhs_ty != Ty::Any && !lhs_ty.compat_with(&rhs_ty, &self.c_like_enums) {
+                        if lhs_ty != Ty::Any && rhs_ty != Ty::Any && !self.compat2(&lhs_ty, &rhs_ty) {
                             self.err(
                                 "E0201",
                                 *line,
@@ -2013,6 +2151,16 @@ impl<'a> TypeChecker<'a> {
                             self.check_closure_escape(v, *line, *col);
                         }
                         last_ty = self.infer_expr(v, *line, *col);
+                        if matches!(self.cur_ret, Ty::Dyn(_))
+                            || matches!(&self.cur_ret, Ty::Enum(_, a) if a.iter().any(|x| matches!(x, Ty::Dyn(_))))
+                        {
+                            let cur = self.cur_ret.clone();
+                            if !matches!(last_ty, Ty::Any) && !self.compat2(&cur, &last_ty) {
+                                self.err("E0201", *line, *col,
+                                    format!("return expected {}, got {}", cur.label(), last_ty.label()),
+                                    "impl the trait or fix return type");
+                            }
+                        }
                     } else {
                         last_ty = Ty::Void;
                     }
