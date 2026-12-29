@@ -228,7 +228,7 @@ fn find_repo_root(start: &Path) -> Option<PathBuf> {
         start.to_path_buf()
     };
     for _ in 0..8 {
-        if cur.join("stdlib").is_dir() && cur.join("ailc").is_dir() {
+        if cur.join("stdlib").is_dir() && cur.join("ailc-rs").is_dir() {
             return Some(cur);
         }
         if !cur.pop() {
@@ -246,7 +246,7 @@ fn find_repo_root(start: &Path) -> Option<PathBuf> {
         }
         let mut ecur = exe;
         for _ in 0..6 {
-            if ecur.join("stdlib").is_dir() && ecur.join("ailc").is_dir() {
+            if ecur.join("stdlib").is_dir() && ecur.join("ailc-rs").is_dir() {
                 return Some(ecur);
             }
             if !ecur.pop() {
@@ -817,6 +817,10 @@ fn collect_stmts_idents(stmts: &[ailc_parser::Stmt], out: &mut HashSet<String>) 
             Stmt::For { start, end, body, .. } => {
                 collect_expr_idents(start, out);
                 collect_expr_idents(end, out);
+                collect_stmts_idents(body, out);
+            }
+            Stmt::ForEach { iter, body, .. } => {
+                collect_expr_idents(iter, out);
                 collect_stmts_idents(body, out);
             }
             Stmt::Loop { body } | Stmt::Spawn { body } => collect_stmts_idents(body, out),

@@ -271,6 +271,10 @@ fn collect_stmt_reads(stmts: &[Stmt], reads: &mut HashSet<String>) {
                 collect_reads(end, reads);
                 collect_stmt_reads(body, reads);
             }
+            Stmt::ForEach { iter, body, .. } => {
+                collect_reads(iter, reads);
+                collect_stmt_reads(body, reads);
+            }
             Stmt::Loop { body } | Stmt::Spawn { body } => collect_stmt_reads(body, reads),
             Stmt::Expr(e) => collect_reads(e, reads),
             _ => {}
@@ -367,6 +371,13 @@ fn walk_stmts(
             Stmt::For { start, end, body, .. } => {
                 collect_reads(start, reads);
                 collect_reads(end, reads);
+                walk_stmts(body, declared, reads, mutated);
+            }
+            Stmt::ForEach { vars, iter, body, line, col } => {
+                collect_reads(iter, reads);
+                for v in vars {
+                    declared.push(Declared { name: v.clone(), is_mut: false, line: *line, col: *col });
+                }
                 walk_stmts(body, declared, reads, mutated);
             }
             Stmt::Loop { body } | Stmt::Spawn { body } => {
@@ -830,6 +841,10 @@ fn extract_calls_stmts(stmts: &[Stmt], calls: &mut BTreeSet<String>) {
             Stmt::For { start, end, body, .. } => {
                 extract_calls_expr(start, calls);
                 extract_calls_expr(end, calls);
+                extract_calls_stmts(body, calls);
+            }
+            Stmt::ForEach { iter, body, .. } => {
+                extract_calls_expr(iter, calls);
                 extract_calls_stmts(body, calls);
             }
             Stmt::Loop { body } | Stmt::Spawn { body } => extract_calls_stmts(body, calls),

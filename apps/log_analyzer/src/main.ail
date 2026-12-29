@@ -43,8 +43,7 @@ fn run_self_test() -> i64 {
     let mut malformed: i64 = 0;
 
     let total_lines = lines.len();
-    for idx in 0..total_lines {
-        let ln = lines.get(idx);
+    for ln in lines {
         if json_is_valid(ln) && json_has_key(ln, "level") && json_has_key(ln, "ms") {
             let lvl = json_get_str(ln, "level");
             let ms = clamp_nonneg(json_get_i64(ln, "ms"));

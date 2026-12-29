@@ -317,7 +317,94 @@ fn collect_stmts_idents(stmts: &[Stmt], out: &mut HashSet<String>) {
                 collect_expr_idents(end, out);
                 collect_stmts_idents(body, out);
             }
+            Stmt::ForEach { iter, body, .. } => {
+                collect_expr_idents(iter, out);
+                collect_stmts_idents(body, out);
+            }
             Stmt::Loop { body } | Stmt::Spawn { body } => collect_stmts_idents(body, out),
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+}
+
+
+/// Root collection idents borrowed by a for-each head, unwrapping
+/// enumerate/take/skip/zip combinators.
+fn iter_root_idents(e: &Expr, out: &mut Vec<String>) {
+    match e {
+        Expr::Ident(n) => out.push(n.clone()),
+        Expr::Unary { operand, .. } => iter_root_idents(operand, out),
+        Expr::MethodCall { receiver, method, args }
+            if matches!(method.as_str(), "enumerate" | "take" | "skip" | "zip") =>
+        {
+            iter_root_idents(receiver, out);
+            if method == "zip" {
+                for a in args { iter_root_idents(a, out); }
+            }
+        }
+        Expr::Field { object, .. } => iter_root_idents(object, out),
+        _ => {}
+    }
+}
+
+/// Idents mutated anywhere in stmts: assign targets, mutating method
+/// receivers, and `&mut` borrows.
+fn collect_mutated_idents(stmts: &[Stmt], out: &mut HashSet<String>) {
+    fn scan_expr(e: &Expr, out: &mut HashSet<String>) {
+        match e {
+            Expr::Unary { op, operand } => {
+                if op == "&mut" {
+                    if let Expr::Ident(n) = operand.as_ref() { out.insert(n.clone()); }
+                }
+                scan_expr(operand, out);
+            }
+            Expr::MethodCall { receiver, method, args } => {
+                if is_mutating_method(method) {
+                    if let Expr::Ident(n) = receiver.as_ref() { out.insert(n.clone()); }
+                }
+                scan_expr(receiver, out);
+                for a in args { scan_expr(a, out); }
+            }
+            Expr::Call { callee, args, .. } => {
+                scan_expr(callee, out);
+                for a in args { scan_expr(a, out); }
+            }
+            Expr::Binary { left, right, .. } => { scan_expr(left, out); scan_expr(right, out); }
+            Expr::Field { object, .. } => scan_expr(object, out),
+            Expr::Index { object, index } => { scan_expr(object, out); scan_expr(index, out); }
+            Expr::StructLit { fields, .. } => { for (_, v) in fields { scan_expr(v, out); } }
+            Expr::ArrayLit(els) | Expr::TupleLit(els) => { for el in els { scan_expr(el, out); } }
+            Expr::Closure { body, .. } => collect_mutated_idents(body, out),
+            Expr::Match { scrutinee, arm_bodies, .. } => {
+                scan_expr(scrutinee, out);
+                for b in arm_bodies { collect_mutated_idents(b, out); }
+            }
+            Expr::IfExpr { cond, then_e, else_e } => {
+                scan_expr(cond, out); scan_expr(then_e, out); scan_expr(else_e, out);
+            }
+            Expr::Try(inner) => scan_expr(inner, out),
+            _ => {}
+        }
+    }
+    for st in stmts {
+        match st {
+            Stmt::Assign { target, value, .. } => {
+                out.insert(target.clone());
+                scan_expr(value, out);
+            }
+            Stmt::Let { value, .. } | Stmt::Expr(value) => scan_expr(value, out),
+            Stmt::Return { value, .. } => { if let Some(v) = value { scan_expr(v, out); } }
+            Stmt::If { cond, then_body, else_body } => {
+                scan_expr(cond, out);
+                collect_mutated_idents(then_body, out);
+                collect_mutated_idents(else_body, out);
+            }
+            Stmt::While { cond, body } => { scan_expr(cond, out); collect_mutated_idents(body, out); }
+            Stmt::For { start, end, body, .. } => {
+                scan_expr(start, out); scan_expr(end, out); collect_mutated_idents(body, out);
+            }
+            Stmt::ForEach { iter, body, .. } => { scan_expr(iter, out); collect_mutated_idents(body, out); }
+            Stmt::Loop { body } | Stmt::Spawn { body } => collect_mutated_idents(body, out),
             Stmt::Break | Stmt::Continue => {}
         }
     }
@@ -940,6 +1027,43 @@ impl BorrowChecker {
                         }
                     }
                 }
+                Stmt::ForEach { vars, iter, body, line, col } => {
+                    self.check_expr(iter, fn_line, fn_col, &active_borrows);
+                    // Iterating borrows the collection: mutating or
+                    // reassigning it inside the loop is E0402.
+                    let mut roots = Vec::new();
+                    iter_root_idents(iter, &mut roots);
+                    let mut mutated = HashSet::new();
+                    collect_mutated_idents(body, &mut mutated);
+                    for r in &roots {
+                        if mutated.contains(r) {
+                            self.err("E0402", *line, *col,
+                                format!("cannot mutate {} while iterating over it", r),
+                                "collect changes and apply after the loop");
+                        }
+                    }
+                    let outer_len = self.scopes.len();
+                    let was_moved: Vec<HashSet<String>> = self.scopes.iter()
+                        .map(|s| s.iter().filter(|(_, v)| v.moved).map(|(k, _)| k.clone()).collect())
+                        .collect();
+                    self.loop_scope_depths.push(outer_len);
+                    self.push_scope();
+                    for v in vars {
+                        self.def_var(v, "i64".to_string(), false, false);
+                    }
+                    self.check_block(body, fn_line, fn_col);
+                    self.pop_scope();
+                    self.loop_scope_depths.pop();
+                    for d in 0..outer_len {
+                        let newly_moved: Vec<String> = self.scopes[d].iter()
+                            .filter(|(k, v)| v.moved && !was_moved[d].contains(*k))
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        for nm in newly_moved {
+                            self.err("E0401", fn_line, fn_col, format!("moved outer var {} in loop", nm), &format!("use {}.clone() in loop", nm));
+                        }
+                    }
+                }
                 Stmt::Loop { body } => {
                     let outer_len = self.scopes.len();
                     let was_moved: Vec<HashSet<String>> = self.scopes.iter()
@@ -1120,6 +1244,10 @@ fn find_unmutated_mut_vars(source: &str) -> Vec<(usize, String)> {
                     scan_expr(end, mutated);
                     scan_stmts(body, mutated);
                 }
+                Stmt::ForEach { iter, body, .. } => {
+                    scan_expr(iter, mutated);
+                    scan_stmts(body, mutated);
+                }
                 Stmt::Loop { body } | Stmt::Spawn { body } => scan_stmts(body, mutated),
                 Stmt::Break | Stmt::Continue => {}
             }
@@ -1204,7 +1332,7 @@ fn find_unmutated_mut_vars(source: &str) -> Vec<(usize, String)> {
                     collect_let_muts(then_body, out);
                     collect_let_muts(else_body, out);
                 }
-                Stmt::While { body, .. } | Stmt::For { body, .. } | Stmt::Loop { body } | Stmt::Spawn { body } => {
+                Stmt::While { body, .. } | Stmt::For { body, .. } | Stmt::ForEach { body, .. } | Stmt::Loop { body } | Stmt::Spawn { body } => {
                     collect_let_muts(body, out);
                 }
                 _ => {}

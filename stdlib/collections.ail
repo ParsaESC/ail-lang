@@ -9,23 +9,21 @@ pub struct SliceView { start: i64, len: i64 }
 
 pub fn sum_vec_i64(v: &VecI64) -> i64 {
     let mut total = 0;
-    let n = vec_i64_len(v);
-    for i in 0..n { total += vec_i64_get(v, i); }
+    for x in v { total += x; }
     return total;
 }
 pub fn mean_vec_f64(v: &VecF64) -> f64 {
     let n = vec_f64_len(v);
     if n == 0 { return 0.0; }
     let mut total = 0.0;
-    for i in 0..n { total += vec_f64_get(v, i); }
+    for x in v { total += x; }
     return total / (n as f64);
 }
 pub fn min_vec_i64(v: &VecI64) -> i64 {
     let n = vec_i64_len(v);
     if n == 0 { return 0; }
     let mut best = vec_i64_get(v, 0);
-    for i in 1..n {
-        let cur = vec_i64_get(v, i);
+    for cur in v.skip(1) {
         if cur < best { best = cur; }
     }
     return best;
@@ -34,27 +32,23 @@ pub fn max_vec_i64(v: &VecI64) -> i64 {
     let n = vec_i64_len(v);
     if n == 0 { return 0; }
     let mut best = vec_i64_get(v, 0);
-    for i in 1..n {
-        let cur = vec_i64_get(v, i);
+    for cur in v.skip(1) {
         if cur > best { best = cur; }
     }
     return best;
 }
 pub fn contains_vec_i64(v: &VecI64, target: i64) -> bool {
-    let n = vec_i64_len(v);
-    for i in 0..n { if vec_i64_get(v, i) == target { return true; } }
+    for x in v { if x == target { return true; } }
     return false;
 }
 pub fn count_vec_i64(v: &VecI64, target: i64) -> i64 {
     let mut c = 0;
-    let n = vec_i64_len(v);
-    for i in 0..n { if vec_i64_get(v, i) == target { c += 1; } }
+    for x in v { if x == target { c += 1; } }
     return c;
 }
 pub fn dot_vec_f64(a: &VecF64, b: &VecF64) -> f64 {
-    let n = vec_f64_len(a);
     let mut acc = 0.0;
-    for i in 0..n { acc += vec_f64_get(a, i) * vec_f64_get(b, i); }
+    for (x, y) in a.zip(b) { acc += x * y; }
     return acc;
 }
 pub fn ring_new(cap: i64) -> RingBufferMeta { return RingBufferMeta { head: 0, tail: 0, len: 0, capacity: cap }; }

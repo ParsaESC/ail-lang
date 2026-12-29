@@ -519,3 +519,29 @@ This document separates what is **implemented & verified by execution**, **emitt
   spawn-then-consumer-loop join limitation; LSP completion/incremental
   sync and MCP HTTP are Phase 3; unknown CLI flags are still swallowed
   as positionals (e.g. `--target cuda` builds native) — Phase 3 fix.
+
+## v2 Phase 3 Slice 1 — Collection Iteration
+
+- **Shipped**: `for x in vec` (VecI64/VecF64/VecStr, item i64/f64/str),
+  `for (k, v) in map` (MapI64, k:str v:i64, key snapshot + live value
+  reads, hash order unspecified), `for ch in s` over `str`/`String`
+  yielding one **Unicode scalar** per item as `str` (new runtime
+  `ail_str_char_len`; invalid UTF-8 bytes yield 1-byte items, iteration
+  always progresses). Iterating borrows: mutating/reassigning the
+  iterated collection inside the loop is `E0402`; item bindings are
+  immutable (`E0403` on assign) and typed (checked in both typeck and
+  the parser lightweight pass). break/continue/nesting work; temporary
+  collections (`for x in make()`) are materialized once and dropped
+  after the loop.
+- **Combinators** (for-head only, no iterator values yet):
+  `.enumerate()` (index counts yielded items), `.zip(other)` (vec/vec,
+  stops at shorter), `.take(n)` / `.skip(n)` (clamped at 0, chainable,
+  also on strings/maps). Existing `.map/.filter/.fold` and
+  sum/min/max unchanged. Deferred: first-class iterator values,
+  `chunks/windows/step_by`, zip over strings/maps, `for x in &mut vec`
+  yielding mutable items.
+- **Dogfood**: `stdlib/collections.ail` loops migrated (incl. `zip` dot
+  product, `skip(1)` min/max); `apps/kv_server` snapshot/reload and
+  `apps/log_analyzer` line loop migrated; behavior identical.
+- `AIL_SPEC_MINI.md` documents iteration at 2,589 chars (~647
+  BPE-proxy tokens, under the 650 budget).

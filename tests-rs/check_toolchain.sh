@@ -371,5 +371,56 @@ grep -q 'fn align_up' "$TMP/api.md" && ok doc_fn_signature || bad doc_fn_signatu
 out=$("$BIN" check --compact-json archive/retired-examples/07_gpu_kernel/main.ail 2>&1); code=$?
 [ "$code" -eq 1 ] && contains example_07_kernel_retired "$out" '@kernel is not yet supported' || bad example_07_kernel_retired "exit=$code: $out"
 
+
+# --- Phase 3 slice 1: collection iteration ---
+out=$("$BIN" run tests-rs/fixtures/iterators.ail 2>&1); code=$?
+[ "$code" -eq 0 ] && ok iter_fixture_exit || bad iter_fixture_exit "exit=$code: $out"
+expected='100
+0:10
+1:20
+2:30
+3:40
+20
+30
+10=a
+20=b
+30=c
+a
+b
+c
+1.500000
+2.500000
+h
+é
+l
+l
+o
+0a
+1é
+2ß
+0é
+1b
+15
+3
+10
+30
+900
+5
+6
+4'
+[ "$out" = "$expected" ] && ok iter_fixture_output || bad iter_fixture_output "got: $out"
+printf 'fn main() { let mut v = vec_i64_new(); v.push(1); for x in v { v.push(x); } }\n' > "$TMP/iter_mut.ail"
+out=$("$BIN" check --compact-json "$TMP/iter_mut.ail" 2>&1); code=$?
+[ "$code" -eq 1 ] && contains iter_mutate_rejected "$out" '"c":"E0402"' || bad iter_mutate_rejected "exit=$code: $out"
+printf 'fn main() { let mut v = vec_i64_new(); for (a, b) in v { println(a); } }\n' > "$TMP/iter_arity.ail"
+out=$("$BIN" check --compact-json "$TMP/iter_arity.ail" 2>&1); code=$?
+[ "$code" -eq 1 ] && contains iter_arity_rejected "$out" 'binds 2 vars but iterator yields 1' || bad iter_arity_rejected "exit=$code: $out"
+printf 'fn main() { for x in 42 { println(x); } }\n' > "$TMP/iter_noniter.ail"
+out=$("$BIN" check --compact-json "$TMP/iter_noniter.ail" 2>&1); code=$?
+[ "$code" -eq 1 ] && contains iter_noniterable_rejected "$out" 'i64 is not iterable' || bad iter_noniterable_rejected "exit=$code: $out"
+printf 'fn main() { let mut v = vec_i64_new(); v.push(1); for x in v { let s: str = x; println(s); } }\n' > "$TMP/iter_ty.ail"
+out=$("$BIN" check --compact-json "$TMP/iter_ty.ail" 2>&1); code=$?
+[ "$code" -eq 1 ] && contains iter_item_type "$out" 'let s expected str, got i64' || bad iter_item_type "exit=$code: $out"
+
 if [ "$fail" -ne 0 ]; then echo "TOOLCHAIN TESTS FAILED"; exit 1; fi
 echo "ALL TOOLCHAIN TESTS PASSED"

@@ -1993,6 +1993,10 @@ fn repl_undefined_ident(prog: &ailc_parser::ProgramSummary) -> Option<String> {
                     declared.insert(var.clone());
                     collect_locals(body, declared);
                 }
+                Stmt::ForEach { vars, body, .. } => {
+                    for v in vars { declared.insert(v.clone()); }
+                    collect_locals(body, declared);
+                }
                 Stmt::If { then_body, else_body, .. } => {
                     collect_locals(then_body, declared);
                     collect_locals(else_body, declared);
@@ -2072,6 +2076,8 @@ fn repl_undefined_ident(prog: &ailc_parser::ProgramSummary) -> Option<String> {
                     .or_else(|| find_undef_stmts(body, declared)),
                 Stmt::For { start, end, body, .. } => find_undef_expr(start, declared)
                     .or_else(|| find_undef_expr(end, declared))
+                    .or_else(|| find_undef_stmts(body, declared)),
+                Stmt::ForEach { iter, body, .. } => find_undef_expr(iter, declared)
                     .or_else(|| find_undef_stmts(body, declared)),
                 Stmt::Loop { body } | Stmt::Spawn { body } => {
                     find_undef_stmts(body, declared)

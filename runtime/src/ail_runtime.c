@@ -1354,6 +1354,20 @@ const char* ail_str_slice(const char* s, int64_t start, int64_t end) {
     slot[n] = '\0';
     return slot;
 }
+/* Byte length of the UTF-8 scalar starting at idx (1..4). Invalid or
+   truncated sequences yield 1 so iteration always makes progress and
+   never reads past the NUL terminator. */
+int64_t ail_str_char_len(const char* s, int64_t idx) {
+    if (!s || idx < 0) return 1;
+    const unsigned char* p = (const unsigned char*)s + idx;
+    unsigned char c = p[0];
+    if (c == 0) return 1;
+    int64_t n = (c < 0x80) ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : (c >> 3) == 0x1E ? 4 : 1;
+    for (int64_t i = 1; i < n; i++) {
+        if ((p[i] & 0xC0) != 0x80) return 1;
+    }
+    return n;
+}
 int64_t ail_str_byte_at(const char* s, int64_t idx) {
     if (!s || idx < 0) return -1;
     int64_t len = (int64_t)strlen(s);

@@ -313,7 +313,7 @@ fn unify(pattern: &Ty, actual: &Ty, env: &mut HashMap<String, Ty>, c_like: &Hash
 
 fn builtin_ret_ty(name: &str) -> Ty {
     match name {
-        "str_len" | "str_find" | "str_byte_at" | "str_parse_i64" | "str_hash"
+        "str_len" | "str_find" | "str_byte_at" | "str_char_len" | "str_parse_i64" | "str_hash"
         | "argc" | "now_ns" | "count_lines" | "count_words"
         | "vec_i64_len" | "vec_i64_get" | "vec_i64_pop" | "vec_f64_len"
         | "vec_str_len" | "map_i64_len" | "map_i64_get" | "string_len"
@@ -478,6 +478,10 @@ fn collect_stmt_idents(stmts: &[Stmt], out: &mut HashSet<String>) {
                 collect_expr_idents(end, out);
                 collect_stmt_idents(body, out);
             }
+            Stmt::ForEach { iter, body, .. } => {
+                collect_expr_idents(iter, out);
+                collect_stmt_idents(body, out);
+            }
             Stmt::Loop { body } | Stmt::Spawn { body } => collect_stmt_idents(body, out),
             Stmt::Expr(e) => collect_expr_idents(e, out),
             Stmt::Break | Stmt::Continue => {}
@@ -558,6 +562,10 @@ fn collect_local_defs(stmts: &[Stmt], out: &mut HashSet<String>) {
             }
             Stmt::For { var, body, .. } => {
                 out.insert(var.clone());
+                collect_local_defs(body, out);
+            }
+            Stmt::ForEach { vars, body, .. } => {
+                for v in vars { out.insert(v.clone()); }
                 collect_local_defs(body, out);
             }
             Stmt::If { then_body, else_body, .. } => {
@@ -1771,6 +1779,23 @@ impl<'a> TypeChecker<'a> {
                     self.pop_scope();
                     last_ty = Ty::Void;
                 }
+                Stmt::ForEach { vars, iter, body, line, col } => {
+                    let item_tys = self.iter_item_types(iter, *line, *col);
+                    if item_tys.len() != vars.len() {
+                        self.err("E0201", *line, *col,
+                            format!("for-each binds {} vars but iterator yields {}", vars.len(), item_tys.len()),
+                            "match binding count to iterator");
+                    }
+                    self.push_scope();
+                    for (i, v) in vars.iter().enumerate() {
+                        self.def(v, item_tys.get(i).cloned().unwrap_or(Ty::Any));
+                    }
+                    self.loop_depth += 1;
+                    self.check_stmts(body, false, fn_line, fn_col, false);
+                    self.loop_depth -= 1;
+                    self.pop_scope();
+                    last_ty = Ty::Void;
+                }
                 Stmt::Loop { body } => {
                     self.push_scope();
                     self.loop_depth += 1;
@@ -1814,6 +1839,68 @@ impl<'a> TypeChecker<'a> {
             }
         }
         last_ty
+    }
+
+
+    /// Item types yielded by a for-each head, unwrapping the
+    /// enumerate/take/skip/zip combinators. Errors are E0201.
+    fn iter_item_types(&mut self, iter: &Expr, line: usize, col: usize) -> Vec<Ty> {
+        if let Expr::MethodCall { receiver, method, args } = iter {
+            match method.as_str() {
+                "enumerate" if args.is_empty() => {
+                    let mut inner = self.iter_item_types(receiver, line, col);
+                    let mut out = vec![Ty::Int];
+                    out.append(&mut inner);
+                    return out;
+                }
+                "take" | "skip" if args.len() == 1 => {
+                    let at = self.infer_expr(&args[0], line, col);
+                    if at != Ty::Any && !at.compat_with(&Ty::Int, &self.c_like_enums) {
+                        self.err("E0201", line, col,
+                            format!("{} count expected i64, got {}", method, at.label()),
+                            "use i64 count");
+                    }
+                    return self.iter_item_types(receiver, line, col);
+                }
+                "zip" if args.len() == 1 => {
+                    let a = self.iter_item_types(receiver, line, col);
+                    let b = self.iter_item_types(&args[0], line, col);
+                    if a.len() != 1 || b.len() != 1 {
+                        self.err("E0201", line, col,
+                            "zip needs two single-item iterables".to_string(),
+                            "zip vecs or strings");
+                        return vec![Ty::Any, Ty::Any];
+                    }
+                    return vec![a[0].clone(), b[0].clone()];
+                }
+                "enumerate" | "take" | "skip" | "zip" => {
+                    self.err("E0201", line, col,
+                        format!("bad {} arguments in for-each head", method),
+                        "enumerate() take(n) skip(n) zip(other)");
+                    return vec![Ty::Any];
+                }
+                _ => {}
+            }
+        }
+        // `for x in &v` / `&mut v` iterate the pointee.
+        let inner = match iter {
+            Expr::Unary { op, operand } if op == "&" || op == "&mut" => operand.as_ref(),
+            other => other,
+        };
+        match self.infer_expr(inner, line, col) {
+            Ty::VecI64 => vec![Ty::Int],
+            Ty::VecF64 => vec![Ty::Float],
+            Ty::VecStr => vec![Ty::Str],
+            Ty::Str | Ty::OwnedString => vec![Ty::Str],
+            Ty::MapI64 => vec![Ty::Str, Ty::Int],
+            Ty::Any => vec![Ty::Any],
+            other => {
+                self.err("E0201", line, col,
+                    format!("{} is not iterable", other.label()),
+                    "iterate VecI64/VecF64/VecStr/String/str/MapI64");
+                vec![Ty::Any]
+            }
+        }
     }
 
     fn check_contracts(&mut self, f: &FnDecl, ret_ty: &Ty) {

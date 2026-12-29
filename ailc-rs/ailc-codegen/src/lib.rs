@@ -374,6 +374,22 @@ fn c_var_name(name: &str) -> String {
     }
 }
 
+
+/// Address of an iterated base value: refs already are pointers.
+fn iter_addr(c: &str, ty: &str) -> String {
+    if strip_ref(ty).0 { c.to_string() } else { format!("&{}", c) }
+}
+
+/// (len_fn, get_fn, elem_type) for iterable vec types.
+fn vec_iter_parts(ty: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    match ty {
+        "VecI64" => Some(("ail_vec_i64_len", "ail_vec_i64_get", "i64")),
+        "VecF64" => Some(("ail_vec_f64_len", "ail_vec_f64_get", "f64")),
+        "VecStr" => Some(("ail_vec_str_len", "ail_vec_str_get", "str")),
+        _ => None,
+    }
+}
+
 // ── Closure Metadata ────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
@@ -1482,6 +1498,10 @@ impl<'a> Codegen<'a> {
                     self.scan_expr_for_types(end);
                     self.scan_stmts_for_types(body);
                 }
+                Stmt::ForEach { iter, body, .. } => {
+                    self.scan_expr_for_types(iter);
+                    self.scan_stmts_for_types(body);
+                }
                 Stmt::Loop { body } | Stmt::Spawn { body } => self.scan_stmts_for_types(body),
                 _ => {}
             }
@@ -1847,7 +1867,7 @@ impl<'a> Codegen<'a> {
             Stmt::If { then_body, else_body, .. } => {
                 Self::stmts_contain_spawn(then_body) || Self::stmts_contain_spawn(else_body)
             }
-            Stmt::While { body, .. } | Stmt::For { body, .. } | Stmt::Loop { body } => {
+            Stmt::While { body, .. } | Stmt::For { body, .. } | Stmt::ForEach { body, .. } | Stmt::Loop { body } => {
                 Self::stmts_contain_spawn(body)
             }
             _ => false,
@@ -1940,6 +1960,335 @@ impl<'a> Codegen<'a> {
             body_code,
         };
         Ok(sid)
+    }
+
+    /// Materialize an iterated base expression. Idents (optionally behind
+    /// `&`/`&mut`) are borrowed in place; anything else is evaluated once
+    /// into a temp whose drop is registered in the current scope.
+    /// Returns (c_expr_for_value, ail_type).
+    fn materialize_iter_base(&mut self, e: &Expr, out: &mut String) -> Result<(String, String), String> {
+        let inner = match e {
+            Expr::Unary { op, operand } if op == "&" || op == "&mut" => operand.as_ref(),
+            other => other,
+        };
+        if let Expr::Ident(name) = inner {
+            if let (Some(cv), Some(ty)) = (
+                self.var_c_names.get(name).cloned(),
+                self.var_types.get(name).cloned(),
+            ) {
+                return Ok((cv, ty));
+            }
+        }
+        let (val_c, ty) = self.emit_expr(inner, None)?;
+        self.flush_hoisted(out);
+        let pad = self.pad();
+        let tmp = self.fresh_tmp("iter");
+        let ct = self.c_type(&ty);
+        out.push_str(&format!("{}{} {} = {};\n", pad, ct, tmp, val_c));
+        if self.is_owned_type(&ty) {
+            // Transfer ownership from a tracked temporary, if any.
+            let mut transferred = None;
+            for sc in self.scopes.iter().rev() {
+                if let Some(loc) = sc.iter().rev().find(|l| l.c_name == val_c) {
+                    transferred = Some(loc.live_flag.clone());
+                    break;
+                }
+            }
+            if let Some(lf) = transferred {
+                out.push_str(&format!("{}{} = false;\n", pad, lf));
+            }
+            let lf = format!("__ail_live_{}", tmp);
+            out.push_str(&format!("{}bool {} = true;\n", pad, lf));
+            if let Some(sc) = self.scopes.last_mut() {
+                sc.push(OwnedLocal { c_name: tmp.clone(), live_flag: lf, ail_ty: ty.clone() });
+            }
+        }
+        Ok((tmp, ty))
+    }
+
+    fn emit_foreach(
+        &mut self,
+        vars: &[String],
+        iter: &Expr,
+        body: &[Stmt],
+        out: &mut String,
+    ) -> Result<(), String> {
+        // Flatten combinators: [enumerate] (take|skip)* (base | zip(a, b)).
+        // take/skip on zip sides are folded into the outer window.
+        let mut enumerate = false;
+        let mut skip_exprs: Vec<&Expr> = Vec::new();
+        let mut take_exprs: Vec<&Expr> = Vec::new();
+        let mut cur = iter;
+        loop {
+            match cur {
+                Expr::MethodCall { receiver, method, args } if method == "enumerate" && args.is_empty() => {
+                    enumerate = true;
+                    cur = receiver;
+                }
+                Expr::MethodCall { receiver, method, args } if method == "skip" && args.len() == 1 => {
+                    skip_exprs.push(&args[0]);
+                    cur = receiver;
+                }
+                Expr::MethodCall { receiver, method, args } if method == "take" && args.len() == 1 => {
+                    take_exprs.push(&args[0]);
+                    cur = receiver;
+                }
+                _ => break,
+            }
+        }
+        let zip_sides: Option<(&Expr, &Expr)> = match cur {
+            Expr::MethodCall { receiver, method, args } if method == "zip" && args.len() == 1 => {
+                Some((receiver.as_ref(), &args[0]))
+            }
+            _ => None,
+        };
+
+        let pad = self.pad();
+        out.push_str(&format!("{}{{\n", pad));
+        self.indent += 1;
+        self.scopes.push(Vec::new());
+        let wrap_depth = self.scopes.len();
+
+        // Window bounds (skip/take counts, clamped at 0; take = min).
+        let mut skip_c = "0".to_string();
+        for e in &skip_exprs {
+            let (c, _) = self.emit_expr(e, Some("i64"))?;
+            self.flush_hoisted(out);
+            skip_c = format!("({} + (({}) > 0 ? ({}) : 0))", skip_c, c, c);
+        }
+        let mut take_c: Option<String> = None;
+        for e in &take_exprs {
+            let (c, _) = self.emit_expr(e, Some("i64"))?;
+            self.flush_hoisted(out);
+            let clamped = format!("(({}) > 0 ? ({}) : 0)", c, c);
+            take_c = Some(match take_c {
+                None => clamped,
+                Some(prev) => format!("({} < {} ? {} : {})", prev, clamped, prev, clamped),
+            });
+        }
+
+        // Item declarations: (ail_type, c_initializer) per bound var,
+        // filled once the loop shape is known. `idx` is the loop index
+        // C name for indexed loops; string loops bind via slice.
+        let idx = self.fresh_tmp("i");
+        let mut item_decls: Vec<(String, String)> = Vec::new(); // (ail_ty, init_c)
+        let loop_head: String;
+        let mut loop_pre = String::new(); // inside loop, before item binding
+        let mut loop_post = String::new(); // inside loop, after item binding
+
+        if let Some((a_expr, b_expr)) = zip_sides {
+            let (a_c, a_ty) = self.materialize_iter_base(a_expr, out)?;
+            let (b_c, b_ty) = self.materialize_iter_base(b_expr, out)?;
+            let (a_len, a_get, a_elem) = vec_iter_parts(strip_ref(&a_ty).2)
+                .ok_or_else(|| format!("E0201: zip side {} is not a vec", a_ty))?;
+            let (b_len, b_get, b_elem) = vec_iter_parts(strip_ref(&b_ty).2)
+                .ok_or_else(|| format!("E0201: zip side {} is not a vec", b_ty))?;
+            let a_addr = iter_addr(&a_c, &a_ty);
+            let b_addr = iter_addr(&b_c, &b_ty);
+            let end = self.fresh_tmp("end");
+            let ipad = self.pad();
+            out.push_str(&format!(
+                "{}int64_t {} = {}({}); {{ int64_t __bl = {}({}); if (__bl < {}) {} = __bl; }}\n",
+                ipad, end, a_len, a_addr, b_len, b_addr, end, end
+            ));
+            if let Some(t) = &take_c {
+                out.push_str(&format!(
+                    "{}if ({} + {} < {}) {} = {} + {};\n",
+                    ipad, skip_c, t, end, end, skip_c, t
+                ));
+            }
+            loop_head = format!(
+                "{}for (int64_t {} = {}; {} < {}; {}++) {{\n",
+                ipad, idx, skip_c, idx, end, idx
+            );
+            if enumerate {
+                item_decls.push(("i64".to_string(), format!("{} - ({})", idx, skip_c)));
+            }
+            item_decls.push((a_elem.to_string(), format!("{}({}, {})", a_get, a_addr, idx)));
+            item_decls.push((b_elem.to_string(), format!("{}({}, {})", b_get, b_addr, idx)));
+        } else {
+            let (base_c, base_ty) = self.materialize_iter_base(cur, out)?;
+            let (_, _, inner_ty) = strip_ref(&base_ty);
+            let base_addr = iter_addr(&base_c, &base_ty);
+            let ipad = self.pad();
+            match inner_ty {
+                "VecI64" | "VecF64" | "VecStr" => {
+                    let (len_fn, get_fn, elem) = vec_iter_parts(inner_ty).unwrap();
+                    let end = self.fresh_tmp("end");
+                    out.push_str(&format!("{}int64_t {} = {}({});\n", ipad, end, len_fn, base_addr));
+                    if let Some(t) = &take_c {
+                        out.push_str(&format!(
+                            "{}if ({} + {} < {}) {} = {} + {};\n",
+                            ipad, skip_c, t, end, end, skip_c, t
+                        ));
+                    }
+                    loop_head = format!(
+                        "{}for (int64_t {} = {}; {} < {}; {}++) {{\n",
+                        ipad, idx, skip_c, idx, end, idx
+                    );
+                    if enumerate {
+                        item_decls.push(("i64".to_string(), format!("{} - ({})", idx, skip_c)));
+                    }
+                    item_decls.push((elem.to_string(), format!("{}({}, {})", get_fn, base_addr, idx)));
+                }
+                "MapI64" => {
+                    // Snapshot keys once; values are read live per key.
+                    let keys = self.fresh_tmp("keys");
+                    out.push_str(&format!(
+                        "{}AilVecStr {} = ail_map_i64_keys({});\n",
+                        ipad, keys, base_addr
+                    ));
+                    let lf = format!("__ail_live_{}", keys);
+                    out.push_str(&format!("{}bool {} = true;\n", ipad, lf));
+                    if let Some(sc) = self.scopes.last_mut() {
+                        sc.push(OwnedLocal {
+                            c_name: keys.clone(),
+                            live_flag: lf,
+                            ail_ty: "VecStr".to_string(),
+                        });
+                    }
+                    let end = self.fresh_tmp("end");
+                    out.push_str(&format!("{}int64_t {} = ail_vec_str_len(&{});\n", ipad, end, keys));
+                    if let Some(t) = &take_c {
+                        out.push_str(&format!(
+                            "{}if ({} + {} < {}) {} = {} + {};\n",
+                            ipad, skip_c, t, end, end, skip_c, t
+                        ));
+                    }
+                    loop_head = format!(
+                        "{}for (int64_t {} = {}; {} < {}; {}++) {{\n",
+                        ipad, idx, skip_c, idx, end, idx
+                    );
+                    if enumerate {
+                        item_decls.push(("i64".to_string(), format!("{} - ({})", idx, skip_c)));
+                    }
+                    item_decls.push(("str".to_string(), format!("ail_vec_str_get(&{}, {})", keys, idx)));
+                    // Value needs the key binding; resolved below via marker.
+                    item_decls.push(("i64".to_string(), format!("\u{1}mapval:{}", base_addr)));
+                }
+                "str" | "String" => {
+                    let ptr = if inner_ty == "String" {
+                        format!("ail_string_as_str({})", base_addr)
+                    } else {
+                        base_c.clone()
+                    };
+                    let sp = self.fresh_tmp("sp");
+                    let off = self.fresh_tmp("off");
+                    let seen = self.fresh_tmp("seen");
+                    out.push_str(&format!("{}const char* {} = {};\n", ipad, sp, ptr));
+                    out.push_str(&format!("{}int64_t {} = 0;\n", ipad, off));
+                    // Skip whole scalars before the loop.
+                    out.push_str(&format!(
+                        "{}for (int64_t __sk = 0; __sk < {} && {}[{}] != '\\0'; __sk++) {{ {} += ail_str_char_len({}, {}); }}\n",
+                        ipad, skip_c, sp, off, off, sp, off
+                    ));
+                    out.push_str(&format!("{}int64_t {} = 0;\n", ipad, seen));
+                    let take_cond = match &take_c {
+                        Some(t) => format!(" && {} < {}", seen, t),
+                        None => String::new(),
+                    };
+                    loop_head = format!(
+                        "{}while ({}[{}] != '\\0'{}) {{\n",
+                        ipad, sp, off, take_cond
+                    );
+                    // Advance before the body so `continue` is safe.
+                    let n = self.fresh_tmp("n");
+                    loop_pre = format!(
+                        "{}int64_t {} = ail_str_char_len({}, {});\n",
+                        format!("{}    ", self.pad()), n, sp, off
+                    );
+                    // Item init uses n/off; offset advances right after binding.
+                    if enumerate {
+                        item_decls.push(("i64".to_string(), seen.clone()));
+                    }
+                    item_decls.push((
+                        "str".to_string(),
+                        format!("\u{1}charslice:{}:{}:{}", sp, off, n),
+                    ));
+                    loop_post = format!("{}    {} += {}; {}++;\n", self.pad(), off, n, seen);
+                }
+                other => {
+                    return Err(format!("E0201: {} is not iterable", other));
+                }
+            }
+        }
+
+        if item_decls.len() != vars.len() {
+            return Err(format!(
+                "E0201: for-each binds {} vars but iterator yields {}",
+                vars.len(),
+                item_decls.len()
+            ));
+        }
+
+        out.push_str(&loop_head);
+        self.indent += 1;
+        if !loop_pre.is_empty() {
+            // loop_pre was formatted at the deeper indent already.
+            out.push_str(&loop_pre);
+        }
+        // Bind item vars (unique C names; restore outer bindings after).
+        let mut saved: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+        let mut key_cv: Option<String> = None;
+        for (i, (var, (ty, init))) in vars.iter().zip(item_decls.iter()).enumerate() {
+            let cv = format!("{}_{}", c_var_name(var), self.fresh_tmp("it"));
+            let init_c = if let Some(rest) = init.strip_prefix('\u{1}') {
+                if let Some(map_c) = rest.strip_prefix("mapval:") {
+                    let k = key_cv.clone().unwrap_or_default();
+                    format!("ail_map_i64_get({}, {})", map_c, k)
+                } else if let Some(parts) = rest.strip_prefix("charslice:") {
+                    let p: Vec<&str> = parts.split(':').collect();
+                    format!("ail_str_slice({}, {}, {} + {})", p[0], p[1], p[1], p[2])
+                } else {
+                    init.clone()
+                }
+            } else {
+                init.clone()
+            };
+            if ty == "str" && key_cv.is_none() {
+                key_cv = Some(cv.clone());
+            }
+            let ct = self.c_type(ty);
+            out.push_str(&format!("{}{} {} = {};\n", self.pad(), ct, cv, init_c));
+            out.push_str(&format!("{}(void){};\n", self.pad(), cv));
+            saved.push((
+                var.clone(),
+                self.var_types.insert(var.clone(), ty.clone()),
+                self.var_c_names.insert(var.clone(), cv),
+            ));
+            let _ = i;
+        }
+        // String loops: emit the advance step right after binding.
+        if !loop_post.is_empty() {
+            out.push_str(&loop_post);
+        }
+        self.scopes.push(Vec::new());
+        let loop_depth = self.scopes.len();
+        self.loop_scope_depths.push(loop_depth);
+        for st in body {
+            self.emit_stmt(st, out)?;
+        }
+        self.emit_drops_from_depth(loop_depth - 1, out);
+        self.loop_scope_depths.pop();
+        self.scopes.pop();
+        self.indent -= 1;
+        out.push_str(&format!("{}}}\n", self.pad()));
+        for (var, prev_ty, prev_cv) in saved {
+            match prev_ty {
+                Some(v) => { self.var_types.insert(var.clone(), v); }
+                None => { self.var_types.remove(&var); }
+            }
+            match prev_cv {
+                Some(v) => { self.var_c_names.insert(var.clone(), v); }
+                None => { self.var_c_names.remove(&var); }
+            }
+        }
+        // Drop materialized bases / key snapshots.
+        self.emit_drops_from_depth(wrap_depth - 1, out);
+        self.scopes.pop();
+        self.indent -= 1;
+        out.push_str(&format!("{}}}\n", pad));
+        Ok(())
     }
 
     fn emit_stmt(&mut self, stmt: &Stmt, out: &mut String) -> Result<(), String> {
@@ -2178,6 +2527,9 @@ impl<'a> Codegen<'a> {
                 }
                 out.push_str(&format!("{}}}\n", pad));
                 Ok(())
+            }
+            Stmt::ForEach { vars, iter, body, .. } => {
+                self.emit_foreach(vars, iter, body, out)
             }
             Stmt::Loop { body } => {
                 out.push_str(&format!("{}while (1) {{\n", pad));
@@ -3637,6 +3989,7 @@ impl<'a> Codegen<'a> {
             "str_slice" => (format!("ail_str_slice({}, {}, {})", acs[0], acs[1], acs[2]), "str"),
             "str_split_lines" => (format!("ail_str_split_lines({})", acs[0]), "VecStr"),
             "str_byte_at" => (format!("ail_str_byte_at({}, {})", acs[0], acs[1]), "i64"),
+            "str_char_len" => (format!("ail_str_char_len({}, {})", acs[0], acs[1]), "i64"),
             "str_is_i64" => (format!("ail_str_is_i64({})", acs[0]), "bool"),
             "str_parse_i64" => (format!("ail_str_parse_i64({})", acs[0]), "i64"),
             "str_hash" => (format!("ail_str_hash({})", acs[0]), "i64"),
@@ -4488,6 +4841,12 @@ fn collect_free_vars_stmts(stmts: &[Stmt], bound: &mut HashSet<String>, free: &m
                 collect_free_vars_expr(end, bound, free);
                 let mut b1 = bound.clone();
                 b1.insert(var.clone());
+                collect_free_vars_stmts(body, &mut b1, free);
+            }
+            Stmt::ForEach { vars, iter, body, .. } => {
+                collect_free_vars_expr(iter, bound, free);
+                let mut b1 = bound.clone();
+                for v in vars { b1.insert(v.clone()); }
                 collect_free_vars_stmts(body, &mut b1, free);
             }
             Stmt::Loop { body } | Stmt::Spawn { body } => {

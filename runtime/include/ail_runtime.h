@@ -197,6 +197,7 @@ int64_t ail_str_find(const char* s, const char* needle);
 const char* ail_str_slice(const char* s, int64_t start, int64_t end);
 AilVecStr ail_str_split_lines(const char* s);
 int64_t ail_str_byte_at(const char* s, int64_t idx);
+int64_t ail_str_char_len(const char* s, int64_t idx);
 bool ail_str_is_i64(const char* s);
 int64_t ail_str_parse_i64(const char* s);
 int64_t ail_str_hash(const char* s);

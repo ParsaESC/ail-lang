@@ -591,6 +591,7 @@ fn find_local_var_hover(stmts: &[ailc_parser::Stmt], word: &str) -> Option<Strin
             }
             ailc_parser::Stmt::While { body, .. }
             | ailc_parser::Stmt::For { body, .. }
+            | ailc_parser::Stmt::ForEach { body, .. }
             | ailc_parser::Stmt::Loop { body }
             | ailc_parser::Stmt::Spawn { body } => {
                 if let Some(h) = find_local_var_hover(body, word) {

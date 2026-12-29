@@ -2,12 +2,8 @@
 // Uses: std::net (ephemeral 127.0.0.1:0), std::fs, std::json, MapI64, String
 
 fn snap_serialize(m: &MapI64) -> String {
-    let ks = m.keys();
     let mut out = string_new("");
-    let n = ks.len();
-    for i in 0..n {
-        let k = ks.get(i);
-        let v = m.get(k);
+    for (k, v) in m {
         let esc_k = json_escape(k);
         out.push_str(f"{{\"k\":\"{esc_k.as_str()}\",\"v\":{v}}}\n");
     }
@@ -22,9 +18,7 @@ fn snap_reload(path: str, m: &mut MapI64) -> i64 {
     let lines = str_split_lines(content.as_str());
     m.clear();
     let mut loaded: i64 = 0;
-    let n = lines.len();
-    for i in 0..n {
-        let line = lines.get(i);
+    for line in lines {
         if json_is_valid(line) && json_has_key(line, "k") && json_has_key(line, "v") {
             let k = json_get_str(line, "k");
             let v = json_get_i64(line, "v");

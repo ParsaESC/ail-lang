@@ -111,6 +111,7 @@ pub enum Stmt {
     If { cond: Expr, then_body: Vec<Stmt>, else_body: Vec<Stmt> },
     While { cond: Expr, body: Vec<Stmt> },
     For { var: String, start: Expr, end: Expr, inclusive: bool, body: Vec<Stmt> },
+    ForEach { vars: Vec<String>, iter: Expr, body: Vec<Stmt>, line: usize, col: usize },
     Loop { body: Vec<Stmt> },
     Spawn { body: Vec<Stmt> },
     Break,
@@ -216,6 +217,12 @@ fn count_stmts(stmts: &[Stmt]) -> (usize, usize) {
                 sc += s1;
                 ec += e1;
             }
+            Stmt::ForEach { iter, body, .. } => {
+                ec += count_expr(iter);
+                let (s1, e1) = count_stmts(body);
+                sc += s1;
+                ec += e1;
+            }
             Stmt::Loop { body } | Stmt::Spawn { body } => {
                 let (s1, e1) = count_stmts(body);
                 sc += s1;
@@ -251,6 +258,7 @@ impl Stmt {
             Stmt::If { .. } => "If",
             Stmt::While { .. } => "While",
             Stmt::For { .. } => "For",
+            Stmt::ForEach { .. } => "ForEach",
             Stmt::Loop { .. } => "Loop",
             Stmt::Spawn { .. } => "Spawn",
             Stmt::Break => "Break",
@@ -1568,19 +1576,33 @@ fn parse_enum(&mut self, is_pub: bool) -> Result<EnumDecl, String> {
                 Ok(Stmt::Loop { body })
             }
             "FOR" => {
-                self.advance();
-                let var = self.expect("IDENT")?.value;
+                let ftok = self.advance().clone();
+                // `for x in ...` or `for (k, v) in ...`
+                let mut vars = Vec::new();
+                if self.eat("LPAREN") {
+                    loop {
+                        vars.push(self.expect("IDENT")?.value);
+                        if !self.eat("COMMA") { break; }
+                    }
+                    self.expect("RPAREN")?;
+                } else {
+                    vars.push(self.expect("IDENT")?.value);
+                }
                 self.expect("IN")?;
                 let start = self.parse_expr()?;
-                let (inclusive, end) = if self.eat("DOTDOTEQ") {
-                    (true, self.parse_expr()?)
-                } else if self.eat("DOTDOT") {
-                    (false, self.parse_expr()?)
+                if self.cur().kind == "DOTDOTEQ" || self.cur().kind == "DOTDOT" {
+                    if vars.len() != 1 {
+                        return Err(format!("E0002: range for takes one variable at {}:{}", ftok.span.line, ftok.span.col));
+                    }
+                    let inclusive = self.eat("DOTDOTEQ");
+                    if !inclusive { self.expect("DOTDOT")?; }
+                    let end = self.parse_expr()?;
+                    let body = self.parse_block()?;
+                    Ok(Stmt::For { var: vars.into_iter().next().unwrap(), start, end, inclusive, body })
                 } else {
-                    (false, Expr::Int("0".to_string()))
-                };
-                let body = self.parse_block()?;
-                Ok(Stmt::For { var, start, end, inclusive, body })
+                    let body = self.parse_block()?;
+                    Ok(Stmt::ForEach { vars, iter: start, body, line: ftok.span.line, col: ftok.span.col })
+                }
             }
             "SPAWN" => {
                 self.advance();
@@ -2165,6 +2187,10 @@ pub fn concurrency_warnings(prog: &ProgramSummary) -> Vec<Diag> {
                     walk_expr(end, f, out);
                     walk_stmts(body, f, out);
                 }
+                Stmt::ForEach { iter, body, .. } => {
+                    walk_expr(iter, f, out);
+                    walk_stmts(body, f, out);
+                }
                 Stmt::Loop { body } => walk_stmts(body, f, out),
                 Stmt::Expr(e) => walk_expr(e, f, out),
                 Stmt::Break | Stmt::Continue => {}
@@ -2378,6 +2404,13 @@ impl<'a> SymbolChecker<'a> {
                     self.check_expr(end);
                     self.push_scope();
                     self.define_local(var);
+                    self.check_stmts(body);
+                    self.pop_scope();
+                }
+                Stmt::ForEach { vars, iter, body, .. } => {
+                    self.check_expr(iter);
+                    self.push_scope();
+                    for v in vars { self.define_local(v); }
                     self.check_stmts(body);
                     self.pop_scope();
                 }
@@ -3025,6 +3058,45 @@ impl<'a> Stage4Checker<'a> {
         }
     }
 
+
+    /// Item types for a for-each head in this lightweight pass (mirrors
+    /// ailc-typeck, which owns arity/iterability diagnostics).
+    fn simple_iter_types(&mut self, iter: &Expr, line: usize, col: usize) -> Vec<SimpleTy> {
+        if let Expr::MethodCall { receiver, method, args } = iter {
+            match method.as_str() {
+                "enumerate" if args.is_empty() => {
+                    let mut out = vec![SimpleTy::Int];
+                    out.extend(self.simple_iter_types(receiver, line, col));
+                    return out;
+                }
+                "take" | "skip" if args.len() == 1 => {
+                    self.infer_expr(&args[0], line, col);
+                    return self.simple_iter_types(receiver, line, col);
+                }
+                "zip" if args.len() == 1 => {
+                    let a = self.simple_iter_types(receiver, line, col);
+                    let b = self.simple_iter_types(&args[0], line, col);
+                    return vec![
+                        a.into_iter().next().unwrap_or(SimpleTy::Any),
+                        b.into_iter().next().unwrap_or(SimpleTy::Any),
+                    ];
+                }
+                _ => {}
+            }
+        }
+        let inner = match iter {
+            Expr::Unary { op, operand } if op == "&" || op == "&mut" => operand.as_ref(),
+            other => other,
+        };
+        match self.infer_expr(inner, line, col) {
+            SimpleTy::VecI64 => vec![SimpleTy::Int],
+            SimpleTy::VecF64 => vec![SimpleTy::Float],
+            SimpleTy::VecStr | SimpleTy::Str | SimpleTy::OwnedString => vec![SimpleTy::Str],
+            SimpleTy::MapI64 => vec![SimpleTy::Str, SimpleTy::Int],
+            _ => vec![SimpleTy::Any],
+        }
+    }
+
     fn check_stmts(&mut self, stmts: &[Stmt], is_fn_body: bool, fn_line: usize, fn_col: usize) {
         let len = stmts.len();
         for (idx, st) in stmts.iter().enumerate() {
@@ -3088,6 +3160,15 @@ impl<'a> Stage4Checker<'a> {
                     self.infer_expr(end, fn_line, fn_col);
                     self.push_scope();
                     self.def(var, SimpleTy::Int);
+                    self.check_stmts(body, false, fn_line, fn_col);
+                    self.pop_scope();
+                }
+                Stmt::ForEach { vars, iter, body, line, col } => {
+                    let item_tys = self.simple_iter_types(iter, *line, *col);
+                    self.push_scope();
+                    for (i, v) in vars.iter().enumerate() {
+                        self.def(v, item_tys.get(i).cloned().unwrap_or(SimpleTy::Any));
+                    }
                     self.check_stmts(body, false, fn_line, fn_col);
                     self.pop_scope();
                 }
