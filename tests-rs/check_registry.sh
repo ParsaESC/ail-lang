@@ -10,6 +10,14 @@ trap 'rm -rf "$TMP"' EXIT
 export AIL_CACHE_DIR="$TMP/cache"
 export GIT_AUTHOR_NAME=ail-test GIT_AUTHOR_EMAIL=ail@test GIT_COMMITTER_NAME=ail-test GIT_COMMITTER_EMAIL=ail@test
 FAIL=0
+# sha256sum is GNU; macOS ships shasum.
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | cut -d' ' -f1
+    else
+        shasum -a 256 "$1" | cut -d' ' -f1
+    fi
+}
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; FAIL=1; }
 
@@ -112,8 +120,8 @@ rm -rf "$AIL_CACHE_DIR"
 mkdir -p "$TMP/evil"
 printf 'pub fn evil() -> i64 = 0;\n' > "$TMP/evil/evil.ail"
 tar -czf "$TMP/registry/evil-0.1.0.tar.gz" -C "$TMP/evil" --transform 's,^evil,../evil,' evil.ail 2>/dev/null \
-  || tar -czf "$TMP/registry/evil-0.1.0.tar.gz" -C "$TMP" evil/evil.ail
-ESHA=$(sha256sum "$TMP/registry/evil-0.1.0.tar.gz" | cut -d' ' -f1)
+  || tar -czf "$TMP/registry/evil-0.1.0.tar.gz" -C "$TMP/evil" -s ',^evil,../evil,' evil.ail
+ESHA=$(sha256_of "$TMP/registry/evil-0.1.0.tar.gz")
 cat > "$TMP/registry/index.json" <<EOF
 {"packages":{"evil":{"versions":{"0.1.0":{"tarball":"evil-0.1.0.tar.gz","sha256":"$ESHA"}}}}}
 EOF

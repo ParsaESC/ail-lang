@@ -15,7 +15,14 @@ trap 'rm -rf "$TMP"' EXIT
 RUNS=${BENCH_RUNS:-5}
 export PYTHONDONTWRITEBYTECODE=1
 
-now_ms() { date +%s%N | awk '{printf "%d", $1/1000000}'; }
+# date +%N is GNU-only (BSD/macOS prints literal N); fall back to seconds.
+now_ms() {
+  _ns=$(date +%s%N 2>/dev/null)
+  case "$_ns" in
+    *[!0-9]*|'') echo $(( $(date +%s) * 1000 )) ;;
+    *) echo $(( _ns / 1000000 )) ;;
+  esac
+}
 median() { sort -n | awk '{a[NR]=$1} END{if(NR==0)print 0; else if(NR%2)print a[(NR+1)/2]; else printf "%.1f",(a[NR/2]+a[NR/2+1])/2}'; }
 timed_median_ms() { # $@ = command; prints median wall ms over $RUNS runs
   i=0; : > "$TMP/times"

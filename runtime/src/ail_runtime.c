@@ -500,7 +500,9 @@ int64_t ail_bench_actor_msgs(int64_t n_msgs) {
     return ail_bench_channel_ops(n_msgs);
 }
 
+#if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("O3,fast-math")))
+#endif
 double ail_parallel_map_reduce_f64(int64_t n) {
     double sum = 0.0;
     #pragma omp parallel for simd reduction(+:sum) schedule(static)

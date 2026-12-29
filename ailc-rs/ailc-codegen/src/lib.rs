@@ -45,6 +45,50 @@ pub fn emit_c(prog: &ProgramSummary, opts: &CodegenOptions) -> Result<String, St
     cg.generate()
 }
 
+/// Strip parentheses that wrap the whole C expression. Generated
+/// conditions are fully parenthesized (`((a) == (b))`); embedding one in
+/// `if (...)` trips clang's -Wparentheses-equality under -Werror on
+/// macOS, where cc is clang. Only strips when the first '(' matches the
+/// final ')' (string/char literals respected).
+fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        let t = s.trim();
+        let b = t.as_bytes();
+        if b.len() < 2 || b[0] != b'(' || b[b.len() - 1] != b')' {
+            return t;
+        }
+        let mut depth = 0i32;
+        let mut in_str = false;
+        let mut in_chr = false;
+        let mut esc = false;
+        let mut wraps = true;
+        for (i, &c) in b.iter().enumerate() {
+            if esc {
+                esc = false;
+                continue;
+            }
+            match c {
+                b'\\' if in_str || in_chr => esc = true,
+                b'"' if !in_chr => in_str = !in_str,
+                b'\'' if !in_str => in_chr = !in_chr,
+                b'(' if !in_str && !in_chr => depth += 1,
+                b')' if !in_str && !in_chr => {
+                    depth -= 1;
+                    if depth == 0 && i != b.len() - 1 {
+                        wraps = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !wraps || depth != 0 {
+            return t;
+        }
+        s = &t[1..t.len() - 1];
+    }
+}
+
 // ── Type Helpers ────────────────────────────────────────────────────────
 
 fn is_primitive_type(ty: &str) -> bool {
@@ -1234,17 +1278,17 @@ impl<'a> Codegen<'a> {
                     let opt = format!("Option<{}>", elem);
                     self.ensure_type_registered(&opt);
                     let oct = self.c_type(&opt);
-                    out.push_str(&format!("static inline {} {}_new(void);\n", c, p));
-                    out.push_str(&format!("static inline void {}_push({}* v, {} x);\n", p, c, ect));
-                    out.push_str(&format!("static inline {}* {}_get(const {}* v, int64_t i);\n", ect, p, c));
-                    out.push_str(&format!("static inline {} {}_pop({}* v);\n", oct, p, c));
-                    out.push_str(&format!("static inline void {}_set({}* v, int64_t i, {} x);\n", p, c, ect));
-                    out.push_str(&format!("static inline void {}_clear({}* v);\n", p, c));
-                    out.push_str(&format!("static inline void {}_drop({}* v);\n", p, c));
+                    out.push_str(&format!("static inline AIL_UNUSED_FN {} {}_new(void);\n", c, p));
+                    out.push_str(&format!("static inline AIL_UNUSED_FN void {}_push({}* v, {} x);\n", p, c, ect));
+                    out.push_str(&format!("static inline AIL_UNUSED_FN {}* {}_get(const {}* v, int64_t i);\n", ect, p, c));
+                    out.push_str(&format!("static inline AIL_UNUSED_FN {} {}_pop({}* v);\n", oct, p, c));
+                    out.push_str(&format!("static inline AIL_UNUSED_FN void {}_set({}* v, int64_t i, {} x);\n", p, c, ect));
+                    out.push_str(&format!("static inline AIL_UNUSED_FN void {}_clear({}* v);\n", p, c));
+                    out.push_str(&format!("static inline AIL_UNUSED_FN void {}_drop({}* v);\n", p, c));
                     let xct = if ect.starts_with("const ") { format!("{}*", ect) } else { format!("const {}*", ect) };
-                    out.push_str(&format!("static inline bool {}_contains(const {}* v, {} x);\n", p, c, xct));
-                    out.push_str(&format!("static inline void {}_sort({}* v);\n", p, c));
-                    out.push_str(&format!("static inline {} {}_clone(const {}* v);\n", c, p, c));
+                    out.push_str(&format!("static inline AIL_UNUSED_FN bool {}_contains(const {}* v, {} x);\n", p, c, xct));
+                    out.push_str(&format!("static inline AIL_UNUSED_FN void {}_sort({}* v);\n", p, c));
+                    out.push_str(&format!("static inline AIL_UNUSED_FN {} {}_clone(const {}* v);\n", c, p, c));
                 }
                 CollKind::Map(k, v) => {
                     let kct = if k == "str" { "const char*".to_string() } else { self.c_type(k) };
@@ -1259,22 +1303,22 @@ impl<'a> Codegen<'a> {
                     };
                     self.ensure_type_registered(&keys_ty);
                     let keys_ct = self.c_type(&keys_ty);
-                    out.push_str(&format!("static inline {} {}_new(void);\n", c, p));
-                    out.push_str(&format!("static inline bool {}_insert({}* m, {} key, {} val);\n", p, c, kct, vct));
-                    out.push_str(&format!("static inline {} {}_get(const {}* m, {} key);\n", oct, p, c, kct));
-                    out.push_str(&format!("static inline bool {}_has(const {}* m, {} key);\n", p, c, kct));
-                    out.push_str(&format!("static inline bool {}_del({}* m, {} key);\n", p, c, kct));
-                    out.push_str(&format!("static inline void {}_clear({}* m);\n", p, c));
-                    out.push_str(&format!("static inline {} {}_keys(const {}* m);\n", keys_ct, p, c));
-                    out.push_str(&format!("static inline void {}_drop({}* m);\n", p, c));
-                    out.push_str(&format!("static inline {} {}_clone(const {}* m);\n", c, p, c));
+                    out.push_str(&format!("static inline AIL_UNUSED_FN {} {}_new(void);\n", c, p));
+                    out.push_str(&format!("static inline AIL_UNUSED_FN bool {}_insert({}* m, {} key, {} val);\n", p, c, kct, vct));
+                    out.push_str(&format!("static inline AIL_UNUSED_FN {} {}_get(const {}* m, {} key);\n", oct, p, c, kct));
+                    out.push_str(&format!("static inline AIL_UNUSED_FN bool {}_has(const {}* m, {} key);\n", p, c, kct));
+                    out.push_str(&format!("static inline AIL_UNUSED_FN bool {}_del({}* m, {} key);\n", p, c, kct));
+                    out.push_str(&format!("static inline AIL_UNUSED_FN void {}_clear({}* m);\n", p, c));
+                    out.push_str(&format!("static inline AIL_UNUSED_FN {} {}_keys(const {}* m);\n", keys_ct, p, c));
+                    out.push_str(&format!("static inline AIL_UNUSED_FN void {}_drop({}* m);\n", p, c));
+                    out.push_str(&format!("static inline AIL_UNUSED_FN {} {}_clone(const {}* m);\n", c, p, c));
                 }
             }
         }
         for ty in &self.clone_needed.clone() {
             let ct = self.c_type(ty);
             out.push_str(&format!(
-                "static inline {} __ail_clone_{}(const {}* p);\n",
+                "static inline AIL_UNUSED_FN {} __ail_clone_{}(const {}* p);\n",
                 ct,
                 mangle_type_name(ty),
                 ct
@@ -1283,7 +1327,7 @@ impl<'a> Codegen<'a> {
         for ty in &self.eq_needed.clone() {
             let ct = self.c_type(ty);
             out.push_str(&format!(
-                "static inline bool __ail_eq_{}(const {}* a, const {}* b);\n",
+                "static inline AIL_UNUSED_FN bool __ail_eq_{}(const {}* a, const {}* b);\n",
                 mangle_type_name(ty),
                 ct,
                 ct
@@ -1315,30 +1359,31 @@ impl<'a> Codegen<'a> {
                     let clone_elem = self.clone_expr(elem, "&v->data[i]").unwrap_or_else(|_| {
                         format!("(ail_panic(\"E0205: element type is not Clone\"), ({}){{0}})", ect)
                     });
-                    let eq_elem = self.eq_expr(elem, "&v->data[i]", "x");
+                    let eq_raw = self.eq_expr(elem, "&v->data[i]", "x");
+                    let eq_elem = strip_outer_parens(&eq_raw).to_string();
                     out.push_str(&format!(
-                        "static inline {c} {p}_new(void) {{ {c} v = {{ NULL, 0, 0 }}; return v; }}\n"
+                        "static inline AIL_UNUSED_FN {c} {p}_new(void) {{ {c} v = {{ NULL, 0, 0 }}; return v; }}\n"
                     ));
                     out.push_str(&format!(
-                        "static inline void {p}_push({c}* v, {ect} x) {{\n    if (v->len == v->cap) {{\n        int64_t nc = v->cap > 0 ? v->cap * 2 : 8;\n        {ect}* nd = ({ect}*)realloc(v->data, (size_t)nc * sizeof({ect}));\n        if (!nd) ail_panic(\"Vec OOM\");\n        v->data = nd; v->cap = nc;\n    }}\n    v->data[v->len++] = x;\n}}\n"
+                        "static inline AIL_UNUSED_FN void {p}_push({c}* v, {ect} x) {{\n    if (v->len == v->cap) {{\n        int64_t nc = v->cap > 0 ? v->cap * 2 : 8;\n        {ect}* nd = ({ect}*)realloc(v->data, (size_t)nc * sizeof({ect}));\n        if (!nd) ail_panic(\"Vec OOM\");\n        v->data = nd; v->cap = nc;\n    }}\n    v->data[v->len++] = x;\n}}\n"
                     ));
                     out.push_str(&format!(
-                        "static inline {ect}* {p}_get(const {c}* v, int64_t i) {{\n    if (i < 0 || i >= v->len) ail_panic(\"Vec index out of bounds\");\n    return &v->data[i];\n}}\n"
+                        "static inline AIL_UNUSED_FN {ect}* {p}_get(const {c}* v, int64_t i) {{\n    if (i < 0 || i >= v->len) ail_panic(\"Vec index out of bounds\");\n    return &v->data[i];\n}}\n"
                     ));
                     out.push_str(&format!(
-                        "static inline {oct} {p}_pop({c}* v) {{\n    {oct} o = {{0}};\n    if (v->len > 0) {{ v->len--; o.tag = {otag}_TAG_Some; o.data.v_Some.f0 = v->data[v->len]; }} else {{ o.tag = {otag}_TAG_None; }}\n    return o;\n}}\n"
+                        "static inline AIL_UNUSED_FN {oct} {p}_pop({c}* v) {{\n    {oct} o = {{0}};\n    if (v->len > 0) {{ v->len--; o.tag = {otag}_TAG_Some; o.data.v_Some.f0 = v->data[v->len]; }} else {{ o.tag = {otag}_TAG_None; }}\n    return o;\n}}\n"
                     ));
                     let drop_old = self
                         .drop_call_for_type(elem, "&v->data[i]")
                         .unwrap_or_default();
                     out.push_str(&format!(
-                        "static inline void {p}_set({c}* v, int64_t i, {ect} x) {{\n    if (i < 0 || i >= v->len) ail_panic(\"Vec index out of bounds\");\n    {drop_old}\n    v->data[i] = x;\n}}\n"
+                        "static inline AIL_UNUSED_FN void {p}_set({c}* v, int64_t i, {ect} x) {{\n    if (i < 0 || i >= v->len) ail_panic(\"Vec index out of bounds\");\n    {drop_old}\n    v->data[i] = x;\n}}\n"
                     ));
                     out.push_str(&format!(
-                        "static inline void {p}_clear({c}* v) {{\n    for (int64_t i = 0; i < v->len; i++) {{ {drop_elem} }}\n    v->len = 0;\n}}\n"
+                        "static inline AIL_UNUSED_FN void {p}_clear({c}* v) {{\n    for (int64_t i = 0; i < v->len; i++) {{ {drop_elem} }}\n    v->len = 0;\n}}\n"
                     ));
                     out.push_str(&format!(
-                        "static inline void {p}_drop({c}* v) {{\n    if (!v) return;\n    {p}_clear(v);\n    free(v->data);\n    v->data = NULL; v->len = 0; v->cap = 0;\n}}\n"
+                        "static inline AIL_UNUSED_FN void {p}_drop({c}* v) {{\n    if (!v) return;\n    {p}_clear(v);\n    free(v->data);\n    v->data = NULL; v->len = 0; v->cap = 0;\n}}\n"
                     ));
                     let xct = if ect.starts_with("const ") {
                         format!("{}*", ect)
@@ -1346,7 +1391,7 @@ impl<'a> Codegen<'a> {
                         format!("const {}*", ect)
                     };
                     out.push_str(&format!(
-                        "static inline bool {p}_contains(const {c}* v, {xct} x) {{\n    for (int64_t i = 0; i < v->len; i++) {{ if ({eq_elem}) return true; }}\n    return false;\n}}\n"
+                        "static inline AIL_UNUSED_FN bool {p}_contains(const {c}* v, {xct} x) {{\n    for (int64_t i = 0; i < v->len; i++) {{ if ({eq_elem}) return true; }}\n    return false;\n}}\n"
                     ));
                     // sort: scalar/str/String only (typeck enforces)
                     match elem.as_str() {
@@ -1355,7 +1400,7 @@ impl<'a> Codegen<'a> {
                                 "static int {p}_cmp(const void* a, const void* b) {{ {ect} x = *(const {ect}*)a; {ect} y = *(const {ect}*)b; return (x > y) - (x < y); }}\n"
                             ));
                             out.push_str(&format!(
-                                "static inline void {p}_sort({c}* v) {{ if (v->len > 1) qsort(v->data, (size_t)v->len, sizeof({ect}), {p}_cmp); }}\n"
+                                "static inline AIL_UNUSED_FN void {p}_sort({c}* v) {{ if (v->len > 1) qsort(v->data, (size_t)v->len, sizeof({ect}), {p}_cmp); }}\n"
                             ));
                         }
                         "str" => {
@@ -1363,7 +1408,7 @@ impl<'a> Codegen<'a> {
                                 "static int {p}_cmp(const void* a, const void* b) {{ return strcmp(*(const char* const*)a, *(const char* const*)b); }}\n"
                             ));
                             out.push_str(&format!(
-                                "static inline void {p}_sort({c}* v) {{ if (v->len > 1) qsort(v->data, (size_t)v->len, sizeof({ect}), {p}_cmp); }}\n"
+                                "static inline AIL_UNUSED_FN void {p}_sort({c}* v) {{ if (v->len > 1) qsort(v->data, (size_t)v->len, sizeof({ect}), {p}_cmp); }}\n"
                             ));
                         }
                         "String" => {
@@ -1371,17 +1416,17 @@ impl<'a> Codegen<'a> {
                                 "static int {p}_cmp(const void* a, const void* b) {{ return strcmp(ail_string_as_str((const AilString*)a), ail_string_as_str((const AilString*)b)); }}\n"
                             ));
                             out.push_str(&format!(
-                                "static inline void {p}_sort({c}* v) {{ if (v->len > 1) qsort(v->data, (size_t)v->len, sizeof({ect}), {p}_cmp); }}\n"
+                                "static inline AIL_UNUSED_FN void {p}_sort({c}* v) {{ if (v->len > 1) qsort(v->data, (size_t)v->len, sizeof({ect}), {p}_cmp); }}\n"
                             ));
                         }
                         _ => {
                             out.push_str(&format!(
-                                "static inline void {p}_sort({c}* v) {{ (void)v; ail_panic(\"Vec sort needs scalar/str/String elements\"); }}\n"
+                                "static inline AIL_UNUSED_FN void {p}_sort({c}* v) {{ (void)v; ail_panic(\"Vec sort needs scalar/str/String elements\"); }}\n"
                             ));
                         }
                     }
                     out.push_str(&format!(
-                        "static inline {c} {p}_clone(const {c}* v) {{\n    {c} out = {p}_new();\n    for (int64_t i = 0; i < v->len; i++) {p}_push(&out, {clone_elem});\n    return out;\n}}\n\n"
+                        "static inline AIL_UNUSED_FN {c} {p}_clone(const {c}* v) {{\n    {c} out = {p}_new();\n    for (int64_t i = 0; i < v->len; i++) {p}_push(&out, {clone_elem});\n    return out;\n}}\n\n"
                     ));
                 }
                 CollKind::Map(k, v) => {
@@ -1427,28 +1472,28 @@ impl<'a> Codegen<'a> {
                         format!("(ail_panic(\"E0205: value type is not Clone\"), ({}){{0}})", vct)
                     });
                     out.push_str(&format!(
-                        "static inline {c} {p}_new(void) {{ {c} m = {{ NULL, 0, 0, 0 }}; return m; }}\n"
+                        "static inline AIL_UNUSED_FN {c} {p}_new(void) {{ {c} m = {{ NULL, 0, 0, 0 }}; return m; }}\n"
                     ));
                     out.push_str(&format!(
-                        "static inline int64_t {p}_find(const {c}* m, {kct} key) {{\n    if (!m || m->cap == 0 || m->len == 0) return -1;\n    uint64_t mask = (uint64_t)(m->cap - 1);\n    uint64_t idx = {hash} & mask;\n    for (int64_t step = 0; step < m->cap; step++) {{\n        uint8_t st = m->entries[idx].state;\n        if (st == 0) return -1;\n        if (st == 1 && {key_eq}) return (int64_t)idx;\n        idx = (idx + 1) & mask;\n    }}\n    return -1;\n}}\n"
+                        "static inline AIL_UNUSED_FN int64_t {p}_find(const {c}* m, {kct} key) {{\n    if (!m || m->cap == 0 || m->len == 0) return -1;\n    uint64_t mask = (uint64_t)(m->cap - 1);\n    uint64_t idx = {hash} & mask;\n    for (int64_t step = 0; step < m->cap; step++) {{\n        uint8_t st = m->entries[idx].state;\n        if (st == 0) return -1;\n        if (st == 1 && {key_eq}) return (int64_t)idx;\n        idx = (idx + 1) & mask;\n    }}\n    return -1;\n}}\n"
                     ));
                     out.push_str(&format!(
-                        "static inline void {p}_rehash({c}* m, int64_t ncap) {{\n    {c}_entry* ne = ({c}_entry*)calloc((size_t)ncap, sizeof({c}_entry));\n    if (!ne) ail_panic(\"HashMap OOM\");\n    uint64_t mask = (uint64_t)(ncap - 1);\n    for (int64_t i = 0; i < m->cap; i++) {{\n        if (m->entries[i].state == 1) {{\n            {kct} key = m->entries[i].key;\n            uint64_t idx = {hash} & mask;\n            while (ne[idx].state == 1) idx = (idx + 1) & mask;\n            ne[idx] = m->entries[i];\n        }}\n    }}\n    free(m->entries);\n    m->entries = ne; m->cap = ncap; m->used = m->len;\n}}\n"
+                        "static inline AIL_UNUSED_FN void {p}_rehash({c}* m, int64_t ncap) {{\n    {c}_entry* ne = ({c}_entry*)calloc((size_t)ncap, sizeof({c}_entry));\n    if (!ne) ail_panic(\"HashMap OOM\");\n    uint64_t mask = (uint64_t)(ncap - 1);\n    for (int64_t i = 0; i < m->cap; i++) {{\n        if (m->entries[i].state == 1) {{\n            {kct} key = m->entries[i].key;\n            uint64_t idx = {hash} & mask;\n            while (ne[idx].state == 1) idx = (idx + 1) & mask;\n            ne[idx] = m->entries[i];\n        }}\n    }}\n    free(m->entries);\n    m->entries = ne; m->cap = ncap; m->used = m->len;\n}}\n"
                     ));
                     out.push_str(&format!(
-                        "static inline bool {p}_insert({c}* m, {kct} key, {vct} val) {{\n    if (m->cap == 0) {p}_rehash(m, 16);\n    else if ((m->used + 1) * 10 >= m->cap * 7) {p}_rehash(m, m->len * 2 >= m->cap ? m->cap * 2 : m->cap);\n    int64_t slot = {p}_find(m, key);\n    if (slot >= 0) {{ {drop_val_slot} m->entries[slot].val = val; return false; }}\n    uint64_t mask = (uint64_t)(m->cap - 1);\n    uint64_t idx = {hash} & mask;\n    int64_t first_tomb = -1;\n    while (true) {{\n        uint8_t st = m->entries[idx].state;\n        if (st == 0) {{\n            int64_t dst = first_tomb >= 0 ? first_tomb : (int64_t)idx;\n            if (m->entries[dst].state == 0) m->used++;\n            {key_store}\n            m->entries[dst].val = val;\n            m->entries[dst].state = 1;\n            m->len++;\n            return true;\n        }}\n        if (st == 2 && first_tomb < 0) first_tomb = (int64_t)idx;\n        idx = (idx + 1) & mask;\n    }}\n}}\n"
+                        "static inline AIL_UNUSED_FN bool {p}_insert({c}* m, {kct} key, {vct} val) {{\n    if (m->cap == 0) {p}_rehash(m, 16);\n    else if ((m->used + 1) * 10 >= m->cap * 7) {p}_rehash(m, m->len * 2 >= m->cap ? m->cap * 2 : m->cap);\n    int64_t slot = {p}_find(m, key);\n    if (slot >= 0) {{ {drop_val_slot} m->entries[slot].val = val; return false; }}\n    uint64_t mask = (uint64_t)(m->cap - 1);\n    uint64_t idx = {hash} & mask;\n    int64_t first_tomb = -1;\n    while (true) {{\n        uint8_t st = m->entries[idx].state;\n        if (st == 0) {{\n            int64_t dst = first_tomb >= 0 ? first_tomb : (int64_t)idx;\n            if (m->entries[dst].state == 0) m->used++;\n            {key_store}\n            m->entries[dst].val = val;\n            m->entries[dst].state = 1;\n            m->len++;\n            return true;\n        }}\n        if (st == 2 && first_tomb < 0) first_tomb = (int64_t)idx;\n        idx = (idx + 1) & mask;\n    }}\n}}\n"
                     ));
                     out.push_str(&format!(
-                        "static inline {oct} {p}_get(const {c}* m, {kct} key) {{\n    {oct} o = {{0}};\n    int64_t slot = {p}_find(m, key);\n    if (slot >= 0) {{ o.tag = {otag}_TAG_Some; o.data.v_Some.f0 = &m->entries[slot].val; }} else {{ o.tag = {otag}_TAG_None; }}\n    return o;\n}}\n"
+                        "static inline AIL_UNUSED_FN {oct} {p}_get(const {c}* m, {kct} key) {{\n    {oct} o = {{0}};\n    int64_t slot = {p}_find(m, key);\n    if (slot >= 0) {{ o.tag = {otag}_TAG_Some; o.data.v_Some.f0 = &m->entries[slot].val; }} else {{ o.tag = {otag}_TAG_None; }}\n    return o;\n}}\n"
                     ));
                     out.push_str(&format!(
-                        "static inline bool {p}_has(const {c}* m, {kct} key) {{ return {p}_find(m, key) >= 0; }}\n"
+                        "static inline AIL_UNUSED_FN bool {p}_has(const {c}* m, {kct} key) {{ return {p}_find(m, key) >= 0; }}\n"
                     ));
                     out.push_str(&format!(
-                        "static inline bool {p}_del({c}* m, {kct} key) {{\n    int64_t slot = {p}_find(m, key);\n    if (slot < 0) return false;\n    {key_free_slot}\n    {drop_val_slot}\n    m->entries[slot].state = 2;\n    m->len--;\n    return true;\n}}\n"
+                        "static inline AIL_UNUSED_FN bool {p}_del({c}* m, {kct} key) {{\n    int64_t slot = {p}_find(m, key);\n    if (slot < 0) return false;\n    {key_free_slot}\n    {drop_val_slot}\n    m->entries[slot].state = 2;\n    m->len--;\n    return true;\n}}\n"
                     ));
                     out.push_str(&format!(
-                        "static inline void {p}_clear({c}* m) {{\n    if (!m || !m->entries) return;\n    for (int64_t i = 0; i < m->cap; i++) {{\n        if (m->entries[i].state == 1) {{ {key_free} {drop_val} }}\n        m->entries[i].state = 0;\n    }}\n    m->len = 0; m->used = 0;\n}}\n"
+                        "static inline AIL_UNUSED_FN void {p}_clear({c}* m) {{\n    if (!m || !m->entries) return;\n    for (int64_t i = 0; i < m->cap; i++) {{\n        if (m->entries[i].state == 1) {{ {key_free} {drop_val} }}\n        m->entries[i].state = 0;\n    }}\n    m->len = 0; m->used = 0;\n}}\n"
                     ));
                     // keys(): Vec<String> for str keys (owned snapshot),
                     // Vec<i64> for i64 keys.
@@ -1456,21 +1501,21 @@ impl<'a> Codegen<'a> {
                         let keys_ct = self.c_type("Vec<String>");
                         let keys_p = format!("__ail_coll_{}", mangle_type_name("Vec<String>"));
                         out.push_str(&format!(
-                            "static inline {keys_ct} {p}_keys(const {c}* m) {{\n    {keys_ct} out = {keys_p}_new();\n    for (int64_t i = 0; i < m->cap; i++) if (m->entries[i].state == 1) {keys_p}_push(&out, ail_string_from(m->entries[i].key));\n    return out;\n}}\n"
+                            "static inline AIL_UNUSED_FN {keys_ct} {p}_keys(const {c}* m) {{\n    {keys_ct} out = {keys_p}_new();\n    for (int64_t i = 0; i < m->cap; i++) if (m->entries[i].state == 1) {keys_p}_push(&out, ail_string_from(m->entries[i].key));\n    return out;\n}}\n"
                         ));
                     } else {
                         let keys_ty = format!("Vec<{}>", k);
                         let keys_ct = self.c_type(&keys_ty);
                         let keys_p = format!("__ail_coll_{}", mangle_type_name(&keys_ty));
                         out.push_str(&format!(
-                            "static inline {keys_ct} {p}_keys(const {c}* m) {{\n    {keys_ct} out = {keys_p}_new();\n    for (int64_t i = 0; i < m->cap; i++) if (m->entries[i].state == 1) {keys_p}_push(&out, m->entries[i].key);\n    return out;\n}}\n"
+                            "static inline AIL_UNUSED_FN {keys_ct} {p}_keys(const {c}* m) {{\n    {keys_ct} out = {keys_p}_new();\n    for (int64_t i = 0; i < m->cap; i++) if (m->entries[i].state == 1) {keys_p}_push(&out, m->entries[i].key);\n    return out;\n}}\n"
                         ));
                     }
                     out.push_str(&format!(
-                        "static inline void {p}_drop({c}* m) {{\n    if (!m) return;\n    {p}_clear(m);\n    free(m->entries);\n    m->entries = NULL; m->len = 0; m->cap = 0; m->used = 0;\n}}\n"
+                        "static inline AIL_UNUSED_FN void {p}_drop({c}* m) {{\n    if (!m) return;\n    {p}_clear(m);\n    free(m->entries);\n    m->entries = NULL; m->len = 0; m->cap = 0; m->used = 0;\n}}\n"
                     ));
                     out.push_str(&format!(
-                        "static inline {c} {p}_clone(const {c}* m) {{\n    {c} out = {p}_new();\n    for (int64_t i = 0; i < m->cap; i++) if (m->entries[i].state == 1) {p}_insert(&out, m->entries[i].key, {clone_val});\n    return out;\n}}\n\n"
+                        "static inline AIL_UNUSED_FN {c} {p}_clone(const {c}* m) {{\n    {c} out = {p}_new();\n    for (int64_t i = 0; i < m->cap; i++) if (m->entries[i].state == 1) {p}_insert(&out, m->entries[i].key, {clone_val});\n    return out;\n}}\n\n"
                     ));
                 }
             }
@@ -1484,7 +1529,7 @@ impl<'a> Codegen<'a> {
             let ct = self.c_type(ty);
             let name = format!("__ail_clone_{}", mangle_type_name(ty));
             out.push_str(&format!(
-                "static inline {} {}(const {}* p) {{\n    {} out = {{0}};\n",
+                "static inline AIL_UNUSED_FN {} {}(const {}* p) {{\n    {} out = {{0}};\n",
                 ct, name, ct, ct
             ));
             if let Some((base, _)) = split_generic(ty) {
@@ -1556,7 +1601,7 @@ impl<'a> Codegen<'a> {
             let ct = self.c_type(ty);
             let name = format!("__ail_eq_{}", mangle_type_name(ty));
             out.push_str(&format!(
-                "static inline bool {}(const {}* a, const {}* b) {{\n",
+                "static inline AIL_UNUSED_FN bool {}(const {}* a, const {}* b) {{\n",
                 name, ct, ct
             ));
             match coll_parts(ty) {
@@ -1842,7 +1887,9 @@ impl<'a> Codegen<'a> {
         out.push_str("#include <stdlib.h>\n");
         out.push_str("#include <string.h>\n");
         out.push_str("#include <math.h>\n");
-        out.push_str("#include \"ail_runtime.h\"\n\n");
+        out.push_str("#include \"ail_runtime.h\"\n");
+        // clang warns on unused static inline AIL_UNUSED_FN helpers; gcc does not.
+        out.push_str("#if defined(__GNUC__) || defined(__clang__)\n#define AIL_UNUSED_FN __attribute__((unused))\n#else\n#define AIL_UNUSED_FN\n#endif\n\n");
 
         // Dual number helpers if @diff is used
         if has_diff_fns {
@@ -2063,11 +2110,11 @@ impl<'a> Codegen<'a> {
             }
             out.push_str(&format!("static {} {}({});\n", ret_c, cl.fn_name, ps.join(", ")));
             out.push_str(&format!(
-                "static inline void __ail_env_clear_{}(void* __env_ptr);\n",
+                "static inline AIL_UNUSED_FN void __ail_env_clear_{}(void* __env_ptr);\n",
                 ci + 1
             ));
             out.push_str(&format!(
-                "static inline void __ail_env_drop_{}(void* __env_ptr);\n\n",
+                "static inline AIL_UNUSED_FN void __ail_env_drop_{}(void* __env_ptr);\n\n",
                 ci + 1
             ));
         }
@@ -2127,7 +2174,7 @@ impl<'a> Codegen<'a> {
                 || self.method_defs.contains_key(&(base, "drop".to_string()))
             {
                 out.push_str(&format!(
-                    "static inline void __ail_drop_{}({}* p);\n",
+                    "static inline AIL_UNUSED_FN void __ail_drop_{}({}* p);\n",
                     ms.c_name, ms.c_name
                 ));
             }
@@ -2135,7 +2182,7 @@ impl<'a> Codegen<'a> {
         for me in &self.mono_enums.clone() {
             if !me.is_c_like && self.is_owned_type(&me.ail_name) {
                 out.push_str(&format!(
-                    "static inline void __ail_drop_{}({}* p);\n",
+                    "static inline AIL_UNUSED_FN void __ail_drop_{}({}* p);\n",
                     me.c_name, me.c_name
                 ));
             }
@@ -2148,7 +2195,7 @@ impl<'a> Codegen<'a> {
             if self.is_owned_type(&ms.ail_name)
                 || self.method_defs.contains_key(&(base, "drop".to_string()))
             {
-                out.push_str(&format!("static inline void __ail_drop_{}({}* p) {{\n", ms.c_name, ms.c_name));
+                out.push_str(&format!("static inline AIL_UNUSED_FN void __ail_drop_{}({}* p) {{\n", ms.c_name, ms.c_name));
                 // User `fn drop(&mut self)` hook runs before field drops.
                 let base = split_generic(&ms.ail_name).map(|(b, _)| b).unwrap_or_else(|| ms.ail_name.clone());
                 if self.method_defs.contains_key(&(base.clone(), "drop".to_string())) {
@@ -2164,7 +2211,7 @@ impl<'a> Codegen<'a> {
         }
         for me in &self.mono_enums.clone() {
             if !me.is_c_like && self.is_owned_type(&me.ail_name) {
-                out.push_str(&format!("static inline void __ail_drop_{}({}* p) {{\n", me.c_name, me.c_name));
+                out.push_str(&format!("static inline AIL_UNUSED_FN void __ail_drop_{}({}* p) {{\n", me.c_name, me.c_name));
                 out.push_str("    switch (p->tag) {\n");
                 for (vname, pts) in &me.variants {
                     let owned_fields: Vec<(usize, &String)> = pts
@@ -2342,7 +2389,7 @@ impl<'a> Codegen<'a> {
         for (ci, cl) in self.closures.clone().iter().enumerate() {
             if cl.env_struct.is_empty() { continue; }
             out.push_str(&format!(
-                "static inline void __ail_env_clear_{}(void* __env_ptr) {{\n",
+                "static inline AIL_UNUSED_FN void __ail_env_clear_{}(void* __env_ptr) {{\n",
                 ci + 1
             ));
             out.push_str("    if (!__env_ptr) return;\n");
@@ -2364,7 +2411,7 @@ impl<'a> Codegen<'a> {
             }
             out.push_str("}\n");
             out.push_str(&format!(
-                "static inline void __ail_env_drop_{}(void* __env_ptr) {{\n",
+                "static inline AIL_UNUSED_FN void __ail_env_drop_{}(void* __env_ptr) {{\n",
                 ci + 1
             ));
             out.push_str(&format!("    __ail_env_clear_{}(__env_ptr);\n", ci + 1));
@@ -2861,7 +2908,7 @@ impl<'a> Codegen<'a> {
                 let pad = self.pad();
                 let (cc, _) = self.emit_expr(cond, Some("bool"))?;
                 self.flush_hoisted(out);
-                out.push_str(&format!("{}if ({}) {{\n", pad, cc));
+                out.push_str(&format!("{}if ({}) {{\n", pad, strip_outer_parens(&cc)));
                 self.emit_tail_block(then_body, out)?;
                 out.push_str(&format!("{}}} else {{\n", pad));
                 self.emit_tail_block(else_body, out)?;
@@ -3574,7 +3621,7 @@ impl<'a> Codegen<'a> {
                         "{}for (int64_t __sk = 0; __sk < {} && {}[{}] != '\\0'; __sk++) {{ {} += ail_str_char_len({}, {}); }}\n",
                         ipad, skip_c, sp, off, off, sp, off
                     ));
-                    out.push_str(&format!("{}int64_t {} = 0;\n", ipad, seen));
+                    out.push_str(&format!("{}int64_t {} = 0; (void){};\n", ipad, seen, seen));
                     let take_cond = match &take_c {
                         Some(t) => format!(" && {} < {}", seen, t),
                         None => String::new(),
@@ -3888,7 +3935,7 @@ impl<'a> Codegen<'a> {
             Stmt::If { cond, then_body, else_body } => {
                 let (cc, _) = self.emit_expr(cond, Some("bool"))?;
                 self.flush_hoisted(out);
-                out.push_str(&format!("{}if ({}) {{\n", pad, cc));
+                out.push_str(&format!("{}if ({}) {{\n", pad, strip_outer_parens(&cc)));
                 self.emit_block(then_body, out)?;
                 if !else_body.is_empty() {
                     out.push_str(&format!("{}}} else {{\n", pad));
@@ -3908,7 +3955,7 @@ impl<'a> Codegen<'a> {
                 let (cc, _) = self.emit_expr(cond, Some("bool"))?;
                 self.flush_hoisted(out);
                 let ipad = self.pad();
-                out.push_str(&format!("{}if (!({})) {{\n", ipad, cc));
+                out.push_str(&format!("{}if (!({})) {{\n", ipad, strip_outer_parens(&cc)));
                 self.indent += 1;
                 self.emit_drops_from_depth(loop_depth - 1, out);
                 out.push_str(&format!("{}break;\n", self.pad()));
@@ -5248,9 +5295,9 @@ impl<'a> Codegen<'a> {
         }
         for (idx, (cond, arm_out)) in arms_code.into_iter().enumerate() {
             match (idx, cond) {
-                (0, Some(c)) => self.stmts_buf.push(format!("{}if ({}) {{\n", pad, c)),
+                (0, Some(c)) => self.stmts_buf.push(format!("{}if ({}) {{\n", pad, strip_outer_parens(&c))),
                 (0, None) => self.stmts_buf.push(format!("{}if (1) {{\n", pad)),
-                (_, Some(c)) => self.stmts_buf.push(format!("{}}} else if ({}) {{\n", pad, c)),
+                (_, Some(c)) => self.stmts_buf.push(format!("{}}} else if ({}) {{\n", pad, strip_outer_parens(&c))),
                 (_, None) => self.stmts_buf.push(format!("{}}} else {{\n", pad)),
             }
             self.stmts_buf.push(arm_out);
@@ -7215,21 +7262,21 @@ fn expr_summary(e: &Expr) -> String {
 }
 
 const DUAL_RUNTIME_C: &str = r#"typedef struct { double val; double der; } __ail_dual;
-static inline double __ail_grad_scalar_fd(double (*f)(double), double x) { double h = 1e-6; return (f(x + h) - f(x - h)) / (2.0 * h); }
-static inline __ail_dual __d_const(double v) { __ail_dual r = { v, 0.0 }; return r; }
-static inline __ail_dual __d_add(__ail_dual a, __ail_dual b) { __ail_dual r = { a.val + b.val, a.der + b.der }; return r; }
-static inline __ail_dual __d_sub(__ail_dual a, __ail_dual b) { __ail_dual r = { a.val - b.val, a.der - b.der }; return r; }
-static inline __ail_dual __d_neg(__ail_dual a) { __ail_dual r = { -a.val, -a.der }; return r; }
-static inline __ail_dual __d_mul(__ail_dual a, __ail_dual b) { __ail_dual r = { a.val * b.val, a.der * b.val + a.val * b.der }; return r; }
-static inline __ail_dual __d_div(__ail_dual a, __ail_dual b) { __ail_dual r = { a.val / b.val, (a.der * b.val - a.val * b.der) / (b.val * b.val) }; return r; }
-static inline __ail_dual __d_sin(__ail_dual a) { __ail_dual r = { sin(a.val), cos(a.val) * a.der }; return r; }
-static inline __ail_dual __d_cos(__ail_dual a) { __ail_dual r = { cos(a.val), -sin(a.val) * a.der }; return r; }
-static inline __ail_dual __d_exp(__ail_dual a) { double e = exp(a.val); __ail_dual r = { e, e * a.der }; return r; }
-static inline __ail_dual __d_log(__ail_dual a) { __ail_dual r = { log(a.val), a.der / a.val }; return r; }
-static inline __ail_dual __d_sqrt(__ail_dual a) { double s = sqrt(a.val); __ail_dual r = { s, a.der / (2.0 * s) }; return r; }
-static inline __ail_dual __d_tanh(__ail_dual a) { double t = tanh(a.val); __ail_dual r = { t, (1.0 - t * t) * a.der }; return r; }
-static inline __ail_dual __d_abs(__ail_dual a) { __ail_dual r = { fabs(a.val), (a.val >= 0.0 ? a.der : -a.der) }; return r; }
-static inline __ail_dual __d_pow(__ail_dual a, __ail_dual b) {
+static inline AIL_UNUSED_FN double __ail_grad_scalar_fd(double (*f)(double), double x) { double h = 1e-6; return (f(x + h) - f(x - h)) / (2.0 * h); }
+static inline AIL_UNUSED_FN __ail_dual __d_const(double v) { __ail_dual r = { v, 0.0 }; return r; }
+static inline AIL_UNUSED_FN __ail_dual __d_add(__ail_dual a, __ail_dual b) { __ail_dual r = { a.val + b.val, a.der + b.der }; return r; }
+static inline AIL_UNUSED_FN __ail_dual __d_sub(__ail_dual a, __ail_dual b) { __ail_dual r = { a.val - b.val, a.der - b.der }; return r; }
+static inline AIL_UNUSED_FN __ail_dual __d_neg(__ail_dual a) { __ail_dual r = { -a.val, -a.der }; return r; }
+static inline AIL_UNUSED_FN __ail_dual __d_mul(__ail_dual a, __ail_dual b) { __ail_dual r = { a.val * b.val, a.der * b.val + a.val * b.der }; return r; }
+static inline AIL_UNUSED_FN __ail_dual __d_div(__ail_dual a, __ail_dual b) { __ail_dual r = { a.val / b.val, (a.der * b.val - a.val * b.der) / (b.val * b.val) }; return r; }
+static inline AIL_UNUSED_FN __ail_dual __d_sin(__ail_dual a) { __ail_dual r = { sin(a.val), cos(a.val) * a.der }; return r; }
+static inline AIL_UNUSED_FN __ail_dual __d_cos(__ail_dual a) { __ail_dual r = { cos(a.val), -sin(a.val) * a.der }; return r; }
+static inline AIL_UNUSED_FN __ail_dual __d_exp(__ail_dual a) { double e = exp(a.val); __ail_dual r = { e, e * a.der }; return r; }
+static inline AIL_UNUSED_FN __ail_dual __d_log(__ail_dual a) { __ail_dual r = { log(a.val), a.der / a.val }; return r; }
+static inline AIL_UNUSED_FN __ail_dual __d_sqrt(__ail_dual a) { double s = sqrt(a.val); __ail_dual r = { s, a.der / (2.0 * s) }; return r; }
+static inline AIL_UNUSED_FN __ail_dual __d_tanh(__ail_dual a) { double t = tanh(a.val); __ail_dual r = { t, (1.0 - t * t) * a.der }; return r; }
+static inline AIL_UNUSED_FN __ail_dual __d_abs(__ail_dual a) { __ail_dual r = { fabs(a.val), (a.val >= 0.0 ? a.der : -a.der) }; return r; }
+static inline AIL_UNUSED_FN __ail_dual __d_pow(__ail_dual a, __ail_dual b) {
     double v = pow(a.val, b.val);
     double d = (b.der == 0.0)
         ? (b.val * pow(a.val, b.val - 1.0) * a.der)

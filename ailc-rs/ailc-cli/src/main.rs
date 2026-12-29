@@ -393,7 +393,23 @@ fn compile_c_to_binary(
     copts: &CompileOpts,
 ) -> Result<(), String> {
     let release = copts.release;
-    let cc = env::var("AIL_CC").unwrap_or_else(|_| "gcc".to_string());
+    // AIL_CC wins; otherwise probe PATH (gcc absent on stock macOS where
+    // cc is clang, and on Windows unless MinGW is installed).
+    let cc = env::var("AIL_CC").unwrap_or_else(|_| {
+        for cand in ["gcc", "cc", "clang"] {
+            let ok = Command::new(cand)
+                .arg("--version")
+                .stdout(process::Stdio::null())
+                .stderr(process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok {
+                return cand.to_string();
+            }
+        }
+        "gcc".to_string()
+    });
     let rt_c = runtime_dir.join("src/ail_runtime.c");
     let ai_c = runtime_dir.join("src/ail_ai.c");
     let rt_inc = runtime_dir.join("include");

@@ -14,6 +14,23 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 fail=0
 
+# Portable timeout: GNU timeout is absent on macOS (gtimeout via coreutils).
+if command -v timeout >/dev/null 2>&1; then
+    TIMEOUT_CMD="timeout 60"
+elif command -v gtimeout >/dev/null 2>&1; then
+    TIMEOUT_CMD="gtimeout 60"
+else
+    TIMEOUT_CMD=""
+fi
+# ASan leak detection is unsupported on macOS; asking for it aborts.
+case "$(uname -s)" in
+    Darwin) ASAN_OPTS="detect_leaks=0:halt_on_error=1"; SHARED_EXT=dylib ;;
+    *) ASAN_OPTS="detect_leaks=1:halt_on_error=1"; SHARED_EXT=so ;;
+esac
+# C compiler for ASan checks: honor AIL_CC, else cc (clang on macOS).
+CC_BIN=${AIL_CC:-}
+[ -n "$CC_BIN" ] || CC_BIN=$(command -v cc || command -v gcc || true)
+
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1: $2"; fail=1; }
 # contains <name> <haystack> <needle>
@@ -161,7 +178,7 @@ contains fix_import_action "$out" 'Added missing import `use std::math;`'
 printf '// keep me\r\nfn main() -> i64 {\r\n    let a = string_new("x"); // move site\r\n    let b = a;\r\n    println(a.as_str());\r\n    println(b.as_str());\r\n    return 0;\r\n}\r\n' > "$TMP/fix_crlf.ail"
 out=$("$BIN" fix "$TMP/fix_crlf.ail" --all --json 2>&1); code=$?
 [ "$code" -eq 0 ] && contains fix_crlf_ok "$out" '"ok":true' || bad fix_crlf_ok "exit=$code: $out"
-if grep -qU "$(printf '\r')" "$TMP/fix_crlf.ail" && grep -q '// keep me' "$TMP/fix_crlf.ail" && grep -q '// move site' "$TMP/fix_crlf.ail"; then
+if grep -q "$(printf '\r$')" "$TMP/fix_crlf.ail" && grep -q '// keep me' "$TMP/fix_crlf.ail" && grep -q '// move site' "$TMP/fix_crlf.ail"; then
     ok fix_crlf_preserved
 else
     bad fix_crlf_preserved "CRLF or comments lost"
@@ -328,7 +345,7 @@ out=$("$BIN" fuzz-batch < "$TMP/fuzz_a.bin" 2>&1); code=$?
 #   09_c_libc_interop runs below via --link-c helper.c (slice 6)
 run_example() {
     ex_name=$1; shift
-    out=$(timeout 60 "$BIN" run "examples/$ex_name/main.ail" "$@" </dev/null 2>&1); code=$?
+    out=$($TIMEOUT_CMD "$BIN" run "examples/$ex_name/main.ail" "$@" </dev/null 2>&1); code=$?
     [ "$code" -eq 0 ] && ok "example_run_$ex_name" || bad "example_run_$ex_name" "exit=$code: $out"
     ex_out=$out
 }
@@ -350,15 +367,15 @@ run_example 19_ai_inference_server
 run_example 20_transformer_training
 run_example 21_embedded_nostd
 # 03: compiles (http_serve wiring) but must not block the suite serving
-out=$(timeout 60 "$BIN" build examples/03_async_web_server/main.ail -o "$TMP/ex03" </dev/null 2>&1); code=$?
+out=$($TIMEOUT_CMD "$BIN" build examples/03_async_web_server/main.ail -o "$TMP/ex03" </dev/null 2>&1); code=$?
 [ "$code" -eq 0 ] && ok example_build_03_async_web_server || bad example_build_03_async_web_server "exit=$code: $out"
 # 09: C FFI with --link-c helper.c (native since slice 6)
-out=$(timeout 60 "$BIN" run examples/09_c_libc_interop/main.ail --link-c examples/09_c_libc_interop/helper.c </dev/null 2>&1); code=$?
+out=$($TIMEOUT_CMD "$BIN" run examples/09_c_libc_interop/main.ail --link-c examples/09_c_libc_interop/helper.c </dev/null 2>&1); code=$?
 [ "$code" -eq 0 ] && contains example_run_09_c_libc_interop "$out" "gcd(1071, 462) = 21" || bad example_run_09_c_libc_interop "exit=$code: $out"
 # --shared / --debug build flags (slice 6)
-out=$(timeout 60 "$BIN" build examples/01_hello_world/main.ail --shared -o "$TMP/libhello.so" </dev/null 2>&1); code=$?
-[ "$code" -eq 0 ] && [ -f "$TMP/libhello.so" ] && ok build_shared || bad build_shared "exit=$code: $out"
-out=$(timeout 60 "$BIN" build examples/01_hello_world/main.ail --debug -o "$TMP/hello_dbg" </dev/null 2>&1); code=$?
+out=$($TIMEOUT_CMD "$BIN" build examples/01_hello_world/main.ail --shared -o "$TMP/libhello.$SHARED_EXT" </dev/null 2>&1); code=$?
+[ "$code" -eq 0 ] && [ -f "$TMP/libhello.$SHARED_EXT" ] && ok build_shared || bad build_shared "exit=$code: $out"
+out=$($TIMEOUT_CMD "$BIN" build examples/01_hello_world/main.ail --debug -o "$TMP/hello_dbg" </dev/null 2>&1); code=$?
 [ "$code" -eq 0 ] && ok build_debug || bad build_debug "exit=$code: $out"
 out=$("$TMP/hello_dbg" 2>&1); code=$?
 [ "$code" -eq 0 ] && contains build_debug_runs "$out" "Hello, AIL!" || bad build_debug_runs "exit=$code: $out"
@@ -499,13 +516,13 @@ out=$("$BIN" check --compact-json "$TMP/gen_no_annot.ail" 2>&1); code=$?
 printf 'struct Pt { x: i64, name: String }\nfn main() { let mut v: Vec<Pt> = Vec::new(); let w = v.clone(); println(w.len()); }\n' > "$TMP/gen_nonclone.ail"
 out=$("$BIN" check --compact-json "$TMP/gen_nonclone.ail" 2>&1); code=$?
 [ "$code" -eq 1 ] && contains gen_nonclone_rejected "$out" '"c":"E0205"' || bad gen_nonclone_rejected "exit=$code: $out"
-if command -v gcc >/dev/null 2>&1; then
+if [ -n "$CC_BIN" ]; then
     "$BIN" emit-c tests-rs/fixtures/generics.ail -o "$TMP/generics.c" >/dev/null 2>&1
-    if gcc -std=c11 -Wall -Wextra -Werror -Wno-unknown-pragmas -O1 -g \
+    if "$CC_BIN" -std=c11 -Wall -Wextra -Werror -Wno-unknown-pragmas -O1 -g \
         -fsanitize=address,undefined -Iruntime/include \
         "$TMP/generics.c" runtime/src/ail_runtime.c \
         -o "$TMP/generics_asan" -lm -lpthread 2>"$TMP/generics_cc.log"; then
-        out=$(ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 "$TMP/generics_asan" 2>&1); code=$?
+        out=$(ASAN_OPTIONS=$ASAN_OPTS UBSAN_OPTIONS=halt_on_error=1 "$TMP/generics_asan" 2>&1); code=$?
         [ "$code" -eq 0 ] && ok generics_asan_clean || bad generics_asan_clean "exit=$code: $out"
     else
         bad generics_asan_build "$(cat "$TMP/generics_cc.log")"
@@ -554,13 +571,13 @@ out=$("$BIN" check --compact-json "$TMP/cl_once_double.ail" 2>&1); code=$?
 printf 'fn apply(f: fn(i64) -> i64, x: i64) -> i64 = f(x);\nfn main() { let k: i64 = 5; let f = |x: i64| x + k; println(apply(f, 1)); println(f(2)); }\n' > "$TMP/cl_handle_move.ail"
 out=$("$BIN" check --compact-json "$TMP/cl_handle_move.ail" 2>&1); code=$?
 [ "$code" -eq 1 ] && contains closures_handle_use_after_move_rejected "$out" '"c":"E0401"' || bad closures_handle_use_after_move_rejected "exit=$code: $out"
-if command -v gcc >/dev/null 2>&1; then
+if [ -n "$CC_BIN" ]; then
     "$BIN" emit-c tests-rs/fixtures/closures.ail -o "$TMP/closures.c" >/dev/null 2>&1
-    if gcc -std=c11 -Wall -Wextra -Werror -Wno-unknown-pragmas -O1 -g \
+    if "$CC_BIN" -std=c11 -Wall -Wextra -Werror -Wno-unknown-pragmas -O1 -g \
         -fsanitize=address,undefined -Iruntime/include \
         "$TMP/closures.c" runtime/src/ail_runtime.c \
         -o "$TMP/closures_asan" -lm -lpthread 2>"$TMP/closures_cc.log"; then
-        out=$(ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 "$TMP/closures_asan" 2>&1); code=$?
+        out=$(ASAN_OPTIONS=$ASAN_OPTS UBSAN_OPTIONS=halt_on_error=1 "$TMP/closures_asan" 2>&1); code=$?
         [ "$code" -eq 0 ] && ok closures_asan_clean || bad closures_asan_clean "exit=$code: $out"
     else
         bad closures_asan_build "$(cat "$TMP/closures_cc.log")"
@@ -597,13 +614,13 @@ out=$("$BIN" check --compact-json "$TMP/lt_dangling.ail" 2>&1); code=$?
 printf "fn bad<'a>(a: &'a i64, b: &i64) -> &'a i64 { return b; }\nfn main() { let x = 1; println(*bad(&x, &x)); }\n" > "$TMP/lt_untied.ail"
 out=$("$BIN" check --compact-json "$TMP/lt_untied.ail" 2>&1); code=$?
 [ "$code" -eq 1 ] && contains lifetime_untied_rejected "$out" '"c":"E0402"' || bad lifetime_untied_rejected "exit=$code: $out"
-if command -v gcc >/dev/null 2>&1; then
+if [ -n "$CC_BIN" ]; then
     "$BIN" emit-c tests-rs/fixtures/dyn_trait.ail -o "$TMP/dyn_trait.c" >/dev/null 2>&1
-    if gcc -std=c11 -Wall -Wextra -Werror -Wno-unknown-pragmas -O1 -g \
+    if "$CC_BIN" -std=c11 -Wall -Wextra -Werror -Wno-unknown-pragmas -O1 -g \
         -fsanitize=address,undefined -Iruntime/include \
         "$TMP/dyn_trait.c" runtime/src/ail_runtime.c \
         -o "$TMP/dyn_trait_asan" -lm -lpthread 2>"$TMP/dyn_trait_cc.log"; then
-        out=$(ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 "$TMP/dyn_trait_asan" 2>&1); code=$?
+        out=$(ASAN_OPTIONS=$ASAN_OPTS UBSAN_OPTIONS=halt_on_error=1 "$TMP/dyn_trait_asan" 2>&1); code=$?
         [ "$code" -eq 0 ] && ok dyn_trait_asan_clean || bad dyn_trait_asan_clean "exit=$code: $out"
     else
         bad dyn_trait_asan_build "$(cat "$TMP/dyn_trait_cc.log")"
