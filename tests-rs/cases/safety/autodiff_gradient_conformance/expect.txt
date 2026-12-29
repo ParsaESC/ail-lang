@@ -1,0 +1,4 @@
+# Frozen from tests/test_safety_and_conformance.py::test_autodiff_gradient_conformance_vs_finite_diff
+source=tests/test_safety_and_conformance.py::test_autodiff_gradient_conformance_vs_finite_diff
+mode=run
+expect=ok

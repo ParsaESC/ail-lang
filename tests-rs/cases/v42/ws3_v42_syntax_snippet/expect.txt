@@ -1,0 +1,5 @@
+# Frozen from tests/test_v42_hardening.py::test_ws3_ailc_rs_parses_v42_syntax_and_all_sources
+source=tests/test_v42_hardening.py::test_ws3_ailc_rs_parses_v42_syntax_and_all_sources
+mode=check
+expect=ok
+note=whole-corpus ailc-rs check sweep not extracted

@@ -1,0 +1,48 @@
+
+        fn make_tensor(n: i64) -> Tensor<f64, [2, 2]> {
+            let tmp = tensor_ones(2, 2);
+            if n < 0 {
+                let early = tensor_zeros(2, 2);
+                return early;
+            }
+            let out = tmp + tensor_ones(2, 2);
+            return out;
+        }
+
+        fn work() -> i64 {
+            let mut total: f64 = 0.0;
+            for i in 0..10 {
+                let a = tensor_ones(4, 4);
+                let b = tensor_ones(4, 4);
+                total = total + (a @ b).sum();
+                if i == 5 {
+                    let v = vec_i64_new();
+                    continue;
+                }
+                if i == 8 {
+                    let ar = arena_new(256);
+                    break;
+                }
+            }
+            let t = make_tensor(1);
+            let t2 = make_tensor(-1);
+            let mut m = vec_i64_new();
+            vec_i64_push(&mut m, 42);
+            let mu = mutex_i64_new(7);
+            mutex_i64_add(mu, 3);
+            let tp = tape_new();
+            let _id = ad_var(tp, t, false);
+            return mutex_i64_get(mu) + vec_i64_get(&m, 0) + (t2.sum() as i64);
+        }
+
+        fn main() -> i64 {
+            alloc_live_reset();
+            let res = work();
+            let live = alloc_live_count();
+            println(res);
+            println(live);
+            assert_eq(res, 52);
+            assert_eq(live, 0);
+            return 0;
+        }
+        

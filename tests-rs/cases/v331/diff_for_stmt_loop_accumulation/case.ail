@@ -1,0 +1,20 @@
+
+@diff
+fn geom_series(x: f64) -> f64 {
+    // Computes 1 + x + x^2 + x^3 + x^4
+    let mut sum: f64 = 1.0;
+    let mut term: f64 = 1.0;
+    for i in 0..4 {
+        term *= x;
+        sum += term;
+    }
+    return sum;
+}
+
+fn main() -> i64 {
+    // f'(x) = 1 + 2x + 3x^2 + 4x^3
+    let x: f64 = 1.5;
+    let expected: f64 = 1.0 + 2.0 * x + 3.0 * x * x + 4.0 * x * x * x;
+    assert_near(geom_series_grad(x), expected, 1e-12);
+    return 0;
+}

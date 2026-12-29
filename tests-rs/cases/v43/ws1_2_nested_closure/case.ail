@@ -1,0 +1,13 @@
+
+fn apply(f: fn(i64) -> i64, x: i64) -> i64 = f(x);
+fn main() -> i64 {
+    let a = 10;
+    let b = 5;
+    let outer = |x: i64| {
+        let inner = |y: i64| x + y + a + b;
+        apply(inner, 7)
+    };
+    let r = apply(outer, 3);
+    assert_eq(r, 25);
+    0
+}

@@ -1,0 +1,7 @@
+# Frozen from tests/test_v44_stdlib.py::test_ws2_2_env_process_time_asan
+source=tests/test_v44_stdlib.py::test_ws2_2_env_process_time_asan
+mode=run
+expect=ok
+args=--mode v440
+env=AIL_TEST_V44_KEY=owned_string_ok
+note=ASan part not extracted; args/env supplied via manifest

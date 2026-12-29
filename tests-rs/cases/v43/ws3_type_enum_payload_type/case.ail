@@ -1,0 +1,2 @@
+enum Cmd { Set(str, i64) }
+fn f() -> Cmd { return Cmd::Set(123, "bad"); }

@@ -1,0 +1,6 @@
+# Frozen from tests/test_v42_hardening.py::test_capturing_closures_and_hof_strict_iso_c11
+source=tests/test_v42_hardening.py::test_capturing_closures_and_hof_strict_iso_c11
+mode=run
+expect=ok
+note=strict-C11 gcc check of generated C not extracted; run behavior only (exit 0 encodes in-source asserts)
+xfail=checker rejects returning a non-capturing closure (make_doubler) with E0603 closure-cannot-escape; Python allows it

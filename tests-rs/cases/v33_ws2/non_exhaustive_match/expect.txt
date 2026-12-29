@@ -1,0 +1,5 @@
+# Frozen from tests/test_v33_ws2_language.py::test_non_exhaustive_match_rejected_with_e0204
+source=tests/test_v33_ws2_language.py::test_non_exhaustive_match_rejected_with_e0204
+mode=check
+expect=error
+code=E0204

@@ -1,0 +1,9 @@
+
+fn make_adder(k: i64) -> fn(i64) -> i64 {
+    let f: fn(i64) -> i64 = |x| x + k;
+    return f;
+}
+fn main() -> i64 {
+    let f = make_adder(5);
+    return f(1);
+}

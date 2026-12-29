@@ -1,0 +1,6 @@
+# Frozen from tests/test_v33_ws2_language.py::test_ergonomics_if_expr_tuples_loop_inclusive_range_closures
+source=tests/test_v33_ws2_language.py::test_ergonomics_if_expr_tuples_loop_inclusive_range_closures
+mode=run
+expect=ok
+stdout_exact=42
+xfail=codegen emits unknown type fn_i64___i64 for fn-typed parameter; run fails at C compile

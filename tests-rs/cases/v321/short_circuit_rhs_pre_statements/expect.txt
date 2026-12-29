@@ -1,0 +1,11 @@
+# Frozen from tests/test_v321_fixes.py::test_2_short_circuit_and_or_with_rhs_pre_statements
+source=tests/test_v321_fixes.py::test_2_short_circuit_and_or_with_rhs_pre_statements
+mode=run
+expect=ok
+stdout_contains=SHOULD_RUN_AND
+stdout_contains=SHOULD_RUN_OR
+stdout_contains=short_circuit_ok
+stdout_not_contains=MUST_NOT_RUN_AND
+stdout_not_contains=MUST_NOT_RUN_OR
+note=generated-C guard asserts + strict-C11 check not extracted; run behavior only
+xfail=short-circuit lowering wrong: MUST_NOT_RUN_AND printed and assert on && result fails

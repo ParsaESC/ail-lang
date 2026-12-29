@@ -18,6 +18,8 @@
 //!   ailc-rs map <file>                                             -> compact symbol map
 //!   ailc-rs mcp                                                    -> JSON-RPC 2.0 stdio MCP server
 //!   ailc-rs lsp                                                    -> LSP 3.17 stdio Language Server
+//!   ailc-rs fuzz-gen [--seed N] [--count M] [--corpus-root DIR]    -> deterministic fuzz cases (u32-LE records) to stdout
+//!   ailc-rs fuzz-batch                                             -> run fuzz-gen records from stdin through the full pipeline
 
 extern crate ailc_borrow;
 extern crate ailc_codegen;
@@ -472,6 +474,116 @@ fn run_fuzz_batch() {
         "{{\"ok\":true,\"cases\":{},\"utf8_err\":{},\"lex_err\":{},\"parse_err\":{},\"checked\":{},\"codegen_ok\":{}}}",
         cases, utf8_err, lex_err, parse_err, checked, codegen_ok
     );
+}
+
+const FUZZ_GEN_USAGE: &str = "Usage: ailc-rs fuzz-gen [--seed N] [--count M] [--corpus-root DIR]\n\
+    Deterministic mutation/structure-aware fuzz case generator (native port of\n\
+    tools/fuzz_ailc_rs.py; defaults --seed 4170 --count 60000). Writes cases to\n\
+    stdout as u32 little-endian length-prefixed records, the exact format\n\
+    `ailc-rs fuzz-batch` consumes, so generation stays separate from execution\n\
+    and a corpus is reproducible from its seed alone:\n\
+    \n    ailc-rs fuzz-gen --seed 4180 --count 15000 | ailc-rs fuzz-batch\n\
+    \n\
+    Mutated cases draw on the repo seed corpus (examples/*.ail,\n\
+    apps/*/src/*.ail, stdlib/*.ail) found from the current directory or the\n\
+    executable's checkout; --corpus-root DIR pins that root explicitly.\n\
+    Without a checkout, a small embedded corpus is used.";
+
+/// `ailc-rs fuzz-gen`: stream generated cases to stdout in fuzz-batch
+/// record format. Exit 0 on success (including a downstream closed pipe),
+/// 2 on bad arguments, 1 on write failure.
+fn run_fuzz_gen(args: &[String]) -> i32 {
+    use std::io::Write;
+    let mut seed: u64 = 4170;
+    let mut count: usize = 60000;
+    let mut corpus_root: Option<PathBuf> = None;
+    let mut i = 2usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let (flag, inline_val): (&str, Option<String>) = match a.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
+            _ => (a, None),
+        };
+        let take_val = |i: &mut usize| -> Option<String> {
+            if let Some(v) = &inline_val {
+                return Some(v.clone());
+            }
+            *i += 1;
+            args.get(*i).cloned()
+        };
+        match flag {
+            "--help" | "-h" => {
+                println!("{}", FUZZ_GEN_USAGE);
+                return 0;
+            }
+            "--seed" => match take_val(&mut i).and_then(|v| v.parse::<u64>().ok()) {
+                Some(v) => seed = v,
+                None => {
+                    eprintln!("fuzz-gen: --seed needs a non-negative integer\n{}", FUZZ_GEN_USAGE);
+                    return 2;
+                }
+            },
+            "--count" => match take_val(&mut i).and_then(|v| v.parse::<usize>().ok()) {
+                Some(v) => count = v,
+                None => {
+                    eprintln!("fuzz-gen: --count needs a non-negative integer\n{}", FUZZ_GEN_USAGE);
+                    return 2;
+                }
+            },
+            "--corpus-root" => match take_val(&mut i) {
+                Some(v) => corpus_root = Some(PathBuf::from(v)),
+                None => {
+                    eprintln!("fuzz-gen: --corpus-root needs a directory\n{}", FUZZ_GEN_USAGE);
+                    return 2;
+                }
+            },
+            _ => {
+                eprintln!("fuzz-gen: unknown argument '{}'\n{}", a, FUZZ_GEN_USAGE);
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let corpus = match &corpus_root {
+        Some(root) => {
+            let corpus = ailc_tools::fuzz_gen::load_seed_corpus(root);
+            if corpus.is_empty() {
+                eprintln!(
+                    "fuzz-gen: no seed corpus (examples/*.ail, apps/*/src/*.ail, stdlib/*.ail) under {}",
+                    root.display()
+                );
+                return 2;
+            }
+            corpus
+        }
+        None => match ailc_tools::fuzz_gen::find_corpus_root() {
+            Some(root) => ailc_tools::fuzz_gen::load_seed_corpus(&root),
+            None => Vec::new(), // embedded fallback inside FuzzGen
+        },
+    };
+
+    let mut gen = ailc_tools::fuzz_gen::FuzzGen::new(seed, count, corpus);
+    let stdout = std::io::stdout();
+    let mut out = std::io::BufWriter::new(stdout.lock());
+    while let Some(case) = gen.next_case() {
+        let len = (case.len() as u32).to_le_bytes();
+        if let Err(e) = out.write_all(&len).and_then(|()| out.write_all(&case)) {
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                return 0;
+            }
+            eprintln!("fuzz-gen: writing stdout failed: {}", e);
+            return 1;
+        }
+    }
+    match out.flush() {
+        Ok(()) => 0,
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => 0,
+        Err(e) => {
+            eprintln!("fuzz-gen: writing stdout failed: {}", e);
+            1
+        }
+    }
 }
 
 /// Recursively collect `*.ail` under `target` (or the file itself),
@@ -1937,8 +2049,11 @@ fn main() {
         run_fuzz_batch();
         return;
     }
+    if args.len() >= 2 && args[1] == "fuzz-gen" {
+        process::exit(run_fuzz_gen(&args));
+    }
     if args.len() < 2 {
-        eprintln!("Usage: ailc-rs <init|lock|lex|parse|ast|hir|check|fix|emit-c|build|run|bench|test|fmt|lint|explain|index|context|query|refactor|verify|repl|map|mcp|lsp> [options] [file]");
+        eprintln!("Usage: ailc-rs <init|lock|lex|parse|ast|hir|check|fix|emit-c|build|run|bench|test|fmt|lint|explain|index|context|query|refactor|verify|repl|map|mcp|lsp|fuzz-gen|fuzz-batch> [options] [file]");
         process::exit(2);
     }
     let mut opts = parse_cli_args(&args);
@@ -2073,7 +2188,7 @@ fn main() {
     let path = match resolved_path {
         Some(p) => p,
         None => {
-            eprintln!("Usage: ailc-rs <init|lock|lex|parse|ast|hir|check|fix|emit-c|build|run|bench|test|fmt|lint|explain|index|context|query|refactor|verify|repl|map|mcp|lsp> [options] [file]");
+            eprintln!("Usage: ailc-rs <init|lock|lex|parse|ast|hir|check|fix|emit-c|build|run|bench|test|fmt|lint|explain|index|context|query|refactor|verify|repl|map|mcp|lsp|fuzz-gen|fuzz-batch> [options] [file]");
             process::exit(2);
         }
     };

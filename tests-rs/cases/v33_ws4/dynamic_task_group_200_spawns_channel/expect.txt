@@ -1,0 +1,6 @@
+# Frozen from tests/test_v33_ws4_ai_concurrency.py::test_dynamic_task_group_200_spawns_and_channel_i64
+source=tests/test_v33_ws4_ai_concurrency.py::test_dynamic_task_group_200_spawns_and_channel_i64
+mode=run
+expect=ok
+note=Python only compiled/ran the second source (src_verified, exact sums 19900/5050 in-source); first source was never executed
+xfail=codegen emits call to undeclared alloc_live_reset (implicit declaration treated as error); run fails at C compile before spawn/channel semantics

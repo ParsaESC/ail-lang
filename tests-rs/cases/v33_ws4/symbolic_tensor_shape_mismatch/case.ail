@@ -1,0 +1,9 @@
+
+fn bad_batch(
+    a: Tensor<f32, [B1, M, K]>,
+    b: Tensor<f32, [B2, K, N]>
+) -> i64 {
+    let c = a @ b;
+    return 0;
+}
+fn main() -> i64 { return 0; }

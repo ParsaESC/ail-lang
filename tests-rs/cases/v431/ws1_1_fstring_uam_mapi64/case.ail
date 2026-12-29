@@ -1,0 +1,7 @@
+
+fn main() -> i64 {
+    let m = map_i64_new();
+    let m2 = m;
+    let _s = f"{m.len()}";
+    m2.len()
+}

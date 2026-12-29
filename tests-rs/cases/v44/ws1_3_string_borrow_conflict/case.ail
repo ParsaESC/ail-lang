@@ -1,0 +1,6 @@
+fn main() -> i64 {
+    let mut s = string_new("hi");
+    let r1 = &s;
+    let r2 = &mut s;
+    r1.len() + r2.len()
+}

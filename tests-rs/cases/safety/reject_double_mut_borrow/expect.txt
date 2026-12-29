@@ -1,0 +1,6 @@
+# Frozen from tests/test_safety_and_conformance.py::test_reject_double_mut_borrow
+source=tests/test_safety_and_conformance.py::test_reject_double_mut_borrow
+mode=check
+expect=error
+code=E0402
+xfail=scalar &mut/&mut borrow conflict not checked yet (no E0402); check passes

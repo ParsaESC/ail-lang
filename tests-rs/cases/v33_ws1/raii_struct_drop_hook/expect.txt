@@ -1,0 +1,6 @@
+# Frozen from tests/test_v33_ws1_raii.py::test_raii_struct_recursive_fields_and_custom_drop_hook
+source=tests/test_v33_ws1_raii.py::test_raii_struct_recursive_fields_and_custom_drop_hook
+mode=run
+expect=ok
+stdout_exact=777\n0
+xfail=codegen emits invalid C for struct with Tensor/VecI64 fields (lvalue required as unary &); run fails at C compile

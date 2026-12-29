@@ -1,0 +1,6 @@
+# Frozen from tests/test_safety_and_conformance.py::test_reject_data_race_in_spawn
+source=tests/test_safety_and_conformance.py::test_reject_data_race_in_spawn
+mode=check
+expect=error
+code=E0501
+xfail=ailc-rs spawn executes sequentially (W0601) and does not yet reject mut capture in spawn with E0501; check passes

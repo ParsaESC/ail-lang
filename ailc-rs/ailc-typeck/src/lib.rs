@@ -7,6 +7,7 @@
 //! 3. ADTs & exhaustive `match` (`E0204` across user enums & prelude `Option`/`Result`, plus payload bindings).
 //! 4. Closures & `?` propagation (contextual param inference, `E0403` outer mutation, `E0603` non-Copy/escape, `?` validation).
 //! 5. Contracts (`@pre` / `@post` typed as `bool`, with `result` bound to function return type in `@post`).
+//! 6. Undefined variables (`E0202`, scope-correct incl. f-string interpolations and assign targets).
 
 extern crate ailc_parser;
 
@@ -333,6 +334,92 @@ fn builtin_ret_ty(name: &str) -> Ty {
     }
 }
 
+/// Extract value-position identifiers from `{...}` interpolations of an
+/// `f"..."` template. Skips field/method names (after `.`), path segments
+/// (after `::`), struct-literal field names (`name:`), call callees
+/// (`name(` — undefined fns are the symbol checker's E0202), string
+/// literals, and `true`/`false`. `{{`/`}}` are literal braces.
+fn extract_fstring_value_idents(raw: &str) -> Vec<String> {
+    let bytes = raw.as_bytes();
+    let n = bytes.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        if bytes[i] == b'{' && i + 1 < n && bytes[i + 1] == b'{' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] != b'{' {
+            i += 1;
+            continue;
+        }
+        // Scan one interpolation, tracking brace depth and strings.
+        let mut depth = 1usize;
+        let mut j = i + 1;
+        let mut prev_sig = 0u8; // last significant byte before an ident
+        while j < n && depth > 0 {
+            let b = bytes[j];
+            if b == b'"' {
+                j += 1;
+                while j < n && bytes[j] != b'"' {
+                    if bytes[j] == b'\\' {
+                        j += 1;
+                    }
+                    j += 1;
+                }
+                j += 1;
+                prev_sig = b'"';
+                continue;
+            }
+            if b == b'{' {
+                depth += 1;
+                prev_sig = b;
+                j += 1;
+                continue;
+            }
+            if b == b'}' {
+                depth -= 1;
+                prev_sig = b;
+                j += 1;
+                continue;
+            }
+            if b == b'_' || b.is_ascii_alphabetic() {
+                let start = j;
+                while j < n && (bytes[j] == b'_' || bytes[j].is_ascii_alphanumeric()) {
+                    j += 1;
+                }
+                let name = &raw[start..j];
+                // Next significant byte decides call/field-name position.
+                let mut k = j;
+                while k < n && (bytes[k] == b' ' || bytes[k] == b'\t') {
+                    k += 1;
+                }
+                let next_sig = if k < n { bytes[k] } else { 0 };
+                let after_colons = prev_sig == b':';
+                let is_field_name = next_sig == b':' && !(k + 1 < n && bytes[k + 1] == b':');
+                if prev_sig != b'.'
+                    && !after_colons
+                    && next_sig != b'('
+                    && !is_field_name
+                    && name != "true"
+                    && name != "false"
+                {
+                    out.push(name.to_string());
+                }
+                prev_sig = b'a';
+                continue;
+            }
+            if b != b' ' && b != b'\t' {
+                // `::` collapses to prev_sig ':' for the segment after it.
+                prev_sig = b;
+            }
+            j += 1;
+        }
+        i = j;
+    }
+    out
+}
+
 struct FnSig {
     type_params: Vec<GenericParam>,
     params: Vec<Ty>,
@@ -353,6 +440,7 @@ struct TypeChecker<'a> {
     method_sigs: HashMap<(String, String), FnSig>,
     struct_names: HashSet<String>,
     enum_names: HashSet<String>,
+    variant_names: HashSet<String>,
     c_like_enums: HashSet<String>,
     const_tys: HashMap<String, Ty>,
     scopes: Vec<HashMap<String, Ty>>,
@@ -393,6 +481,29 @@ impl<'a> TypeChecker<'a> {
             return t.clone();
         }
         Ty::Any
+    }
+    /// Is `name` a defined value in scope? Covers locals/params/for-vars/
+    /// closure params/captures/match bindings (scope stack), consts,
+    /// top-level fns used as values, bare enum variants, and type names.
+    /// Field and method names never reach here (they are not `Expr::Ident`).
+    fn is_defined(&self, name: &str) -> bool {
+        self.lookup_with_depth(name).is_some()
+            || self.const_tys.contains_key(name)
+            || self.fn_sigs.contains_key(name)
+            || self.variant_names.contains(name)
+            || self.struct_names.contains(name)
+            || self.enum_names.contains(name)
+    }
+    fn check_defined(&mut self, name: &str, line: usize, col: usize) {
+        if !self.is_defined(name) {
+            self.err(
+                "E0202",
+                line,
+                col,
+                format!("undefined variable {}", name),
+                &format!("define {}", name),
+            );
+        }
     }
     fn err(&mut self, code: &'static str, line: usize, col: usize, msg: String, fix: &str) {
         self.diags.push(Diag {
@@ -505,12 +616,20 @@ impl<'a> TypeChecker<'a> {
             Expr::Int(_) => Ty::Int,
             Expr::Float(_) => Ty::Float,
             Expr::Bool(_) => Ty::Bool,
-            Expr::Str(_) | Expr::FString(_) => Ty::Str,
+            Expr::Str(_) => Ty::Str,
+            Expr::FString(raw) => {
+                for name in extract_fstring_value_idents(raw) {
+                    self.check_captured_ident(&name, line, col);
+                    self.check_defined(&name, line, col);
+                }
+                Ty::Str
+            }
             Expr::Ident(name) => {
                 if name == "None" {
                     return Ty::Enum("Option".to_string(), vec![Ty::Any]);
                 }
                 self.check_captured_ident(name, line, col);
+                self.check_defined(name, line, col);
                 self.lookup(name)
             }
             Expr::Path(segs) => {
@@ -1078,6 +1197,14 @@ impl<'a> TypeChecker<'a> {
                     }
                     let rhs_ty = self.infer_expr(value, *line, *col);
                     if matches!(target_expr, Expr::Ident(_)) {
+                        // Assigning to an undeclared variable is E0202, not
+                        // an implicit declaration.
+                        self.check_defined(target, *line, *col);
+                    } else {
+                        // Field/index targets: check the object/index exprs.
+                        self.infer_expr(target_expr, *line, *col);
+                    }
+                    if matches!(target_expr, Expr::Ident(_)) {
                         let lhs_ty = self.lookup(target);
                         if lhs_ty != Ty::Any && rhs_ty != Ty::Any && !lhs_ty.compat_with(&rhs_ty, &self.c_like_enums) {
                             self.err(
@@ -1310,6 +1437,16 @@ pub fn check_program(prog: &ProgramSummary) -> TypeckResult {
         );
     }
 
+    let mut variant_names: HashSet<String> = ["None", "Some", "Ok", "Err"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    for en in &prog.enums {
+        for v in &en.variants {
+            variant_names.insert(v.name.clone());
+        }
+    }
+
     let mut tc = TypeChecker {
         struct_defs,
         enum_defs,
@@ -1319,6 +1456,7 @@ pub fn check_program(prog: &ProgramSummary) -> TypeckResult {
         method_sigs,
         struct_names,
         enum_names,
+        variant_names,
         c_like_enums,
         const_tys,
         scopes: Vec::new(),
@@ -1332,6 +1470,13 @@ pub fn check_program(prog: &ProgramSummary) -> TypeckResult {
     };
 
     tc.check_trait_impls(prog);
+
+    // Const initializers: undefined names are E0202 like anywhere else.
+    tc.push_scope();
+    for c in &prog.consts {
+        tc.infer_expr(&c.value, 1, 1);
+    }
+    tc.pop_scope();
 
     for f in &prog.functions {
         if f.body.is_empty() && f.pre_conds.is_empty() && f.post_conds.is_empty() {

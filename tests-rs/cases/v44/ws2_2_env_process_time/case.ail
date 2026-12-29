@@ -1,0 +1,29 @@
+
+fn main() -> i64 {
+    // std::env
+    let args = env_args();
+    assert_eq(args.len(), 3);
+    assert(str_eq(args.get(1), "--mode"), "arg 1");
+    assert(str_eq(args.get(2), "v440"), "arg 2");
+
+    assert(env_has("AIL_TEST_V44_KEY"), "env_has present key");
+    assert(!env_has("AIL_TEST_V44_MISSING_XYZ"), "env_has missing key");
+    let val = env_get("AIL_TEST_V44_KEY");
+    assert(val.eq("owned_string_ok"), "env_get value");
+    let cwd = env_cwd();
+    assert(!cwd.is_empty(), "cwd non-empty");
+
+    // std::process (constant trusted command only)
+    let rc = proc_run("true");
+    assert_eq(rc, 0);
+
+    // std::time
+    let unix_now = time_unix_ms();
+    assert(unix_now > 1700000000000, "unix_ms plausible");
+    let t0 = time_monotonic_ms();
+    time_sleep_ms(25);
+    let t1 = time_monotonic_ms();
+    assert(t1 >= t0, "monotonic non-decreasing");
+    assert(t1 - t0 >= 15, "sleep elapsed >= 15ms");
+    0
+}

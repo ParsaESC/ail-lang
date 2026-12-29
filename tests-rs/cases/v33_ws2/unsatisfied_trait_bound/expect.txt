@@ -1,0 +1,5 @@
+# Frozen from tests/test_v33_ws2_language.py::test_unsatisfied_trait_bound_rejected_with_e0205
+source=tests/test_v33_ws2_language.py::test_unsatisfied_trait_bound_rejected_with_e0205
+mode=check
+expect=error
+code=E0205

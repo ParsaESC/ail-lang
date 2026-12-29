@@ -1,0 +1,41 @@
+
+fn spawn_all_200(acc: MutexI64) -> i64 {
+    for i in 0..200 {
+        spawn {
+            mutex_i64_add(acc, i);
+        }
+    }
+    return 0;
+}
+
+fn run_channel_sum(out_acc: MutexI64) -> i64 {
+    let ch = channel_i64_new(8);
+    spawn {
+        for i in 1..=100 {
+            channel_i64_send(ch, i);
+        }
+        channel_i64_close(ch);
+    }
+    spawn {
+        let mut s: i64 = 0;
+        let mut v: i64 = channel_i64_recv(ch);
+        while v > 0 {
+            s = s + v;
+            v = channel_i64_recv(ch);
+        }
+        mutex_i64_add(out_acc, s);
+    }
+    return 0;
+}
+
+fn main() -> i64 {
+    alloc_live_reset();
+    let acc = mutex_i64_new(0);
+    spawn_all_200(acc);
+    assert_eq(mutex_i64_get(acc), 19900);
+
+    let ch_acc = mutex_i64_new(0);
+    run_channel_sum(ch_acc);
+    assert_eq(mutex_i64_get(ch_acc), 5050);
+    return 0;
+}

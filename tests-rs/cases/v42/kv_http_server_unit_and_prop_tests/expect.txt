@@ -1,0 +1,7 @@
+# Frozen from tests/test_v42_hardening.py::test_kv_http_server_unit_and_prop_tests
+source=tests/test_v42_hardening.py::test_kv_http_server_unit_and_prop_tests
+mode=test
+expect=ok
+file=tools/ail_kv/main.ail
+stdout_contains=4 passed; 0 failed
+note=Python ran ail test --format json --repro 42; frozen as ailc-rs test plain summary

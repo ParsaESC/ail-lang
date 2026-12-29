@@ -1,0 +1,5 @@
+# Frozen from tests/test_v321_fixes.py::test_3_spawn_immutable_struct_capture_and_noncopy_heap_rejection
+source=tests/test_v321_fixes.py::test_3_spawn_immutable_struct_capture_and_noncopy_heap_rejection
+mode=check
+expect=error
+code=E0603

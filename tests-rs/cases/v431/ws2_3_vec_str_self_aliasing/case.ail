@@ -1,0 +1,28 @@
+
+fn main() -> i64 {
+    let mut v = vec_str_new();
+    v.push("seed_value_for_self_alias");
+    // Self-alias set: v.set(0, v.get(0)) must copy before freeing old slot
+    for _i in 0..10 {
+        v.set(0, v.get(0));
+    }
+    assert(str_eq(v.get(0), "seed_value_for_self_alias"), "self-alias set corrupted value");
+
+    // Self-alias push across multiple realloc doublings (cap 16 -> 32 -> 64)
+    for i in 0..50 {
+        let src_val = v.get(i);
+        v.push(src_val);
+    }
+    assert_eq(v.len(), 51);
+    for i in 0..51 {
+        assert(str_eq(v.get(i), "seed_value_for_self_alias"), "self-alias push corrupted value");
+    }
+
+    // Direct nested call form: v.push(v.get(0)) across another realloc (64 -> 128)
+    for _i in 0..30 {
+        v.push(v.get(0));
+    }
+    assert_eq(v.len(), 81);
+    assert(str_eq(v.get(80), "seed_value_for_self_alias"), "direct self-alias push corrupted value");
+    0
+}

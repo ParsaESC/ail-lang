@@ -33,8 +33,10 @@ jobs:
               -o "/tmp/${app}_asan" -lm -lpthread
             "/tmp/${app}_asan" --self-test
           done
-      - name: Run deterministic fuzz smoke suite
-        run: python3 tools/fuzz_ailc_rs.py --seed 4180 --count 15000
+      - name: Run deterministic fuzz smoke suite (native fuzz-gen | fuzz-batch)
+        run: |
+          set -euo pipefail
+          ./ailc-rs/target/ailc-rs fuzz-gen --seed 4180 --count 15000 | ./ailc-rs/target/ailc-rs fuzz-batch
       - name: Run release gate script
         run: python3 scripts/verify_release.py --allow-ailc-rs-target --skip-tests
 

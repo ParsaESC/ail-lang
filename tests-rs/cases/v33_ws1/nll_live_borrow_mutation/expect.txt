@@ -1,0 +1,5 @@
+# Frozen from tests/test_v33_ws1_raii.py::test_nll_still_rejects_live_borrow_mutation
+source=tests/test_v33_ws1_raii.py::test_nll_still_rejects_live_borrow_mutation
+mode=check
+expect=error
+code=E0402

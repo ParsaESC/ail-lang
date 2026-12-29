@@ -1,0 +1,6 @@
+# Frozen from tests/test_v321_fixes.py::test_3_spawn_immutable_struct_capture_and_noncopy_heap_rejection
+source=tests/test_v321_fixes.py::test_3_spawn_immutable_struct_capture_and_noncopy_heap_rejection
+mode=run
+expect=ok
+stdout_contains=spawn_struct_ok
+note=generated-C struct assert + strict-C11 check not extracted; run behavior only

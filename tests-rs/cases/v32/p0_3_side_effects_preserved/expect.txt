@@ -1,0 +1,5 @@
+# Frozen from tests/test_v32_fixes.py::test_p0_3_algebraic_simplification_preserves_side_effects
+source=tests/test_v32_fixes.py::test_p0_3_algebraic_simplification_preserves_side_effects
+mode=run
+expect=ok
+stdout_contains=RAN_SIDE_EFFECT

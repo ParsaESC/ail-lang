@@ -1,0 +1,5 @@
+# Frozen from tests/test_v44_stdlib.py::test_ws1_3_string_ownership_borrow_mut_and_capture_errors
+source=tests/test_v44_stdlib.py::test_ws1_3_string_ownership_borrow_mut_and_capture_errors
+mode=check
+expect=error
+code=E0402

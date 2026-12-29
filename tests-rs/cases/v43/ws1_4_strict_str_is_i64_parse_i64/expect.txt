@@ -1,0 +1,5 @@
+# Frozen from tests/test_v43_hardening.py::test_ws1_4_strict_str_is_i64_and_parse_i64
+source=tests/test_v43_hardening.py::test_ws1_4_strict_str_is_i64_and_parse_i64
+mode=run
+expect=ok
+note=strict-C11 gcc check not extracted; run behavior only

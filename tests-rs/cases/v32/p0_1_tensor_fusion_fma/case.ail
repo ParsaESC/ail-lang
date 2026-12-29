@@ -1,0 +1,16 @@
+
+fn main() -> i64 {
+    let mut a = tensor_ones(2, 2);
+    let mut b = tensor_ones(2, 2);
+    let mut c = tensor_ones(2, 2);
+    tensor_set(&mut a, 0, 0, -2.0);
+    tensor_set(&mut b, 0, 0, 3.0);
+    tensor_set(&mut c, 0, 0, -1.0);
+    let fma = tensor_add(tensor_mul(&a, &b), &c);
+    let v = tensor_get(&fma, 0, 0);
+    assert_near(v, -7.0, 1e-9);
+    let relu_fma = tensor_relu(tensor_add(tensor_mul(&a, &b), &c));
+    assert_near(tensor_get(&relu_fma, 0, 0), 0.0, 1e-9);
+    println("fma_ok");
+    return 0;
+}

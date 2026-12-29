@@ -1,0 +1,5 @@
+# Frozen from tests/test_safety_and_conformance.py::test_reject_use_after_move
+source=tests/test_safety_and_conformance.py::test_reject_use_after_move
+mode=check
+expect=error
+code=E0401

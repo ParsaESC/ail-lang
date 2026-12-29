@@ -1,0 +1,5 @@
+# Frozen from tests/test_v32_fixes.py::test_p1_1_missing_return_and_break_outside_loop_rejected
+source=tests/test_v32_fixes.py::test_p1_1_missing_return_and_break_outside_loop_rejected
+mode=check
+expect=error
+code=E0201

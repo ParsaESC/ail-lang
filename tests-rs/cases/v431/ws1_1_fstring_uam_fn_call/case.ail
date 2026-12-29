@@ -1,0 +1,7 @@
+
+fn take_v(v: VecStr) -> i64 = v.len();
+fn main() {
+    let v = ["a"];
+    let _n = take_v(v);
+    println(f"{v.len()}");
+}

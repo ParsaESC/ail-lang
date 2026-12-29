@@ -1,0 +1,6 @@
+# Frozen from tests/test_v33_ws2_language.py::test_tagged_enum_adt_and_exhaustive_match
+source=tests/test_v33_ws2_language.py::test_tagged_enum_adt_and_exhaustive_match
+mode=run
+expect=ok
+stdout_contains=24.0
+note=Python asserted stdout startswith 24.0; frozen as contains

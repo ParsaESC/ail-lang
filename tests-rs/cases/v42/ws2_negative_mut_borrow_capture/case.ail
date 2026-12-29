@@ -1,0 +1,7 @@
+
+fn main() -> i64 {
+    let mut x: i64 = 10;
+    let r = &mut x;
+    let f: fn(i64) -> i64 = |y| y + x;
+    return f(1);
+}

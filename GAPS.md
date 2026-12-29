@@ -372,3 +372,35 @@ This document separates what is **implemented & verified by execution**, **emitt
   (2,590 chars, ~648 BPE-proxy tokens, under the 650 budget).
 - **Still pending**: `@kernel` hard `E0002` (retiring, not porting);
   `examples/07_gpu_kernel` remains the only corpus file failing `check`.
+
+## v2 Phase 2 slice 4 — undefined vars, frozen cases, native fuzz (2026-12-29)
+
+- **Undefined variables are `E0202` now** (typeck, scope-correct):
+  locals/params/for-vars/closure params+captures/match bindings, consts
+  (incl. const initializers), fns-as-values, bare enum variants, and type
+  names resolve; field/method names never false-positive. F-string
+  interpolations and assign targets (incl. field/index objects) are
+  checked too. Corpus sweep unchanged: 60/61 pass, only
+  `examples/07_gpu_kernel` (`@kernel`) fails. Fixture
+  `tests-rs/fixtures/scope_ok.ail` + assertions in `check_toolchain.sh`.
+  Still accepted (recorded as xfails below): unknown type names and
+  unknown method names.
+- **Python B-group behavior frozen as data**: `tests-rs/cases/` holds 120
+  cases (73 check / 46 run / 1 test) extracted from 12 Python test files
+  (104 methods: 51 fully, 34 partial, 19 not extracted — itemized in
+  `tests-rs/cases/README.md`), executed by Python-free
+  `tests-rs/run_cases.sh`. Current result: 82 pass, 38 xfail, 0 fail,
+  0 xpass. Xfails keep Python expectations and name real ailc-rs gaps:
+  tensor shape checking (E0301), scalar borrow conflicts (E0402),
+  spawn race/visibility and several not-rejected constructs, lexer
+  diagnostic-code mismatches, codegen emitting invalid C for some
+  tensor/generic/fn-typed programs, and short-circuit/while lowering
+  bugs. XPASS fails the run so fixed gaps cannot stay hidden.
+- **`ailc-rs fuzz-gen --seed N --count M` is native** (splitmix64,
+  deterministic per seed, same fixed boundary cases + hostile classes +
+  corpus-mutation modes as `tools/fuzz_ailc_rs.py`), emitting the existing
+  `fuzz-batch` record protocol; CI fuzz step no longer needs Python
+  (`fuzz-gen --seed 4180 --count 15000 | fuzz-batch`). Not ported: the
+  Python driver's fix-on-mutated, MCP/LSP framing, and C11 `std::json`
+  ASan stages — CI pipeline coverage rose (15,000 pipeline cases vs
+  ~12,750), those three stages are dropped until a follow-up slice.

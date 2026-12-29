@@ -1,0 +1,9 @@
+
+        fn main() -> i64 {
+            let mut x = 10;
+            let r = &x;
+            x = 25;
+            let y = *r;
+            return y;
+        }
+        

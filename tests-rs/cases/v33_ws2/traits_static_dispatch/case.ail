@@ -1,0 +1,29 @@
+
+        trait Measurable {
+            fn measure(&self) -> i64;
+        }
+
+        struct Line { len: i64 }
+        struct Square { side: i64 }
+
+        impl Measurable for Line {
+            fn measure(&self) -> i64 { return self.len; }
+        }
+
+        impl Measurable for Square {
+            fn measure(&self) -> i64 { return self.side * self.side; }
+        }
+
+        fn double_measure<T: Measurable>(x: T) -> i64 {
+            return x.measure() * 2;
+        }
+
+        fn main() -> i64 {
+            let a = double_measure(Line { len: 7 });
+            let b = double_measure(Square { side: 4 });
+            assert_eq(a, 14);
+            assert_eq(b, 32);
+            println(a + b);
+            return 0;
+        }
+        

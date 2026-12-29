@@ -285,5 +285,38 @@ contains mcp_index_result "$mcp_out" 'util.ail::helper_plus'
 contains mcp_verify_result "$mcp_out" '\"ok\":true,\"files_checked\":2'
 contains mcp_context_result "$mcp_out" 'AIL Agent Context'
 
+# --- undefined variables are E0202 (v2 Phase 2 slice 4) ---
+printf 'fn main() -> i64 {\n    println(y);\n    return 0;\n}\n' > "$TMP/undef_expr.ail"
+out=$("$BIN" check --compact-json "$TMP/undef_expr.ail" 2>&1); code=$?
+[ "$code" -eq 1 ] && contains undef_expr "$out" '"c":"E0202"' || bad undef_expr "exit=$code: $out"
+contains undef_expr_msg "$out" 'undefined variable y'
+printf 'fn main() -> i64 {\n    println(f"value={missing}");\n    return 0;\n}\n' > "$TMP/undef_fstring.ail"
+out=$("$BIN" check --compact-json "$TMP/undef_fstring.ail" 2>&1); code=$?
+[ "$code" -eq 1 ] && contains undef_fstring "$out" 'undefined variable missing' || bad undef_fstring "exit=$code: $out"
+printf 'fn f() -> i64 {\n    return ghost;\n}\nfn main() -> i64 { return f(); }\n' > "$TMP/undef_return.ail"
+out=$("$BIN" check --compact-json "$TMP/undef_return.ail" 2>&1); code=$?
+[ "$code" -eq 1 ] && contains undef_return "$out" 'undefined variable ghost' || bad undef_return "exit=$code: $out"
+printf 'fn main() -> i64 {\n    undeclared = 5;\n    return 0;\n}\n' > "$TMP/undef_assign.ail"
+out=$("$BIN" check --compact-json "$TMP/undef_assign.ail" 2>&1); code=$?
+[ "$code" -eq 1 ] && contains undef_assign "$out" 'undefined variable undeclared' || bad undef_assign "exit=$code: $out"
+printf 'fn main() -> i64 {\n    let x = 1;\n    if true {\n        println(scoped_out);\n    }\n    return x;\n}\n' > "$TMP/undef_scope.ail"
+out=$("$BIN" check --compact-json "$TMP/undef_scope.ail" 2>&1); code=$?
+[ "$code" -eq 1 ] && contains undef_scope "$out" 'undefined variable scoped_out' || bad undef_scope "exit=$code: $out"
+# shadowed/redefined, match binding, closure, for-var, shorthand: all ok
+out=$("$BIN" check --compact-json tests-rs/fixtures/scope_ok.ail 2>&1); code=$?
+[ "$code" -eq 0 ] && contains scope_ok_check "$out" '"ok":true' || bad scope_ok_check "exit=$code: $out"
+out=$("$BIN" run tests-rs/fixtures/scope_ok.ail 2>&1); code=$?
+[ "$code" -eq 0 ] && contains scope_ok_run "$out" "total=7 acc=24 r=24 px=2" || bad scope_ok_run "exit=$code: $out"
+
+# --- native fuzz generator (v2 Phase 2 slice 4) ---
+"$BIN" fuzz-gen --seed 4180 --count 3000 > "$TMP/fuzz_a.bin" 2>/dev/null; code=$?
+[ "$code" -eq 0 ] && ok fuzz_gen_exit || bad fuzz_gen_exit "exit=$code"
+"$BIN" fuzz-gen --seed 4180 --count 3000 > "$TMP/fuzz_b.bin" 2>/dev/null
+cmp -s "$TMP/fuzz_a.bin" "$TMP/fuzz_b.bin" && ok fuzz_gen_deterministic || bad fuzz_gen_deterministic "same seed, different corpus"
+"$BIN" fuzz-gen --seed 4181 --count 3000 > "$TMP/fuzz_c.bin" 2>/dev/null
+cmp -s "$TMP/fuzz_a.bin" "$TMP/fuzz_c.bin" && bad fuzz_gen_seed_differs "different seed, same corpus" || ok fuzz_gen_seed_differs
+out=$("$BIN" fuzz-batch < "$TMP/fuzz_a.bin" 2>&1); code=$?
+[ "$code" -eq 0 ] && contains fuzz_batch_ok "$out" '"ok":true,"cases":3000' || bad fuzz_batch_ok "exit=$code: $out"
+
 if [ "$fail" -ne 0 ]; then echo "TOOLCHAIN TESTS FAILED"; exit 1; fi
 echo "ALL TOOLCHAIN TESTS PASSED"

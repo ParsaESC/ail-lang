@@ -1,0 +1,32 @@
+
+fn make_tensor_with_side_effect(tag: str) -> Tensor<f64, [2, 2]> {
+    println(tag);
+    return tensor_ones(2, 2);
+}
+
+fn check_and(lhs: bool, tag: str) -> bool {
+    let b: Tensor<f64, [2, 2]> = tensor_ones(2, 2);
+    return lhs && ((make_tensor_with_side_effect(tag) @ b).sum() > 0.0);
+}
+
+fn check_or(lhs: bool, tag: str) -> bool {
+    let b: Tensor<f64, [2, 2]> = tensor_ones(2, 2);
+    return lhs || ((make_tensor_with_side_effect(tag) @ b).sum() > 0.0);
+}
+
+fn main() -> i64 {
+    let r1 = check_and(false, "MUST_NOT_RUN_AND");
+    assert(!r1, "false && rhs must be false");
+
+    let r2 = check_and(true, "SHOULD_RUN_AND");
+    assert(r2, "true && rhs must be true");
+
+    let r3 = check_or(true, "MUST_NOT_RUN_OR");
+    assert(r3, "true || rhs must be true");
+
+    let r4 = check_or(false, "SHOULD_RUN_OR");
+    assert(r4, "false || rhs must be true");
+
+    println("short_circuit_ok");
+    return 0;
+}

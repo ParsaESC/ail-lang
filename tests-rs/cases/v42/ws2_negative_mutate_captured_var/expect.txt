@@ -1,0 +1,5 @@
+# Frozen from tests/test_v42_hardening.py::test_ws2_negative_safety_checks
+source=tests/test_v42_hardening.py::test_ws2_negative_safety_checks
+mode=check
+expect=error
+code=E0403

@@ -1,0 +1,49 @@
+
+struct Affine {
+    scale: i64,
+    bias: i64,
+}
+
+fn apply_i64(x: i64, f: fn(i64) -> i64) -> i64 = f(x);
+fn apply_f64(x: f64, f: fn(f64) -> f64) -> f64 = f(x);
+fn triple(x: i64) -> i64 = x * 3;
+fn make_doubler() -> fn(i64) -> i64 { return |x| x * 2; }
+
+fn main() -> i64 {
+    let factor: i64 = 4;
+    let offset: i64 = 7;
+    if apply_i64(5, |x| x * factor + offset) != 27 { return 1; }
+
+    let af = Affine { scale: 3, bias: 2 };
+    let f_af: fn(i64) -> i64 = |v| v * af.scale + af.bias;
+    if f_af(10) != 32 { return 2; }
+
+    let k: f64 = 2.5;
+    let r3: f64 = apply_f64(4.0, |x| x * k + 1.0);
+    if r3 < 10.99 || r3 > 11.01 { return 3; }
+
+    if apply_i64(9, triple) != 27 { return 4; }
+
+    let dbl = make_doubler();
+    if dbl(21) != 42 { return 5; }
+
+    let mut xs = vec_i64_new();
+    for i in 1..7 { xs.push(i); }
+    let thresh: i64 = 2;
+    let mult: i64 = 10;
+    let total: i64 = xs.filter(|x| x > thresh).map(|x| x * mult).fold(0, |acc, x| acc + x);
+    if total != 180 { return 6; }
+
+    let mut fs = vec_f64_new();
+    fs.push(1.0);
+    fs.push(2.0);
+    fs.push(3.0);
+    fs.push(4.0);
+    let gain: f64 = 0.5;
+    let f_kept = vec_filter(fs, |v| v >= 2.0);
+    let f_scaled = vec_map(f_kept, |v| v * gain);
+    let f_sum: f64 = vec_fold(f_scaled, 0.0, |a, b| a + b);
+    if f_sum < 4.49 || f_sum > 4.51 { return 7; }
+
+    return 0;
+}

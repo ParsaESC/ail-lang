@@ -1,0 +1,10 @@
+
+fn main() -> i64 {
+    let v = ["a"];
+    let w = v;
+    let n = match v.len() {
+        0 => 0,
+        _ => 1,
+    };
+    n + w.len()
+}

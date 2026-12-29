@@ -1,0 +1,6 @@
+# Frozen from tests/test_v42_hardening.py::test_ws3_ailc_rs_stage3_diagnostics_compact_under_50_tokens
+source=tests/test_v42_hardening.py::test_ws3_ailc_rs_stage3_diagnostics_compact_under_50_tokens
+mode=check
+expect=error
+code=E0201
+note=compact-JSON token-budget assert not extracted

@@ -1,0 +1,18 @@
+
+struct Config {
+    x: i64,
+    y: i64,
+}
+
+fn main() -> i64 {
+    let cfg = Config { x: 40, y: 2 };
+    let counter = mutex_i64_new(0);
+    spawn {
+        mutex_i64_add(counter, cfg.x + cfg.y);
+    }
+    let total = mutex_i64_get(counter);
+    assert_eq(total, 42);
+    mutex_i64_free(counter);
+    println("spawn_struct_ok");
+    return 0;
+}

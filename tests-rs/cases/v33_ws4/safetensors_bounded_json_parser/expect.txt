@@ -1,0 +1,6 @@
+# Frozen from tests/test_v33_ws4_ai_concurrency.py::test_safetensors_bounded_json_parser
+source=tests/test_v33_ws4_ai_concurrency.py::test_safetensors_bounded_json_parser
+mode=run
+expect=ok
+note=adapted: absolute temp paths replaced by relative fixture names; fixture bytes built exactly as the test builds them; runner copies fixtures into the case cwd
+xfail=codegen emits call to undeclared safetensors_load (implicit declaration treated as error); run fails at C compile

@@ -1,0 +1,6 @@
+# Frozen from tests/test_safety_and_conformance.py::test_reject_tensor_add_shape_mismatch
+source=tests/test_safety_and_conformance.py::test_reject_tensor_add_shape_mismatch
+mode=check
+expect=error
+code=E0301
+xfail=tensor shape checking (E0301) not implemented in ailc-rs check; check passes

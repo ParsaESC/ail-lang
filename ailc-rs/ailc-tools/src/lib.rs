@@ -6,6 +6,8 @@
 extern crate ailc_lexer;
 extern crate ailc_parser;
 
+pub mod fuzz_gen;
+
 use ailc_parser::{Diag, Expr, ProgramSummary, Stmt};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 

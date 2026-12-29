@@ -1,0 +1,6 @@
+# Frozen from tests/test_v32_fixes.py::test_p1_1_unknown_type_rejected
+source=tests/test_v32_fixes.py::test_p1_1_unknown_type_rejected
+mode=check
+expect=error
+code=E0202
+xfail=unknown type name in fn signature not rejected yet (no E0202); check passes

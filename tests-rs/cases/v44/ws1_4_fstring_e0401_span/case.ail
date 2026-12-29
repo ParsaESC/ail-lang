@@ -1,0 +1,6 @@
+fn main() -> i64 {
+    let s = string_new("a");
+    let t = s;
+    let _msg = f"len={s.len()}";
+    t.len()
+}

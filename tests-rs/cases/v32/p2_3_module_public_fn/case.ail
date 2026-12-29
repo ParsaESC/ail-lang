@@ -1,0 +1,2 @@
+use helper_mod;
+fn main() -> i64 { assert_eq(public_fn(), 99); println("vis_ok"); return 0; }

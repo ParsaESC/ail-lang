@@ -1,0 +1,6 @@
+# Frozen from tests/test_v33_ws2_language.py::test_traits_static_dispatch_and_bounds
+source=tests/test_v33_ws2_language.py::test_traits_static_dispatch_and_bounds
+mode=run
+expect=ok
+stdout_exact=46
+note=generated-C dispatch symbol asserts not extracted; run behavior only

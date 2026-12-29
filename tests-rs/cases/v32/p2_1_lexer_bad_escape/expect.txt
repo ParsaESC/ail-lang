@@ -1,0 +1,7 @@
+# Frozen from tests/test_v32_fixes.py::test_p2_1_lexer_rejects_bad_exponent_and_escape
+source=tests/test_v32_fixes.py::test_p2_1_lexer_rejects_bad_exponent_and_escape
+mode=check
+expect=error
+code=E0001
+note=source is the exact fragment passed to Python tokenize()
+xfail=fragment yields E0002 parse error instead of E0001; ailc-rs lexer also accepts the bad escape inside a fn body (verified)

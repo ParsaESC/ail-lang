@@ -1,0 +1,2 @@
+struct Pt { x: i64, y: i64 }
+fn main() -> i64 { let p = Pt { x: 1 }; return p.x; }

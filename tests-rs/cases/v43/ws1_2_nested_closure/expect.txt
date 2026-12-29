@@ -1,0 +1,6 @@
+# Frozen from tests/test_v43_hardening.py::test_ws1_2_nested_closure_no_dead_duplicate_emission
+source=tests/test_v43_hardening.py::test_ws1_2_nested_closure_no_dead_duplicate_emission
+mode=run
+expect=ok
+note=generated-C env/fn emission counts not extracted; run behavior only
+xfail=codegen emits unknown type fn_i64___i64 for fn-typed parameter; run fails at C compile

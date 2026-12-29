@@ -1,0 +1,5 @@
+# Frozen from tests/test_v431_hardening.py::test_ws2_3_vec_str_self_aliasing_across_realloc_asan
+source=tests/test_v431_hardening.py::test_ws2_3_vec_str_self_aliasing_across_realloc_asan
+mode=run
+expect=ok
+note=ASan part not extracted; run behavior only

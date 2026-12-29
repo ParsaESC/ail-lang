@@ -1,0 +1,2 @@
+struct Pt { x: i64, y: i64 }
+fn f() -> Pt { return Pt { x: "bad", y: 1 }; }

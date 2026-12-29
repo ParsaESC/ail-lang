@@ -1,0 +1,5 @@
+# Frozen from tests/test_v431_hardening.py::test_ws2_2_empty_key_long_strings_clone_independence_and_raii_order_asan
+source=tests/test_v431_hardening.py::test_ws2_2_empty_key_long_strings_clone_independence_and_raii_order_asan
+mode=run
+expect=ok
+note=ASan part not extracted; {long_str} substituted with the exact 1285-byte string the test builds

@@ -1,0 +1,7 @@
+
+fn main() -> i64 {
+    let v = vec_i64_new();
+    let w = v;
+    let _s = f"{v.len()}";
+    w.len()
+}

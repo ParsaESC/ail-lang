@@ -1,0 +1,2 @@
+fn consume(t: Tensor<f64, [2, 2]>) {}
+fn main() -> i64 { let t = tensor_zeros(2, 2); for i in 0..3 { consume(t); } return 0; }

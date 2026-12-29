@@ -1,0 +1,22 @@
+
+fn main() -> i64 {
+    let mut a: Tensor<f64, [2, 2]> = tensor_ones(2, 2);
+    let b: Tensor<f64, [2, 2]> = tensor_ones(2, 2);
+    // Initial a @ b has entries = 2.0, sum = 8.0.
+    // Decrement a[0,0] each iteration until sum <= 0.0 (after 4 iterations: 8 -> 6 -> 4 -> 2 -> 0).
+    let mut iters = 0;
+    let mut skipped = 0;
+    while (a @ b).sum() > 0.0 {
+        iters += 1;
+        let cur = tensor_get(&a, 0, 0);
+        tensor_set(&mut a, 0, 0, cur - 1.0);
+        if iters == 2 {
+            skipped += 1;
+            continue;
+        }
+    }
+    assert_eq(iters, 4);
+    assert_eq(skipped, 1);
+    println("while_pre_ok");
+    return 0;
+}

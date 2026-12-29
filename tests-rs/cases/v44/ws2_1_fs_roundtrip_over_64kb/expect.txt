@@ -1,0 +1,5 @@
+# Frozen from tests/test_v44_stdlib.py::test_ws2_1_fs_full_roundtrip_over_64kb_list_remove_missing_asan
+source=tests/test_v44_stdlib.py::test_ws2_1_fs_full_roundtrip_over_64kb_list_remove_missing_asan
+mode=run
+expect=ok
+note=adapted: absolute temp paths replaced by relative names; runner executes in a fresh empty temp cwd so list-dir count (2) is preserved. ASan part not extracted
