@@ -3,4 +3,3 @@ source=tests/test_v32_fixes.py::test_p1_1_missing_return_and_break_outside_loop_
 mode=check
 expect=error
 code=E0201
-xfail=break outside loop not rejected yet (no E0201); check passes

@@ -3,4 +3,3 @@ source=tests/test_v33_ws2_language.py::test_adt_payload_raii_drop_zero_leaks
 mode=run
 expect=ok
 stdout_exact=0
-xfail=codegen emits call to undeclared alloc_live_count (implicit declaration treated as error); run fails at C compile

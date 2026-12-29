@@ -3,4 +3,3 @@ source=tests/test_v32_fixes.py::test_p2_3_module_visibility_and_duplicate_collis
 mode=check
 expect=error
 code=E0202
-xfail=cross-module private fn visibility not enforced yet (no E0202); check passes

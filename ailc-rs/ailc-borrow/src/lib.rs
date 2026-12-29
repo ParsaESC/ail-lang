@@ -152,6 +152,7 @@ fn infer_expr_type_name(e: &Expr, scopes: &[HashMap<String, VarInfo>], fn_rets: 
                 | "tensor_add" | "tensor_sub" | "tensor_mul" | "tensor_matmul" | "tensor_transpose"
                 | "tensor_relu" | "tensor_sigmoid" | "tensor_tanh" => "Tensor".to_string(),
                 "arena_new" => "Arena".to_string(),
+                "arena_alloc" => "*mut i64".to_string(),
                 "tape_new" => "Tape".to_string(),
                 "mutex_i64_new" => "MutexI64".to_string(),
                 "channel_i64_new" => "ChannelI64".to_string(),
@@ -477,8 +478,11 @@ impl BorrowChecker {
             }
             if let Some(&spawn_depth) = self.spawn_scope_depths.last() {
                 if depth < spawn_depth && info.is_non_send {
+                    // Python parity: Tape thread-safety is E0501; heap
+                    // capture of Tensor/Vec/String is E0603.
+                    let code = if info.ty_name == "Tape" { "E0501" } else { "E0603" };
                     self.err(
-                        "E0603",
+                        code,
                         line,
                         col,
                         format!("cannot capture non-Send {} ({}) in spawn", name, info.ty_name),
@@ -685,6 +689,21 @@ impl BorrowChecker {
                 }
             }
             Expr::Closure { params, body, line: cl, col: cc, .. } => {
+                // Capturing a var that is currently &mut-borrowed: E0402
+                // (Python mir.py closure capture check).
+                let mut captured = HashSet::new();
+                collect_stmts_idents(body, &mut captured);
+                for b in active_borrows {
+                    if b.is_mut && captured.contains(&b.target) && !params.contains(&b.target) {
+                        self.err(
+                            "E0402",
+                            *cl,
+                            *cc,
+                            format!("cannot capture {} in closure while mut-borrowed", b.target),
+                            "end &mut borrow before closure",
+                        );
+                    }
+                }
                 self.closure_scope_depths.push(self.scopes.len());
                 self.push_scope();
                 for p in params {
@@ -745,7 +764,14 @@ impl BorrowChecker {
                                         "end &mut borrow first",
                                     );
                                 }
-                                let lu = last_uses.get(name).copied().unwrap_or(idx);
+                                // Python NLL parity: a borrow whose
+                                // borrower is never used stays active to
+                                // scope end; only used borrows expire
+                                // after their last use.
+                                let lu = match last_uses.get(name) {
+                                    Some(&u) if u > idx => u,
+                                    _ => usize::MAX,
+                                };
                                 new_borrow = Some(ActiveBorrow {
                                     target: target.clone(),
                                     is_mut: want_mut,
@@ -791,6 +817,20 @@ impl BorrowChecker {
                     }
                 }
                 Stmt::Assign { target, value, line, col, .. } => {
+                    // Data race: assigning an outer variable inside spawn.
+                    if let Some(&spawn_depth) = self.spawn_scope_depths.last() {
+                        if let Some(depth) = self.find_var_depth(target) {
+                            if depth < spawn_depth {
+                                self.err(
+                                    "E0501",
+                                    *line,
+                                    *col,
+                                    format!("data race: cannot mutate outer {} inside spawn without synchronization", target),
+                                    "wrap shared state in MutexI64",
+                                );
+                            }
+                        }
+                    }
                     if let Expr::Ident(ref src_name) = value {
                         self.move_var_if_non_copy(src_name, *line, *col);
                     } else {

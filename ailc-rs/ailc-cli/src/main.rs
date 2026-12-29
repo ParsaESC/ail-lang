@@ -305,7 +305,7 @@ fn run_frontend_checks(
     load_opts: &ailc_hir::HirLoadOptions,
 ) -> Result<ailc_hir::HirProgram, Vec<ailc_parser::Diag>> {
     let hir = ailc_hir::load_and_lower(path, load_opts)?;
-    // Honesty warnings (spawn/async sequential semantics) go to stderr so
+    // Honesty warnings (async not lowered, W0602) go to stderr so
     // --compact-json stdout stays machine-readable; exit code is unchanged.
     for w in ailc_parser::concurrency_warnings(&hir.merged) {
         eprintln!("warning {}:{}:{}: {} (fix: {})", w.code, w.line, w.col, w.msg, w.fix);

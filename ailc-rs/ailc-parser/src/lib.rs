@@ -44,6 +44,9 @@ pub struct StructDecl {
 pub struct EnumVariant {
     pub name: String,
     pub payload_types: Vec<String>,
+    /// Explicit discriminant `Variant = 5` (C-like enums); following
+    /// variants auto-increment from it.
+    pub value: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -787,12 +790,24 @@ impl<'a> Parser<'a> {
                 }
                 if in_quote.is_none() && depth == 0 && j > i + 1 {
                     let inner = raw[i + 1..j - 1].trim();
-                    if inner.contains("f\"") {
-                        let sub_toks = ailc_lexer::tokenize(inner).map_err(|e| {
-                            format!("E0002: Invalid f-string interpolation ({}) at {}:{}", e, line, col)
-                        })?;
-                        let mut sub_p = Parser::new_with_fstring_depth(&sub_toks, self.fstring_depth + 1);
-                        let _ = sub_p.parse_expr()?;
+                    if inner.is_empty() {
+                        return Err(format!(
+                            "E0002: Empty f-string interpolation at {}:{}; use {{{{ }}}} for literal braces",
+                            line, col
+                        ));
+                    }
+                    let sub_toks = ailc_lexer::tokenize(inner).map_err(|e| {
+                        format!("E0002: Invalid f-string interpolation ({}) at {}:{}; use {{{{ }}}} for literal braces", e, line, col)
+                    })?;
+                    let mut sub_p = Parser::new_with_fstring_depth(&sub_toks, self.fstring_depth + 1);
+                    match sub_p.parse_expr() {
+                        Ok(_) if sub_p.cur().kind == "EOF" => {}
+                        _ => {
+                            return Err(format!(
+                                "E0002: Invalid f-string interpolation {{{}}} at {}:{}; use {{{{ }}}} for literal braces",
+                                inner, line, col
+                            ));
+                        }
                     }
                 }
                 i = j;
@@ -1169,6 +1184,12 @@ impl<'a> Parser<'a> {
                     consts.push(self.parse_const(is_pub)?);
                 }
                 "IMPL" => {
+                    if is_pub {
+                        return Err(format!(
+                            "E0002: `pub impl` is not allowed at {}:{}",
+                            self.cur().span.line, self.cur().span.col
+                        ));
+                    }
                     impls.push(self.parse_impl()?);
                 }
                 "ASYNC" | "FN" => {
@@ -1285,7 +1306,20 @@ impl<'a> Parser<'a> {
         Ok(StructDecl { name, is_pub, type_params, fields, derives: Vec::new() })
     }
 
-    fn parse_enum(&mut self, is_pub: bool) -> Result<EnumDecl, String> {
+    fn parse_int_literal(raw: &str) -> Option<i64> {
+    let r = raw.replace('_', "");
+    if let Some(h) = r.strip_prefix("0x").or_else(|| r.strip_prefix("0X")) {
+        i64::from_str_radix(h, 16).ok()
+    } else if let Some(b) = r.strip_prefix("0b").or_else(|| r.strip_prefix("0B")) {
+        i64::from_str_radix(b, 2).ok()
+    } else if let Some(o) = r.strip_prefix("0o").or_else(|| r.strip_prefix("0O")) {
+        i64::from_str_radix(o, 8).ok()
+    } else {
+        r.parse::<i64>().ok()
+    }
+}
+
+fn parse_enum(&mut self, is_pub: bool) -> Result<EnumDecl, String> {
         self.expect("ENUM")?;
         let name = self.expect("IDENT")?.value;
         let type_params = self.parse_generics();
@@ -1302,10 +1336,15 @@ impl<'a> Parser<'a> {
                     if !self.eat("COMMA") { break; }
                 }
                 self.expect("RPAREN")?;
-            } else if self.eat("EQ") {
-                let _ = self.parse_expr()?;
             }
-            variants.push(EnumVariant { name: vname, payload_types });
+            let mut value = None;
+            if payload_types.is_empty() && self.eat("EQ") {
+                let neg = self.eat("MINUS");
+                let tok = self.expect("INT")?;
+                let v: i64 = Self::parse_int_literal(&tok.value).unwrap_or(0);
+                value = Some(if neg { -v } else { v });
+            }
+            variants.push(EnumVariant { name: vname, payload_types, value });
             self.eat("COMMA");
         }
         self.expect("RBRACE")?;
@@ -1915,6 +1954,8 @@ impl<'a> Parser<'a> {
                     || (name.chars().next().map_or(false, |c| c.is_ascii_uppercase())
                         && self.peek(1).kind == "IDENT"
                         && (self.peek(2).kind == "COMMA" || self.peek(2).kind == "RBRACE"))
+                    || (name.chars().next().map_or(false, |c| c.is_ascii_uppercase())
+                        && self.peek(1).kind == "RBRACE")
                 );
                 if is_struct_lit {
                     self.advance();
@@ -2034,12 +2075,10 @@ pub fn parse(tokens: &[Token]) -> Result<ProgramSummary, String> {
     Parser::new(tokens).parse_program()
 }
 
-/// Honesty warnings (v2 Phase 1): `spawn` bodies execute inline sequentially
-/// in the C11 backend and `async fn`/`.await` are parsed but never lowered to
-/// concurrency. Existing examples rely on the sequential behavior, so this
-/// warns loudly (stderr via the CLI) instead of rejecting. Warnings do not
-/// change exit codes. `Stmt::Spawn` carries no span, so spawn/await warnings
-/// point at the enclosing fn.
+/// Honesty warnings: `async fn`/`.await` are parsed but never lowered to
+/// concurrency (W0602). `spawn` runs on a real thread since v2 slice 5,
+/// so the old W0601 sequential-spawn warning is retired. Warnings do not
+/// change exit codes and point at the enclosing fn.
 pub fn concurrency_warnings(prog: &ProgramSummary) -> Vec<Diag> {
     fn walk_expr(e: &Expr, f: &FnDecl, out: &mut Vec<Diag>) {
         match e {
@@ -2101,19 +2140,9 @@ pub fn concurrency_warnings(prog: &ProgramSummary) -> Vec<Diag> {
     fn walk_stmts(stmts: &[Stmt], f: &FnDecl, out: &mut Vec<Diag>) {
         for s in stmts {
             match s {
-                Stmt::Spawn { body } => {
-                    out.push(Diag {
-                        code: "W0601",
-                        line: f.line,
-                        col: f.col,
-                        msg: format!(
-                            "spawn in fn {} executes inline sequentially, not on a thread: concurrency is not implemented in ailc-rs",
-                            f.name
-                        ),
-                        fix: "remove spawn or wait for thread support".to_string(),
-                    });
-                    walk_stmts(body, f, out);
-                }
+                // spawn runs on a real thread via task groups (v2 slice 5);
+                // only async/await still warn (W0602).
+                Stmt::Spawn { body } => walk_stmts(body, f, out),
                 Stmt::Let { value, .. } => walk_expr(value, f, out),
                 Stmt::Assign { target_expr, value, .. } => {
                     walk_expr(target_expr, f, out);

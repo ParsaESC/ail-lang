@@ -404,3 +404,63 @@ This document separates what is **implemented & verified by execution**, **emitt
   Python driver's fix-on-mutated, MCP/LSP framing, and C11 `std::json`
   ASan stages — CI pipeline coverage rose (15,000 pipeline cases vs
   ~12,750), those three stages are dropped until a follow-up slice.
+
+## v2 Phase 2 slice 5 — xfail burn-down (2026-12-29)
+
+- **Frozen cases: 38 xfail -> 0 xfail, 1 retired-expectation.**
+  `tests-rs/run_cases.sh` now reports 119 pass, 0 fail, 0 xfail,
+  0 xpass, 1 retired-expectation out of 120. The retired case is
+  `v32/p3_4_kernel_source_compiles`: Python's ROCm target compiled the
+  `@kernel` source, but CUDA/ROCm are retired in v2 (not ported), so
+  ailc-rs keeps the hard `E0002` honesty error by design. It is marked
+  `retired=` (runner status RETIRED, counted separately; XPASS still
+  fails the suite). No other expectation was weakened; the other 37
+  xfails were fixed in the compiler and their markers removed.
+- **Correctness/codegen fixes**: tensor binary ops and methods lower to
+  runtime calls (previously silent `0`/invalid C); missing runtime
+  builtins wired (`alloc_live_*`, `arena_*`, `channel_i64_*`,
+  `safetensors_*`); `addr_of` discipline for ref/value args; RAII
+  enum-payload ownership, user `drop` hook, Mutex/Channel owned drops,
+  explicit-free clearing live flags (no double-free); fat closure
+  handles `fn(P) -> R` (env pointer + fn pointer), named-fn trampolines,
+  tuple types/literals/destructuring, generic struct inference +
+  monomorphized generic methods, short-circuit `&&`/`||` RHS lowering
+  with guarded drops, `vec_map`/`vec_filter`/`vec_fold` free forms,
+  C-like enum explicit discriminants with auto-increment, empty struct
+  literal `Empty {}`.
+- **`spawn` runs on a real thread now** (task group; consecutive spawns
+  concurrent, joined before the next non-spawn statement, at return,
+  and at fn/helper end; spawn-in-loop joins per iteration). Known
+  limitation: a spawn followed by a loop that consumes from its channel
+  joins before the loop, which can deadlock that pattern. The W0601
+  sequential-spawn warning is retired (explain catalog updated);
+  `async`/`await` still warn W0602 and run synchronously.
+- **Checker parity**: tensor shape checking `E0301` (annotation,
+  elementwise broadcast, matmul inner/batch dims, symbolic dims);
+  scalar borrow conflicts `E0402` incl. unused-borrow NLL (unused
+  borrows never expire, Python parity) and closure capture while
+  mut-borrowed; spawn data race `E0501` (assign outer var in spawn;
+  Tape capture `E0501`, other non-Send capture stays `E0603`);
+  unknown type/method `E0202`; cyclic value struct, duplicate/unknown
+  struct-literal field, break/continue outside loop `E0201`;
+  cross-module private fn `E0202`; `pub impl` `E0002`; lexer bad
+  escape/exponent `E0001`; f-string single-brace JSON rejected with
+  `{{ }}` repair hint; non-capturing closures may escape (fat handle),
+  capturing closures still `E0603`.
+- **Remaining xfails: none.** Remaining known gaps from earlier slices
+  are unchanged (`@kernel` hard error by design, `async` not lowered,
+  `refactor extract` pending, fuzz fix-on-mutated/MCP-LSP framing/ASan
+  stages not ported, spawn-then-consumer-loop join limitation above).
+- **Arena pointer wiring (post-slice-5 bugfix)**: `arena_alloc` had no
+  codegen arm, so `examples/04_systems_program` passed `check` but failed
+  C compilation (implicit `arena_alloc`, scalar `ptr.data[i]`/`ptr[i]`).
+  Now typed `*mut i64` end to end (typeck `Ty::Ptr`, borrow, codegen
+  `c_type`, index read/write) and lowered to
+  `(int64_t*)ail_arena_alloc(...)`. Same missing-arm class fixed for
+  `vec_f64_*` procedural aliases, `gguf_save_header`/`gguf_verify_magic`,
+  and `http_serve` (named handler passed as raw `__ail_fn_<name>`), which
+  unblocked examples 12, 21, and 03 (build). `tests-rs/check_toolchain.sh`
+  now runs every runnable `examples/*/main.ail` with an explicit skip
+  table (03 blocking server build-only, 07 `@kernel` retired, 08/10/11 no
+  `main.ail`, 09 needs `helper.c` linking the Rust CLI cannot do yet), so
+  check-pass-but-run-fail cannot regress silently.

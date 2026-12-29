@@ -4,4 +4,3 @@ mode=check
 expect=error
 stdout_contains={{
 note=Python asserted check fails and diagnostic hint contains '{{'; invalid-mode E0603 is Python-API-only, not extracted
-xfail=single-brace JSON f-string accepted with no {{ }} repair hint; check passes

@@ -3,4 +3,3 @@ source=tests/test_v32_fixes.py::test_p2_1_and_p2_2_radix_char_bitwise_enum_const
 mode=run
 expect=ok
 stdout_contains=p2_ok
-xfail=parser rejects empty-struct literal Empty {} (E0002 at 7:19); run never starts

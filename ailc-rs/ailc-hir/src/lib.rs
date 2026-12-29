@@ -591,8 +591,8 @@ pub fn load_and_lower(entry_path: &Path, opts: &HirLoadOptions) -> Result<HirPro
             is_pub: true,
             type_params: vec![GenericParam { name: "T".to_string(), bounds: Vec::new() }],
             variants: vec![
-                EnumVariant { name: "Some".to_string(), payload_types: vec!["T".to_string()] },
-                EnumVariant { name: "None".to_string(), payload_types: vec![] },
+                EnumVariant { name: "Some".to_string(), payload_types: vec!["T".to_string()], value: None },
+                EnumVariant { name: "None".to_string(), payload_types: vec![], value: None },
             ],
         };
         merged.enums.push(opt_decl);
@@ -616,8 +616,8 @@ pub fn load_and_lower(entry_path: &Path, opts: &HirLoadOptions) -> Result<HirPro
                 GenericParam { name: "E".to_string(), bounds: Vec::new() },
             ],
             variants: vec![
-                EnumVariant { name: "Ok".to_string(), payload_types: vec!["T".to_string()] },
-                EnumVariant { name: "Err".to_string(), payload_types: vec!["E".to_string()] },
+                EnumVariant { name: "Ok".to_string(), payload_types: vec!["T".to_string()], value: None },
+                EnumVariant { name: "Err".to_string(), payload_types: vec!["E".to_string()], value: None },
             ],
         };
         merged.enums.push(res_decl);
@@ -631,6 +631,51 @@ pub fn load_and_lower(entry_path: &Path, opts: &HirLoadOptions) -> Result<HirPro
                 ("Err".to_string(), vec!["E".to_string()]),
             ],
         });
+    }
+
+    // Cross-module visibility (E0202): root code may not call a private
+    // fn of an imported module. Private fns stay merged (their own module
+    // calls them); only direct root references are rejected.
+    {
+        let root_fn_names: HashSet<&str> = root_prog.functions.iter().map(|f| f.name.as_str()).collect();
+        let mut private_imported: HashSet<String> = HashSet::new();
+        for p in &loader.loaded_order {
+            if p == &root_canon {
+                continue;
+            }
+            if let Some((prog, _, _)) = loader.parsed.get(p) {
+                for f in &prog.functions {
+                    if !f.is_pub && f.name != "main" && !root_fn_names.contains(f.name.as_str()) {
+                        private_imported.insert(f.name.clone());
+                    }
+                }
+            }
+        }
+        if !private_imported.is_empty() {
+            let mut called = HashSet::new();
+            for f in &root_prog.functions {
+                collect_stmts_idents(&f.body, &mut called);
+            }
+            for imp in &root_prog.impls {
+                for m in &imp.methods {
+                    collect_stmts_idents(&m.body, &mut called);
+                }
+            }
+            for c in &root_prog.consts {
+                collect_expr_idents(&c.value, &mut called);
+            }
+            let mut bad: Vec<&String> = private_imported.intersection(&called).collect();
+            bad.sort();
+            if let Some(name) = bad.first() {
+                return Err(vec![Diag {
+                    code: "E0202",
+                    line: 1,
+                    col: 1,
+                    msg: format!("fn {} is private to its module", name),
+                    fix: "mark it pub or call a pub wrapper".to_string(),
+                }]);
+            }
+        }
     }
 
     Ok(HirProgram {
@@ -743,5 +788,100 @@ impl HirProgram {
             self.fingerprint,
             elapsed_ms
         )
+    }
+}
+
+fn collect_stmts_idents(stmts: &[ailc_parser::Stmt], out: &mut HashSet<String>) {
+    use ailc_parser::Stmt;
+    for st in stmts {
+        match st {
+            Stmt::Let { value, .. } => collect_expr_idents(value, out),
+            Stmt::Assign { target_expr, value, .. } => {
+                collect_expr_idents(target_expr, out);
+                collect_expr_idents(value, out);
+            }
+            Stmt::Return { value, .. } => {
+                if let Some(v) = value {
+                    collect_expr_idents(v, out);
+                }
+            }
+            Stmt::If { cond, then_body, else_body } => {
+                collect_expr_idents(cond, out);
+                collect_stmts_idents(then_body, out);
+                collect_stmts_idents(else_body, out);
+            }
+            Stmt::While { cond, body } => {
+                collect_expr_idents(cond, out);
+                collect_stmts_idents(body, out);
+            }
+            Stmt::For { start, end, body, .. } => {
+                collect_expr_idents(start, out);
+                collect_expr_idents(end, out);
+                collect_stmts_idents(body, out);
+            }
+            Stmt::Loop { body } | Stmt::Spawn { body } => collect_stmts_idents(body, out),
+            Stmt::Expr(e) => collect_expr_idents(e, out),
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+}
+
+fn collect_expr_idents(e: &ailc_parser::Expr, out: &mut HashSet<String>) {
+    use ailc_parser::Expr;
+    match e {
+        Expr::Ident(n) => {
+            out.insert(n.clone());
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_expr_idents(left, out);
+            collect_expr_idents(right, out);
+        }
+        Expr::Unary { operand, .. } => collect_expr_idents(operand, out),
+        Expr::Call { callee, args, .. } => {
+            collect_expr_idents(callee, out);
+            for a in args {
+                collect_expr_idents(a, out);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_expr_idents(receiver, out);
+            for a in args {
+                collect_expr_idents(a, out);
+            }
+        }
+        Expr::Field { object, .. } => collect_expr_idents(object, out),
+        Expr::Index { object, index } => {
+            collect_expr_idents(object, out);
+            collect_expr_idents(index, out);
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_expr_idents(v, out);
+            }
+        }
+        Expr::ArrayLit(els) | Expr::TupleLit(els) => {
+            for el in els {
+                collect_expr_idents(el, out);
+            }
+        }
+        Expr::Closure { body, .. } => collect_stmts_idents(body, out),
+        Expr::Match { scrutinee, arm_bodies, .. } => {
+            collect_expr_idents(scrutinee, out);
+            for b in arm_bodies {
+                collect_stmts_idents(b, out);
+            }
+        }
+        Expr::IfExpr { cond, then_e, else_e } => {
+            collect_expr_idents(cond, out);
+            collect_expr_idents(then_e, out);
+            collect_expr_idents(else_e, out);
+        }
+        Expr::Try(inner) => collect_expr_idents(inner, out),
+        Expr::Launch { cfg_args, args, .. } => {
+            for a in cfg_args.iter().chain(args.iter()) {
+                collect_expr_idents(a, out);
+            }
+        }
+        _ => {}
     }
 }

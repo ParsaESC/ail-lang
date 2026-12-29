@@ -173,7 +173,7 @@ out=$("$BIN" explain E0401 2>&1); code=$?
 [ "$code" -eq 0 ] && contains explain_known "$out" "[E0401] Use of Moved Value" || bad explain_known "exit=$code: $out"
 contains explain_fix "$out" "Fix: Clone at the move site"
 out=$("$BIN" explain W0601 --json 2>&1); code=$?
-[ "$code" -eq 0 ] && contains explain_w0601 "$out" '"code":"W0601","title":"spawn Executes Sequentially"' || bad explain_w0601 "exit=$code: $out"
+[ "$code" -eq 0 ] && contains explain_w0601 "$out" '"code":"W0601","title":"spawn Threading (retired warning)"' || bad explain_w0601 "exit=$code: $out"
 out=$("$BIN" explain W0003 --json 2>&1)
 contains explain_lint_code "$out" '"code":"W0003"'
 out=$("$BIN" explain E0409 --json 2>&1); code=$?
@@ -317,6 +317,44 @@ cmp -s "$TMP/fuzz_a.bin" "$TMP/fuzz_b.bin" && ok fuzz_gen_deterministic || bad f
 cmp -s "$TMP/fuzz_a.bin" "$TMP/fuzz_c.bin" && bad fuzz_gen_seed_differs "different seed, same corpus" || ok fuzz_gen_seed_differs
 out=$("$BIN" fuzz-batch < "$TMP/fuzz_a.bin" 2>&1); code=$?
 [ "$code" -eq 0 ] && contains fuzz_batch_ok "$out" '"ok":true,"cases":3000' || bad fuzz_batch_ok "exit=$code: $out"
+
+# --- examples run sweep: check-pass must imply run-pass ---
+# Regression net for the arena_alloc class of bug (check ok, C compile
+# failed on implicit decl / scalar indexing). Every examples/*/main.ail
+# either runs here or is listed in the skip table with a reason.
+#   SKIP 03_async_web_server: blocking HTTP server (network); build-only below
+#   SKIP 07_gpu_kernel: @kernel retired in v2, hard E0002 by design
+#   SKIP 08/10/11: no main.ail (python/wasm/onnx interop harnesses)
+#   SKIP 09_c_libc_interop: needs helper.c linked; Rust CLI has no --link-c yet
+run_example() {
+    ex_name=$1; shift
+    out=$(timeout 60 "$BIN" run "examples/$ex_name/main.ail" "$@" </dev/null 2>&1); code=$?
+    [ "$code" -eq 0 ] && ok "example_run_$ex_name" || bad "example_run_$ex_name" "exit=$code: $out"
+    ex_out=$out
+}
+run_example 01_hello_world
+run_example 02_cli_tool README.md
+contains example_02_output "$ex_out" "lines:"
+run_example 04_systems_program
+contains example_04_arena_mutex "$ex_out" "mutex_total: 2000"
+run_example 05_generic_library
+run_example 06_mlp_autodiff
+run_example 12_ai_v2_stack
+run_example 13_windows_winui_app
+run_example 14_windows_service
+run_example 15_windows_kmdf_driver
+run_example 16_windows_dx12_game
+run_example 17_cross_platform_app
+run_example 18_fullstack_web
+run_example 19_ai_inference_server
+run_example 20_transformer_training
+run_example 21_embedded_nostd
+# 03: compiles (http_serve wiring) but must not block the suite serving
+out=$(timeout 60 "$BIN" build examples/03_async_web_server/main.ail -o "$TMP/ex03" </dev/null 2>&1); code=$?
+[ "$code" -eq 0 ] && ok example_build_03_async_web_server || bad example_build_03_async_web_server "exit=$code: $out"
+# 07: @kernel honesty error, not a silent pass
+out=$("$BIN" check --compact-json examples/07_gpu_kernel/main.ail 2>&1); code=$?
+[ "$code" -eq 1 ] && contains example_07_kernel_retired "$out" '@kernel is not yet supported' || bad example_07_kernel_retired "exit=$code: $out"
 
 if [ "$fail" -ne 0 ]; then echo "TOOLCHAIN TESTS FAILED"; exit 1; fi
 echo "ALL TOOLCHAIN TESTS PASSED"

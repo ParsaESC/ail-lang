@@ -3,4 +3,3 @@ source=tests/test_v33_ws1_raii.py::test_asan_ubsan_zero_leaks_and_zero_double_fr
 mode=run
 expect=ok
 note=ASan/UBSan stderr asserts not extracted; run behavior only
-xfail=(x @ l.w).sum() through struct field accumulates 0.0 instead of 320.0; in-source assert_near fails

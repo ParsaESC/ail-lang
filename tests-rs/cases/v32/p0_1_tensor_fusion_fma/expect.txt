@@ -4,4 +4,3 @@ mode=run
 expect=ok
 stdout_contains=fma_ok
 note=generated-C substring asserts (ail_tensor_fma/ail_tensor_fma_relu) not extracted; run behavior only
-xfail=codegen emits invalid C for tensor_add(tensor_mul(&a,&b),&c) (lvalue required as unary &); run fails at C compile

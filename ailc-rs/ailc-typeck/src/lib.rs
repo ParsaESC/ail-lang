@@ -33,6 +33,8 @@ pub enum Ty {
     Struct(String, Vec<Ty>),
     Enum(String, Vec<Ty>),
     Fn(Vec<Ty>, Box<Ty>),
+    /// Raw pointer `*mut T` / `*const T` (e.g. `arena_alloc` result).
+    Ptr(Box<Ty>),
     TypeParam(String),
     Any,
 }
@@ -66,6 +68,7 @@ impl Ty {
                 let inner: Vec<String> = ps.iter().map(|a| a.label()).collect();
                 format!("fn({})->{}", inner.join(","), r.label())
             }
+            Ty::Ptr(inner) => format!("*mut {}", inner.label()),
             Ty::TypeParam(n) => n.clone(),
             Ty::Any => "any".to_string(),
         }
@@ -111,6 +114,7 @@ impl Ty {
                 ps.iter().map(|a| a.substitute(env)).collect(),
                 Box::new(r.substitute(env)),
             ),
+            Ty::Ptr(inner) => Ty::Ptr(Box::new(inner.substitute(env))),
             _ => self.clone(),
         }
     }
@@ -185,6 +189,13 @@ fn parse_ty(
     self_ty: Option<&str>,
 ) -> Ty {
     let mut s = raw.trim();
+    // Raw pointers keep their pointee: `*mut i64` is Ty::Ptr(Int), not Int.
+    if let Some(r) = s.strip_prefix("*mut") {
+        return Ty::Ptr(Box::new(parse_ty(r.trim(), structs, enums, type_params, self_ty)));
+    }
+    if let Some(r) = s.strip_prefix("*const") {
+        return Ty::Ptr(Box::new(parse_ty(r.trim(), structs, enums, type_params, self_ty)));
+    }
     loop {
         if let Some(r) = s.strip_prefix("&mut") { s = r.trim(); }
         else if let Some(r) = s.strip_prefix('&') { s = r.trim(); }
@@ -307,12 +318,12 @@ fn builtin_ret_ty(name: &str) -> Ty {
         | "vec_i64_len" | "vec_i64_get" | "vec_i64_pop" | "vec_f64_len"
         | "vec_str_len" | "map_i64_len" | "map_i64_get" | "string_len"
         | "proc_run" | "time_monotonic_ms" | "time_unix_ms" | "json_get_i64"
-        | "net_tcp_listen" | "net_tcp_local_port" | "net_tcp_accept" | "net_tcp_connect" | "net_tcp_send"
+        | "net_tcp_listen" | "net_tcp_local_port" | "net_tcp_accept" | "net_tcp_connect" | "net_tcp_send" | "http_serve"
         | "min" | "max" | "clamp" | "vec_sum" | "vec_min" | "vec_max" => Ty::Int,
         "str_eq" | "str_starts_with" | "str_is_i64" | "fs_write"
         | "map_i64_set" | "map_i64_has" | "map_i64_del"
         | "string_is_empty" | "string_eq" | "fs_write_string" | "fs_exists" | "fs_remove" | "env_has"
-        | "json_is_valid" | "json_has_key" => Ty::Bool,
+        | "json_is_valid" | "json_has_key" | "gguf_save_header" | "gguf_verify_magic" => Ty::Bool,
         "str_concat" | "str_slice" | "argv" | "fs_read" | "vec_str_get" | "vec_str_pop" | "string_as_str" => Ty::Str,
         "sqrt" | "sin" | "cos" | "exp" | "log" | "tanh" | "fabs" | "abs" | "pow"
         | "vec_f64_get" | "ad_scalar" | "now_ms" => Ty::Float,
@@ -326,10 +337,13 @@ fn builtin_ret_ty(name: &str) -> Ty {
         | "tensor_add" | "tensor_sub" | "tensor_mul" | "tensor_matmul" | "tensor_transpose"
         | "tensor_relu" | "tensor_sigmoid" | "tensor_tanh" => Ty::Tensor,
         "arena_new" => Ty::Arena,
+        // Python parity (ailc/hir.py): arena_alloc(&mut Arena, i64) -> *mut i64
+        "arena_alloc" => Ty::Ptr(Box::new(Ty::Int)),
         "mutex_i64_new" => Ty::Mutex,
         "channel_i64_new" => Ty::Channel,
         "print" | "println" | "assert" | "assert_eq" | "assert_near" | "panic"
-        | "string_push_str" | "string_clear" | "string_free" | "proc_exit" | "time_sleep_ms" | "net_tcp_close" => Ty::Void,
+        | "string_push_str" | "string_clear" | "string_free" | "proc_exit" | "time_sleep_ms" | "net_tcp_close"
+        | "arena_reset" | "arena_free" => Ty::Void,
         _ => Ty::Any,
     }
 }
@@ -420,6 +434,209 @@ fn extract_fstring_value_idents(raw: &str) -> Vec<String> {
     out
 }
 
+fn split_top_level_commas(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut cur = String::new();
+    for c in s.chars() {
+        match c {
+            '<' | '(' | '[' => { depth += 1; cur.push(c); }
+            '>' | ')' | ']' => { depth -= 1; cur.push(c); }
+            ',' if depth == 0 => { out.push(cur.trim().to_string()); cur = String::new(); }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out.into_iter().filter(|x| !x.is_empty()).collect()
+}
+
+fn collect_stmt_idents(stmts: &[Stmt], out: &mut HashSet<String>) {
+    for st in stmts {
+        match st {
+            Stmt::Let { value, .. } => collect_expr_idents(value, out),
+            Stmt::Assign { target, target_expr, value, .. } => {
+                out.insert(target.clone());
+                collect_expr_idents(target_expr, out);
+                collect_expr_idents(value, out);
+            }
+            Stmt::Return { value, .. } => {
+                if let Some(v) = value { collect_expr_idents(v, out); }
+            }
+            Stmt::If { cond, then_body, else_body } => {
+                collect_expr_idents(cond, out);
+                collect_stmt_idents(then_body, out);
+                collect_stmt_idents(else_body, out);
+            }
+            Stmt::While { cond, body } => {
+                collect_expr_idents(cond, out);
+                collect_stmt_idents(body, out);
+            }
+            Stmt::For { start, end, body, .. } => {
+                collect_expr_idents(start, out);
+                collect_expr_idents(end, out);
+                collect_stmt_idents(body, out);
+            }
+            Stmt::Loop { body } | Stmt::Spawn { body } => collect_stmt_idents(body, out),
+            Stmt::Expr(e) => collect_expr_idents(e, out),
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+}
+
+fn collect_expr_idents(e: &Expr, out: &mut HashSet<String>) {
+    match e {
+        Expr::Ident(n) => { out.insert(n.clone()); }
+        Expr::Binary { left, right, .. } => { collect_expr_idents(left, out); collect_expr_idents(right, out); }
+        Expr::Unary { operand, .. } => collect_expr_idents(operand, out),
+        Expr::Call { callee, args, .. } => {
+            collect_expr_idents(callee, out);
+            for a in args { collect_expr_idents(a, out); }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_expr_idents(receiver, out);
+            for a in args { collect_expr_idents(a, out); }
+        }
+        Expr::Field { object, .. } => collect_expr_idents(object, out),
+        Expr::Index { object, index } => { collect_expr_idents(object, out); collect_expr_idents(index, out); }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields { collect_expr_idents(v, out); }
+        }
+        Expr::ArrayLit(els) | Expr::TupleLit(els) => {
+            for el in els { collect_expr_idents(el, out); }
+        }
+        Expr::Closure { body, .. } => collect_stmt_idents(body, out),
+        Expr::Match { scrutinee, arm_bodies, .. } => {
+            collect_expr_idents(scrutinee, out);
+            for b in arm_bodies { collect_stmt_idents(b, out); }
+        }
+        Expr::IfExpr { cond, then_e, else_e } => {
+            collect_expr_idents(cond, out);
+            collect_expr_idents(then_e, out);
+            collect_expr_idents(else_e, out);
+        }
+        Expr::Try(inner) => collect_expr_idents(inner, out),
+        Expr::Launch { cfg_args, args, .. } => {
+            for a in cfg_args.iter().chain(args.iter()) { collect_expr_idents(a, out); }
+        }
+        Expr::FString(raw) => {
+            // Interpolated idents: crude scan inside {..}
+            let mut rest = raw.as_str();
+            while let Some(open) = rest.find('{') {
+                if rest[open..].starts_with("{{") { rest = &rest[open + 2..]; continue; }
+                if let Some(close) = rest[open..].find('}') {
+                    let inner = &rest[open + 1..open + close];
+                    let mut cur = String::new();
+                    for c in inner.chars() {
+                        if c.is_ascii_alphanumeric() || c == '_' {
+                            cur.push(c);
+                        } else {
+                            if !cur.is_empty() { out.insert(cur.clone()); cur.clear(); }
+                        }
+                    }
+                    if !cur.is_empty() { out.insert(cur); }
+                    rest = &rest[open + close + 1..];
+                } else { break; }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_local_defs(stmts: &[Stmt], out: &mut HashSet<String>) {
+    for st in stmts {
+        match st {
+            Stmt::Let { name, .. } => {
+                if name.starts_with('(') {
+                    for part in name[1..name.len().saturating_sub(1)].split(',') {
+                        out.insert(part.trim().to_string());
+                    }
+                } else {
+                    out.insert(name.clone());
+                }
+            }
+            Stmt::For { var, body, .. } => {
+                out.insert(var.clone());
+                collect_local_defs(body, out);
+            }
+            Stmt::If { then_body, else_body, .. } => {
+                collect_local_defs(then_body, out);
+                collect_local_defs(else_body, out);
+            }
+            Stmt::While { body, .. } | Stmt::Loop { body } | Stmt::Spawn { body } => {
+                collect_local_defs(body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Elementwise broadcast compatibility: trailing-aligned dims equal or 1.
+fn broadcast_shape(a: &[String], b: &[String]) -> Option<Vec<String>> {
+    let n = a.len().max(b.len());
+    let mut out = Vec::new();
+    for i in 0..n {
+        let da = if i + a.len() >= n { Some(&a[i + a.len() - n]) } else { None };
+        let db = if i + b.len() >= n { Some(&b[i + b.len() - n]) } else { None };
+        match (da, db) {
+            (Some(x), Some(y)) => {
+                if x == y {
+                    out.push(x.clone());
+                } else if x == "1" {
+                    out.push(y.clone());
+                } else if y == "1" {
+                    out.push(x.clone());
+                } else {
+                    return None;
+                }
+            }
+            (Some(x), None) => out.push(x.clone()),
+            (None, Some(y)) => out.push(y.clone()),
+            (None, None) => {}
+        }
+    }
+    Some(out)
+}
+
+fn matmul_result_shape(a: &[String], b: &[String]) -> Option<Vec<String>> {
+    if a.len() < 2 || b.len() < 2 {
+        return None;
+    }
+    // Batch dims (all but last two) must match exactly, symbolic included.
+    if a[..a.len() - 2] != b[..b.len() - 2] {
+        return None;
+    }
+    if a[a.len() - 1] != b[b.len() - 2] {
+        return None;
+    }
+    let mut out: Vec<String> = a[..a.len() - 2].to_vec();
+    out.push(a[a.len() - 2].clone());
+    out.push(b[b.len() - 1].clone());
+    Some(out)
+}
+
+/// Parse `Tensor<f64, [2, 3]>` / `Tensor<f32, [B, M, K]>` shape dims.
+fn parse_tensor_shape(raw: &str) -> Option<Vec<String>> {
+    let t = raw.trim().trim_start_matches('&').trim_start_matches("mut ").trim();
+    let inner = t.strip_prefix("Tensor<")?.strip_suffix('>')?;
+    let lb = inner.find('[')?;
+    let rb = inner.rfind(']')?;
+    if rb <= lb {
+        return None;
+    }
+    let dims: Vec<String> = inner[lb + 1..rb]
+        .split(',')
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty())
+        .collect();
+    if dims.is_empty() { None } else { Some(dims) }
+}
+
+fn shape_label(shape: &[String]) -> String {
+    format!("[{}]", shape.join(", "))
+}
+
 struct FnSig {
     type_params: Vec<GenericParam>,
     params: Vec<Ty>,
@@ -444,7 +661,10 @@ struct TypeChecker<'a> {
     c_like_enums: HashSet<String>,
     const_tys: HashMap<String, Ty>,
     scopes: Vec<HashMap<String, Ty>>,
+    shape_scopes: Vec<HashMap<String, Vec<String>>>,
+    loop_depth: usize,
     closure_vars: HashSet<String>,
+    closure_capturing: HashSet<String>,
     closure_start_scopes: Vec<usize>,
     cur_ret: Ty,
     cur_self: Option<String>,
@@ -456,9 +676,24 @@ struct TypeChecker<'a> {
 impl<'a> TypeChecker<'a> {
     fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
+        self.shape_scopes.push(HashMap::new());
     }
     fn pop_scope(&mut self) {
         self.scopes.pop();
+        self.shape_scopes.pop();
+    }
+    fn def_shape(&mut self, name: &str, shape: Vec<String>) {
+        if let Some(s) = self.shape_scopes.last_mut() {
+            s.insert(name.to_string(), shape);
+        }
+    }
+    fn lookup_shape(&self, name: &str) -> Option<Vec<String>> {
+        for s in self.shape_scopes.iter().rev() {
+            if let Some(v) = s.get(name) {
+                return Some(v.clone());
+            }
+        }
+        None
     }
     fn def(&mut self, name: &str, ty: Ty) {
         if let Some(s) = self.scopes.last_mut() {
@@ -513,6 +748,219 @@ impl<'a> TypeChecker<'a> {
             msg,
             fix: fix.to_string(),
         });
+    }
+
+    fn shape_of(&self, e: &Expr) -> Option<Vec<String>> {
+        match e {
+            Expr::Ident(name) => self.lookup_shape(name),
+            Expr::Unary { operand, .. } => self.shape_of(operand),
+            Expr::Call { callee, args, .. } => {
+                if let Expr::Ident(fname) = callee.as_ref() {
+                    match fname.as_str() {
+                        "tensor_zeros" | "tensor_ones" | "tensor_fill" | "tensor_randn" => {
+                            let mut dims = Vec::new();
+                            for a in args.iter().take(2) {
+                                if let Expr::Int(v) = a {
+                                    dims.push(v.clone());
+                                } else {
+                                    return None;
+                                }
+                            }
+                            if dims.len() == 2 { Some(dims) } else { None }
+                        }
+                        "tensor_add" | "tensor_sub" | "tensor_mul" => {
+                            let a = self.shape_of(args.first()?)?;
+                            match args.get(1).and_then(|b| self.shape_of(b)) {
+                                Some(b) => broadcast_shape(&a, &b),
+                                None => Some(a),
+                            }
+                        }
+                        "tensor_matmul" => {
+                            let a = self.shape_of(args.first()?)?;
+                            let b = self.shape_of(args.get(1)?)?;
+                            matmul_result_shape(&a, &b)
+                        }
+                        "tensor_transpose" => {
+                            let mut sh = self.shape_of(args.first()?)?;
+                            let n = sh.len();
+                            if n >= 2 {
+                                sh.swap(n - 2, n - 1);
+                            }
+                            Some(sh)
+                        }
+                        "tensor_clone" | "tensor_relu" | "tensor_tanh" | "tensor_sigmoid" => {
+                            self.shape_of(args.first()?)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            Expr::Binary { op, left, right } => {
+                let a = self.shape_of(left)?;
+                let b = self.shape_of(right)?;
+                if op == "@" {
+                    matmul_result_shape(&a, &b)
+                } else if matches!(op.as_str(), "+" | "-" | "*") {
+                    broadcast_shape(&a, &b)
+                } else {
+                    None
+                }
+            }
+            Expr::MethodCall { receiver, method, .. } => match method.as_str() {
+                "clone" | "relu" | "tanh" | "sigmoid" => self.shape_of(receiver),
+                "transpose" => {
+                    let mut sh = self.shape_of(receiver)?;
+                    let n = sh.len();
+                    if n >= 2 {
+                        sh.swap(n - 2, n - 1);
+                    }
+                    Some(sh)
+                }
+                _ => None,
+            },
+            Expr::Field { object, field } => {
+                // Struct field with Tensor<..> annotation
+                if let Expr::Ident(oname) = object.as_ref() {
+                    if let Ty::Struct(sname, _) = self.lookup(oname) {
+                        if let Some(sd) = self.struct_defs.get(&sname) {
+                            for (fnm, fty) in &sd.fields {
+                                if fnm == field {
+                                    return parse_tensor_shape(fty);
+                                }
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn check_tensor_binop(&mut self, op: &str, left: &Expr, right: &Expr, line: usize, col: usize) {
+        let (Some(a), Some(b)) = (self.shape_of(left), self.shape_of(right)) else {
+            return;
+        };
+        if op == "@" {
+            if matmul_result_shape(&a, &b).is_none() {
+                self.err(
+                    "E0301",
+                    line,
+                    col,
+                    format!("tensor matmul shape mismatch {} @ {}", shape_label(&a), shape_label(&b)),
+                    "match inner/batch dims",
+                );
+            }
+        } else if broadcast_shape(&a, &b).is_none() {
+            self.err(
+                "E0301",
+                line,
+                col,
+                format!("tensor shape mismatch {} {} {}", shape_label(&a), op, shape_label(&b)),
+                "match tensor shapes",
+            );
+        }
+    }
+
+    /// Unknown type name rejection (E0202). Known: primitives, builtin
+    /// container/handle types, declared structs/enums/traits, type
+    /// params, Self, Option/Result.
+    fn validate_ty(&mut self, raw: &str, line: usize, col: usize) {
+        let t = raw.trim();
+        if t.is_empty() {
+            return;
+        }
+        if let Some(rest) = t.strip_prefix('*') {
+            let rest = rest.trim();
+            let rest = rest.strip_prefix("mut ").map(|r| r.trim()).unwrap_or(rest);
+            self.validate_ty(rest, line, col);
+            return;
+        }
+        if let Some(rest) = t.strip_prefix('&') {
+            let rest = rest.trim();
+            let rest = if let Some(r) = rest.strip_prefix("mut ") {
+                r.trim()
+            } else if rest.starts_with("mut")
+                && rest[3..].chars().next().map_or(false, |c| c.is_ascii_uppercase())
+            {
+                &rest[3..]
+            } else {
+                rest
+            };
+            self.validate_ty(rest, line, col);
+            return;
+        }
+        if t.starts_with("fn(") || t.starts_with("fn (") {
+            if let Some(open) = t.find('(') {
+                if let Some(close) = t.rfind(')') {
+                    for part in split_top_level_commas(&t[open + 1..close]) {
+                        self.validate_ty(&part, line, col);
+                    }
+                    let tail = t[close + 1..].trim();
+                    if let Some(ret) = tail.strip_prefix("->") {
+                        self.validate_ty(ret.trim(), line, col);
+                    }
+                    return;
+                }
+            }
+            return;
+        }
+        if t.starts_with('(') && t.ends_with(')') {
+            for part in split_top_level_commas(&t[1..t.len() - 1]) {
+                self.validate_ty(&part, line, col);
+            }
+            return;
+        }
+        // Generic: Base<args> (Tensor shape brackets skipped)
+        let (base, args) = match t.find('<') {
+            Some(lt) if t.ends_with('>') => (t[..lt].trim(), Some(t[lt + 1..t.len() - 1].to_string())),
+            _ => (t, None),
+        };
+        const KNOWN: &[&str] = &[
+            "i64", "i32", "i16", "i8", "u64", "u32", "u16", "u8", "isize", "usize",
+            "f64", "f32", "bool", "str", "String", "char", "void", "Self", "any",
+            "Tensor", "VecI64", "VecF64", "VecStr", "MapI64", "Tape", "MutexI64",
+            "ChannelI64", "Option", "Result", "Vec", "Map", "Box", "Arena",
+            "Counter", "FileHandle", "TcpStream", "TcpListener", "HttpServer",
+            "HttpRequest", "WsServer", "WsConn", "Process", "TaskGroup", "Rng",
+        ];
+        if !KNOWN.contains(&base)
+            && !self.struct_names.contains(base)
+            && !self.enum_names.contains(base)
+            && !self.trait_defs.contains_key(base)
+            && !self.cur_type_params.contains(base)
+        {
+            self.err(
+                "E0202",
+                line,
+                col,
+                format!("unknown type {}", base),
+                "declare type or fix name",
+            );
+            return;
+        }
+        if let Some(args) = args {
+            if base != "Tensor" {
+                for part in split_top_level_commas(&args) {
+                    let part = part.trim();
+                    if !part.starts_with('[') {
+                        self.validate_ty(part, line, col);
+                    }
+                }
+            }
+        }
+    }
+
+    fn closure_captures_outer(&self, params: &[String], body: &[Stmt]) -> bool {
+        let mut idents = HashSet::new();
+        collect_stmt_idents(body, &mut idents);
+        let mut locals: HashSet<String> = params.iter().cloned().collect();
+        collect_local_defs(body, &mut locals);
+        idents.iter().any(|n| {
+            !locals.contains(n) && self.lookup_with_depth(n).is_some()
+        })
     }
 
     fn check_trait_impls(&mut self, prog: &ProgramSummary) {
@@ -603,7 +1051,10 @@ impl<'a> TypeChecker<'a> {
         });
         let prev_ret = self.cur_ret.clone();
         self.cur_ret = ann_ret.clone().unwrap_or(Ty::Any);
+        let saved_loop = self.loop_depth;
+        self.loop_depth = 0;
         let inferred_ret = self.check_stmts(body, true, line, col, true);
+        self.loop_depth = saved_loop;
         self.cur_ret = prev_ret;
         self.pop_scope();
         self.closure_start_scopes.pop();
@@ -648,6 +1099,10 @@ impl<'a> TypeChecker<'a> {
             Expr::Binary { op, left, right } => {
                 let lt = self.infer_expr(left, line, col);
                 let rt = self.infer_expr(right, line, col);
+                if lt == Ty::Tensor && rt == Ty::Tensor && matches!(op.as_str(), "+" | "-" | "*" | "@") {
+                    self.check_tensor_binop(op, left, right, line, col);
+                    return Ty::Tensor;
+                }
                 match op.as_str() {
                     "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||" => Ty::Bool,
                     "+" | "-" | "*" | "/" | "%" => {
@@ -683,6 +1138,14 @@ impl<'a> TypeChecker<'a> {
                     .map(|(fnm, fe)| (fnm.clone(), self.infer_expr(fe, line, col)))
                     .collect();
                 if let Some(sdecl) = self.struct_defs.get(name).copied() {
+                    let mut seen_fields = HashSet::new();
+                    for (fnm, _) in fields {
+                        if !seen_fields.insert(fnm.clone()) {
+                            self.err("E0201", line, col, format!("duplicate field {} in {} literal", fnm, name), "remove duplicate");
+                        } else if !sdecl.fields.iter().any(|(f, _)| f == fnm) {
+                            self.err("E0201", line, col, format!("unknown field {} in {} literal", fnm, name), "fix field name");
+                        }
+                    }
                     if !sdecl.type_params.is_empty() {
                         let stp: HashSet<String> = sdecl.type_params.iter().map(|g| g.name.clone()).collect();
                         let mut env = HashMap::new();
@@ -743,6 +1206,18 @@ impl<'a> TypeChecker<'a> {
                 }
 
                 let arg_tys: Vec<Ty> = args.iter().map(|a| self.infer_expr(a, *cl, *cc)).collect();
+                if let Expr::Ident(fname) = callee.as_ref() {
+                    let binop = match fname.as_str() {
+                        "tensor_add" => Some("+"),
+                        "tensor_sub" => Some("-"),
+                        "tensor_mul" => Some("*"),
+                        "tensor_matmul" => Some("@"),
+                        _ => None,
+                    };
+                    if let (Some(op), Some(a), Some(b)) = (binop, args.first(), args.get(1)) {
+                        self.check_tensor_binop(op, a, b, *cl, *cc);
+                    }
+                }
                 match callee.as_ref() {
                     Expr::Ident(fname) => {
                         // Prelude unqualified constructors
@@ -905,6 +1380,15 @@ impl<'a> TypeChecker<'a> {
                     Ty::Struct(ref sname, _) | Ty::Enum(ref sname, _) => {
                         if let Some(sig) = self.method_sigs.get(&(sname.clone(), method.clone())) {
                             sig.ret.clone()
+                        } else if self.struct_names.contains(sname) || self.enum_names.contains(sname) {
+                            self.err(
+                                "E0202",
+                                line,
+                                col,
+                                format!("unknown method {} on {}", method, sname),
+                                "declare method or fix name",
+                            );
+                            Ty::Any
                         } else {
                             Ty::Any
                         }
@@ -919,6 +1403,7 @@ impl<'a> TypeChecker<'a> {
                     Ty::VecI64 => Ty::Int,
                     Ty::VecF64 => Ty::Float,
                     Ty::VecStr => Ty::Str,
+                    Ty::Ptr(inner) => *inner,
                     _ => Ty::Any,
                 }
             }
@@ -1120,9 +1605,11 @@ impl<'a> TypeChecker<'a> {
         if !self.closure_start_scopes.is_empty() {
             return; // returning from inside a closure itself is allowed unless outer fn returns closure
         }
+        // Non-capturing closures are plain fn handles (fat handle, empty
+        // env) and may escape; capturing closures may not (E0603).
         let is_escaping = match expr {
-            Expr::Closure { .. } => true,
-            Expr::Ident(n) => self.closure_vars.contains(n),
+            Expr::Closure { params, body, .. } => self.closure_captures_outer(params, body),
+            Expr::Ident(n) => self.closure_capturing.contains(n),
             _ => false,
         };
         if is_escaping {
@@ -1145,6 +1632,9 @@ impl<'a> TypeChecker<'a> {
                 Stmt::Let { name, ty, value, line, col, .. } => {
                     let is_cl = matches!(value, Expr::Closure { .. });
                     let vt = self.infer_expr(value, *line, *col);
+                    if let Some(ref raw_ty) = ty {
+                        self.validate_ty(raw_ty, *line, *col);
+                    }
                     let final_ty = if let Some(ref raw_ty) = ty {
                         let ann = parse_ty(raw_ty, &self.struct_names, &self.enum_names, &self.cur_type_params, self.cur_self.as_deref());
                         // Catch generic-instantiated return type mismatches that Stage 4 treated as Any
@@ -1167,6 +1657,21 @@ impl<'a> TypeChecker<'a> {
                     } else {
                         vt
                     };
+                    // Tensor shape: annotation vs initializer (E0301),
+                    // then record the known shape for later binops.
+                    let ann_shape = ty.as_ref().and_then(|t| parse_tensor_shape(t));
+                    let init_shape = self.shape_of(value);
+                    if let (Some(a), Some(b)) = (&ann_shape, &init_shape) {
+                        if a != b {
+                            self.err(
+                                "E0301",
+                                *line,
+                                *col,
+                                format!("tensor annotation {} != initializer {}", shape_label(a), shape_label(b)),
+                                "match tensor shape",
+                            );
+                        }
+                    }
                     if name.starts_with('(') && name.ends_with(')') {
                         for part in name[1..name.len() - 1].split(',') {
                             let p = part.trim();
@@ -1174,8 +1679,16 @@ impl<'a> TypeChecker<'a> {
                         }
                     } else {
                         self.def(name, final_ty);
+                        if let Some(sh) = ann_shape.or(init_shape) {
+                            self.def_shape(name, sh);
+                        }
                         if is_cl {
                             self.closure_vars.insert(name.clone());
+                            if let Expr::Closure { params, body, .. } = value {
+                                if self.closure_captures_outer(params, body) {
+                                    self.closure_capturing.insert(name.clone());
+                                }
+                            }
                         }
                     }
                     last_ty = Ty::Void;
@@ -1241,7 +1754,9 @@ impl<'a> TypeChecker<'a> {
                 Stmt::While { cond, body } => {
                     self.infer_expr(cond, fn_line, fn_col);
                     self.push_scope();
+                    self.loop_depth += 1;
                     self.check_stmts(body, false, fn_line, fn_col, false);
+                    self.loop_depth -= 1;
                     self.pop_scope();
                     last_ty = Ty::Void;
                 }
@@ -1250,17 +1765,39 @@ impl<'a> TypeChecker<'a> {
                     self.infer_expr(end, fn_line, fn_col);
                     self.push_scope();
                     self.def(var, Ty::Int);
+                    self.loop_depth += 1;
                     self.check_stmts(body, false, fn_line, fn_col, false);
+                    self.loop_depth -= 1;
                     self.pop_scope();
                     last_ty = Ty::Void;
                 }
-                Stmt::Loop { body } | Stmt::Spawn { body } => {
+                Stmt::Loop { body } => {
                     self.push_scope();
+                    self.loop_depth += 1;
                     self.check_stmts(body, false, fn_line, fn_col, false);
+                    self.loop_depth -= 1;
                     self.pop_scope();
                     last_ty = Ty::Void;
                 }
-                Stmt::Break | Stmt::Continue => {
+                Stmt::Spawn { body } => {
+                    self.push_scope();
+                    let saved_loop = self.loop_depth;
+                    self.loop_depth = 0;
+                    self.check_stmts(body, false, fn_line, fn_col, false);
+                    self.loop_depth = saved_loop;
+                    self.pop_scope();
+                    last_ty = Ty::Void;
+                }
+                Stmt::Break => {
+                    if self.loop_depth == 0 {
+                        self.err("E0201", fn_line, fn_col, "break outside loop".to_string(), "move inside loop");
+                    }
+                    last_ty = Ty::Void;
+                }
+                Stmt::Continue => {
+                    if self.loop_depth == 0 {
+                        self.err("E0201", fn_line, fn_col, "continue outside loop".to_string(), "move inside loop");
+                    }
                     last_ty = Ty::Void;
                 }
                 Stmt::Expr(e) => {
@@ -1460,7 +1997,10 @@ pub fn check_program(prog: &ProgramSummary) -> TypeckResult {
         c_like_enums,
         const_tys,
         scopes: Vec::new(),
+        shape_scopes: Vec::new(),
+        loop_depth: 0,
         closure_vars: HashSet::new(),
+        closure_capturing: HashSet::new(),
         closure_start_scopes: Vec::new(),
         cur_ret: Ty::Void,
         cur_self: None,
@@ -1468,6 +2008,90 @@ pub fn check_program(prog: &ProgramSummary) -> TypeckResult {
         instantiations: HashSet::new(),
         diags: Vec::new(),
     };
+
+    // Cyclic by-value struct containment (E0201): A { b: B }, B { a: A }
+    // has infinite size. References and heap containers break the cycle.
+    {
+        fn base_of(raw: &str) -> Option<String> {
+            let t = raw.trim();
+            if t.starts_with('&') {
+                return None;
+            }
+            let base = t.split('<').next().unwrap_or(t).trim();
+            Some(base.to_string())
+        }
+        let mut state: HashMap<String, u8> = HashMap::new(); // 1=visiting 2=done
+        fn visit(
+            name: &str,
+            defs: &HashMap<String, &StructDecl>,
+            state: &mut HashMap<String, u8>,
+            stack: &mut Vec<String>,
+        ) -> Option<Vec<String>> {
+            match state.get(name).copied().unwrap_or(0) {
+                2 => return None,
+                1 => {
+                    let mut cyc = stack.clone();
+                    cyc.push(name.to_string());
+                    return Some(cyc);
+                }
+                _ => {}
+            }
+            state.insert(name.to_string(), 1);
+            stack.push(name.to_string());
+            if let Some(sd) = defs.get(name) {
+                for (_, fty) in &sd.fields {
+                    if let Some(b) = base_of(fty) {
+                        if defs.contains_key(&b) {
+                            if let Some(c) = visit(&b, defs, state, stack) {
+                                return Some(c);
+                            }
+                        }
+                    }
+                }
+            }
+            stack.pop();
+            state.insert(name.to_string(), 2);
+            None
+        }
+        let mut reported = HashSet::new();
+        for sd in &prog.structs {
+            let mut stack = Vec::new();
+            if let Some(cyc) = visit(&sd.name, &tc.struct_defs, &mut state, &mut stack) {
+                let key = cyc.join("->");
+                if reported.insert(key.clone()) {
+                    tc.err(
+                        "E0201",
+                        1,
+                        1,
+                        format!("cyclic value struct: {}", key),
+                        "box one field via Vec or reference",
+                    );
+                }
+            }
+        }
+    }
+    // Declared-type validation: struct fields, enum payloads, consts.
+    for sd in &prog.structs {
+        tc.cur_type_params = sd.type_params.iter().map(|g| g.name.clone()).collect();
+        tc.cur_self = Some(sd.name.clone());
+        for (_, fty) in &sd.fields {
+            tc.validate_ty(fty, 1, 1);
+        }
+    }
+    for en in &prog.enums {
+        tc.cur_type_params = en.type_params.iter().map(|g| g.name.clone()).collect();
+        tc.cur_self = Some(en.name.clone());
+        for v in &en.variants {
+            for pt in &v.payload_types {
+                tc.validate_ty(pt, 1, 1);
+            }
+        }
+    }
+    tc.cur_type_params.clear();
+    tc.cur_self = None;
+    for c in &prog.consts {
+        tc.validate_ty(&c.ty, 1, 1);
+    }
 
     tc.check_trait_impls(prog);
 
@@ -1487,11 +2111,17 @@ pub fn check_program(prog: &ProgramSummary) -> TypeckResult {
         let ret_ty = parse_ty(&f.return_type, &tc.struct_names, &tc.enum_names, &tc.cur_type_params, None);
         tc.cur_ret = ret_ty.clone();
         tc.closure_vars.clear();
+        tc.closure_capturing.clear();
         tc.push_scope();
         for (pn, pt) in &f.param_types {
             let sty = parse_ty(pt, &tc.struct_names, &tc.enum_names, &tc.cur_type_params, None);
             tc.def(pn, sty);
+            if let Some(sh) = parse_tensor_shape(pt) {
+                tc.def_shape(pn, sh);
+            }
+            tc.validate_ty(pt, f.line, f.col);
         }
+        tc.validate_ty(&f.return_type, f.line, f.col);
         tc.check_contracts(f, &ret_ty);
         check_missing_return(&mut tc, f, &ret_ty);
         if !f.body.is_empty() {
@@ -1507,14 +2137,31 @@ pub fn check_program(prog: &ProgramSummary) -> TypeckResult {
             }
             tc.cur_self = Some(imp.target.clone());
             tc.cur_type_params = m.type_params.iter().map(|g| g.name.clone()).collect();
+            // Impl on generic type: its type params (T) are in scope.
+            if let Some(sd) = tc.struct_defs.get(&imp.target).copied() {
+                for g in &sd.type_params {
+                    tc.cur_type_params.insert(g.name.clone());
+                }
+            }
+            if let Some(ed) = tc.enum_defs.get(&imp.target).copied() {
+                for g in &ed.type_params {
+                    tc.cur_type_params.insert(g.name.clone());
+                }
+            }
             let ret_ty = parse_ty(&m.return_type, &tc.struct_names, &tc.enum_names, &tc.cur_type_params, Some(&imp.target));
             tc.cur_ret = ret_ty.clone();
             tc.closure_vars.clear();
+        tc.closure_capturing.clear();
             tc.push_scope();
             for (pn, pt) in &m.param_types {
                 let sty = parse_ty(pt, &tc.struct_names, &tc.enum_names, &tc.cur_type_params, Some(&imp.target));
                 tc.def(pn, sty);
+                if let Some(sh) = parse_tensor_shape(pt) {
+                    tc.def_shape(pn, sh);
+                }
+                tc.validate_ty(pt, m.line, m.col);
             }
+            tc.validate_ty(&m.return_type, m.line, m.col);
             tc.check_contracts(m, &ret_ty);
             check_missing_return(&mut tc, m, &ret_ty);
             if !m.body.is_empty() {

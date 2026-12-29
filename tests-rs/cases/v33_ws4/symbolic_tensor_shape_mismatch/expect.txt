@@ -3,4 +3,3 @@ source=tests/test_v33_ws4_ai_concurrency.py::test_symbolic_tensor_shapes_and_bro
 mode=check
 expect=error
 code=E0301
-xfail=symbolic tensor shape checking (E0301) not implemented in ailc-rs check; check passes

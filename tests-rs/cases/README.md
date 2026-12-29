@@ -23,6 +23,10 @@ AIL_CASE_TIMEOUT=60 sh tests-rs/run_cases.sh      # per-case timeout (default 12
 At extraction time (2026-12-29): **120 cases — 82 pass, 38 xfail,
 0 fail, 0 xpass** (73 `check`, 46 `run`, 1 `test`).
 
+After Phase 2 slice 5 (xfail burn-down, 2026-12-29): **120 cases —
+119 pass, 0 xfail, 0 fail, 0 xpass, 1 retired-expectation**
+(`v32/p3_4_kernel_source_compiles`, see below).
+
 ## Format
 
 One directory per case: `cases/<group>/<case>/case.ail` + `expect.txt`.
@@ -45,6 +49,7 @@ lines (`#` comments allowed); unknown keys fail the case.
 | `args=` | extra argv after the file, space-separated (no spaces inside a value) |
 | `env=` | `KEY=value` environment for the run (repeatable, no spaces) |
 | `xfail=` | expected-fail reason; case must currently fail, XPASS fails the suite |
+| `retired=` | Python expectation contradicts a documented v2 decision; counted separately as retired-expectation, XPASS fails the suite |
 | `note=` | extraction note: partial coverage or adaptation, when applicable |
 
 ## Coverage
@@ -94,48 +99,18 @@ of copying the tool; the env/process/time case gets its argv/env from
 the manifest. The two v32 lexer cases keep the exact fragments the
 Python test passed to `tokenize()`.
 
-## XFAIL list (38)
+## XFAIL list (0) + retired-expectation (1)
 
-Expectation is the Python behavior; reason is the observed ailc-rs gap.
+Slice 5 burned down all 38 extraction-time xfails: 37 fixed in the
+compiler (markers removed, cases now pass) and 1 reclassified as a
+retired expectation. No expectation was weakened.
 
-- `safety/reject_data_race_in_spawn` — ailc-rs spawn executes sequentially (W0601) and does not yet reject mut capture in spawn with E0501; check passes
-- `safety/reject_double_mut_borrow` — scalar &mut/&mut borrow conflict not checked yet (no E0402); check passes
-- `safety/reject_immut_and_mut_borrow_conflict` — scalar &/&mut borrow conflict not checked yet (no E0402); check passes
-- `safety/reject_tensor_add_shape_mismatch` — tensor shape checking (E0301) not implemented in ailc-rs check; check passes
-- `safety/reject_tensor_annotation_mismatch` — tensor shape checking (E0301) not implemented in ailc-rs check; check passes
-- `safety/reject_tensor_matmul_shape_mismatch` — tensor shape checking (E0301) not implemented in ailc-rs check; check passes
-- `v32/p0_1_tensor_fusion_fma` — codegen emits invalid C for tensor_add(tensor_mul(&a,&b),&c) (lvalue required as unary &); run fails at C compile
-- `v32/p0_4_array_lit_struct_keywords` — codegen emits invalid C for vec_i64_len(&arr) on array-literal vec (&arr is a pointer); run fails at C compile
-- `v32/p0_4_cyclic_value_struct` — cyclic value struct (A contains B contains A) not rejected yet (no E0201); check passes
-- `v32/p1_1_break_outside_loop` — break outside loop not rejected yet (no E0201); check passes
-- `v32/p1_1_duplicate_struct_field` — duplicate field in struct literal not rejected yet (no E0201); check passes (missing-field sibling case passes)
-- `v32/p1_1_unknown_method` — unknown method call on struct not rejected yet (no E0202); check passes
-- `v32/p1_1_unknown_type` — unknown type name in fn signature not rejected yet (no E0202); check passes
-- `v32/p2_1_lexer_bad_escape` — fragment yields E0002 parse error instead of E0001; ailc-rs lexer also accepts the bad escape inside a fn body (verified)
-- `v32/p2_1_lexer_bad_exponent` — fragment yields E0002 parse error instead of E0001; ailc-rs lexer also accepts 1e inside a fn body (verified)
-- `v32/p2_2_pub_impl` — pub impl accepted by ailc-rs parser (no E0002); check passes
-- `v32/p2_3_module_private_fn` — cross-module private fn visibility not enforced yet (no E0202); check passes
-- `v32/p2_radix_char_bitwise_enum_const` — parser rejects empty-struct literal Empty {} (E0002 at 7:19); run never starts
-- `v32/p3_4_kernel_source_compiles` — @kernel is explicitly not yet supported in ailc-rs (E0002 honesty error); Python ROCm target compiles it
-- `v321/short_circuit_rhs_pre_statements` — short-circuit lowering wrong: MUST_NOT_RUN_AND printed and assert on && result fails
-- `v321/while_condition_pre_reevaluated` — while condition (a @ b).sum() > 0.0 not re-evaluated correctly: iters stays 0, in-source assert_eq(iters,4) fails
-- `v33_ws1/nll_borrow_expires_after_last_use` — codegen emits invalid C for scalar borrow/deref (const int initialization); run fails at C compile
-- `v33_ws1/raii_layer_iters` — (x @ l.w).sum() through struct field accumulates 0.0 instead of 320.0; in-source assert_near fails
-- `v33_ws1/raii_reassignment_explicit_free` — codegen emits invalid C for tensor reassignment/clone (incompatible types in assignment); run fails at C compile
-- `v33_ws1/raii_scopes_loops_early_return` — codegen emits invalid C for tensor add in make_tensor (invalid operands); run fails at C compile
-- `v33_ws1/raii_struct_drop_hook` — codegen emits invalid C for struct with Tensor/VecI64 fields (lvalue required as unary &); run fails at C compile
-- `v33_ws1/send_sync_non_send_spawn_capture` — rejection works but ailc-rs reports E0603 where Python expects E0501 (diagnostic code mismatch)
-- `v33_ws2/adt_payload_raii_drop` — codegen emits call to undeclared alloc_live_count (implicit declaration treated as error); run fails at C compile
-- `v33_ws2/ergonomics_if_tuples_loop_closures` — codegen emits unknown type fn_i64___i64 for fn-typed parameter; run fails at C compile
-- `v33_ws2/monomorphized_generics` — generics not monomorphized in codegen: unknown type name T in generated C; run fails at C compile
-- `v33_ws4/dynamic_task_group_200_spawns_channel` — codegen emits call to undeclared alloc_live_reset (implicit declaration treated as error); run fails at C compile before spawn/channel semantics
-- `v33_ws4/safetensors_bounded_json_parser` — codegen emits call to undeclared safetensors_load (implicit declaration treated as error); run fails at C compile
-- `v33_ws4/symbolic_tensor_shape_mismatch` — symbolic tensor shape checking (E0301) not implemented in ailc-rs check; check passes
-- `v42/capturing_closures_and_hof` — checker rejects returning a non-capturing closure (make_doubler) with E0603 closure-cannot-escape; Python allows it
-- `v42/fstring_json_brace_repair_hint` — single-brace JSON f-string accepted with no {{ }} repair hint; check passes
-- `v42/ws2_negative_mut_borrow_capture` — &mut borrow followed by closure capture of same var not rejected yet (no E0402); check passes
-- `v43/ws1_2_nested_closure` — codegen emits unknown type fn_i64___i64 for fn-typed parameter; run fails at C compile
-- `v43/ws2_vec_str_and_map_i64` — codegen types m.set(...) result as void (void inserted = ail_map_i64_set(...)); run fails at C compile
+- `v32/p3_4_kernel_source_compiles` — **retired-expectation**: Python's
+  ROCm target compiled this `@kernel` source, but CUDA/ROCm backends
+  are retired in v2 (PLAN_V2 Phase 2), not ported. ailc-rs keeps the
+  hard `E0002` honesty error for `@kernel` by design, so this case
+  intentionally does not meet its Python expectation and is counted
+  separately (`retired=` in expect.txt, RETIRED in runner output).
 
 ## Not extracted (19 methods)
 

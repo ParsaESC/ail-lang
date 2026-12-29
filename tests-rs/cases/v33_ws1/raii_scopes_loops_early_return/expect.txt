@@ -3,4 +3,3 @@ source=tests/test_v33_ws1_raii.py::test_raii_zero_leaks_across_scopes_loops_and_
 mode=run
 expect=ok
 stdout_exact=52\n0
-xfail=codegen emits invalid C for tensor add in make_tensor (invalid operands); run fails at C compile

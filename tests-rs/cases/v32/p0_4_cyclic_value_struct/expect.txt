@@ -3,4 +3,3 @@ source=tests/test_v32_fixes.py::test_p0_4_cyclic_value_struct_rejected
 mode=check
 expect=error
 code=E0201
-xfail=cyclic value struct (A contains B contains A) not rejected yet (no E0201); check passes

@@ -2,4 +2,3 @@
 source=tests/test_v33_ws1_raii.py::test_raii_reassignment_and_explicit_free_no_double_free
 mode=run
 expect=ok
-xfail=codegen emits invalid C for tensor reassignment/clone (incompatible types in assignment); run fails at C compile

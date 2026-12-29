@@ -2,8 +2,8 @@
 # Honesty regression tests (v2 Phase 1, updated Phase 2): unknown
 # attributes and @kernel must error (E0002, exit 1);
 # @pre/@post/@diff/@test/@prop/@bench/@derive are implemented and must
-# keep working; spawn/async must warn loudly on stderr (W0601/W0602)
-# while keeping sequential behavior.
+# keep working; spawn runs on a real thread (no W0601 since slice 5),
+# async must still warn loudly on stderr (W0602, sequential behavior).
 # Usage: sh tests-rs/check_honesty.sh   (builds ailc-rs first)
 set -u
 cd "$(dirname "$0")/.." || exit 1
@@ -63,7 +63,7 @@ expect_fail method_attr    "$TMP/method_attr.ail"  'not yet supported on impl me
 expect_fail pre_on_struct  "$TMP/pre_on_struct.ail" 'only valid on fn'
 expect_fail pre_no_parens  "$TMP/pre_no_parens.ail" 'requires a parenthesized condition'
 expect_ok   valid_attrs    "$TMP/valid.ail"
-expect_ok   spawn_warns    "$TMP/spawn.ail"        'warning W0601'
+expect_ok   spawn_threaded "$TMP/spawn.ail"
 expect_ok   async_warns    "$TMP/async.ail"        'warning W0602'
 
 if [ "$fail" -ne 0 ]; then echo "HONESTY TESTS FAILED"; exit 1; fi

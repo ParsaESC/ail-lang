@@ -4,4 +4,3 @@ mode=check
 expect=error
 code=E0001
 note=source is the exact fragment passed to Python tokenize()
-xfail=fragment yields E0002 parse error instead of E0001; ailc-rs lexer also accepts 1e inside a fn body (verified)

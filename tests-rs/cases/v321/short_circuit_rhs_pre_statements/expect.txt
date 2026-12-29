@@ -8,4 +8,3 @@ stdout_contains=short_circuit_ok
 stdout_not_contains=MUST_NOT_RUN_AND
 stdout_not_contains=MUST_NOT_RUN_OR
 note=generated-C guard asserts + strict-C11 check not extracted; run behavior only
-xfail=short-circuit lowering wrong: MUST_NOT_RUN_AND printed and assert on && result fails

@@ -3,4 +3,3 @@ source=tests/test_v43_hardening.py::test_ws2_vec_str_and_map_i64_strict_c11_and_
 mode=run
 expect=ok
 note=strict-C11/ASan/LSan parts not extracted; run behavior only
-xfail=codegen types m.set(...) result as void (void inserted = ail_map_i64_set(...)); run fails at C compile

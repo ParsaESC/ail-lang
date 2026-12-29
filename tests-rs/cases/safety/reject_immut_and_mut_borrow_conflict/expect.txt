@@ -3,4 +3,3 @@ source=tests/test_safety_and_conformance.py::test_reject_immut_and_mut_borrow_co
 mode=check
 expect=error
 code=E0402
-xfail=scalar &/&mut borrow conflict not checked yet (no E0402); check passes

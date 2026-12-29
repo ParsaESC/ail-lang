@@ -57,7 +57,7 @@ fn is_primitive_type(ty: &str) -> bool {
 fn is_builtin_owned_type(ty: &str) -> bool {
     matches!(
         ty,
-        "String" | "VecI64" | "VecF64" | "VecStr" | "MapI64" | "Tensor" | "Arena" | "Tape"
+        "String" | "VecI64" | "VecF64" | "VecStr" | "MapI64" | "Tensor" | "Arena" | "Tape" | "MutexI64" | "ChannelI64"
     ) || ty.starts_with("Tensor<")
 }
 
@@ -72,6 +72,18 @@ fn strip_ref(ty: &str) -> (bool, bool, &str) {
     } else {
         (false, false, t)
     }
+}
+
+/// Address-of for a lowered (C expr, AIL type) pair: references pass
+/// through, values get `&(…)`. Blind `&{}` formatting produced `&(&(a))`
+/// and `(&(arr)).len` invalid C (v2 slice 5).
+fn addr_of(c: &str, ty: &str) -> String {
+    if strip_ref(ty).0 { c.to_string() } else { format!("&({})", c) }
+}
+
+fn is_tensor_ty(ty: &str) -> bool {
+    let inner = strip_ref(ty).2;
+    inner == "Tensor" || inner.starts_with("Tensor<")
 }
 
 fn split_generic(ty: &str) -> Option<(String, Vec<String>)> {
@@ -157,6 +169,74 @@ fn mangle_type_name(ty: &str) -> String {
     sanitize_ident(inner)
 }
 
+fn split_commas_depth(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let (mut a, mut pa, mut br) = (0i32, 0i32, 0i32);
+    for ch in s.chars() {
+        match ch {
+            '<' => a += 1,
+            '>' => a -= 1,
+            '(' => pa += 1,
+            ')' => pa -= 1,
+            '[' => br += 1,
+            ']' => br -= 1,
+            ',' if a == 0 && pa == 0 && br == 0 => {
+                let t = cur.trim().to_string();
+                if !t.is_empty() { out.push(t); }
+                cur.clear();
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(ch);
+    }
+    let t = cur.trim().to_string();
+    if !t.is_empty() { out.push(t); }
+    out
+}
+
+/// Parse `fn(P, ...) -> R` (return optional, defaults void).
+fn parse_fn_ty(ty: &str) -> Option<(Vec<String>, String)> {
+    let t = ty.trim();
+    let rest = t.strip_prefix("fn(")?;
+    // find matching close paren
+    let mut depth = 1i32;
+    let mut close = None;
+    for (i, ch) in rest.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 { close = Some(i); break; }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    let params = split_commas_depth(&rest[..close]);
+    let tail = rest[close + 1..].trim();
+    let ret = tail.strip_prefix("->").map(|r| r.trim().to_string()).unwrap_or_else(|| "void".to_string());
+    Some((params, ret))
+}
+
+fn parse_tuple_ty(ty: &str) -> Option<Vec<String>> {
+    let t = ty.trim();
+    if t.starts_with('(') && t.ends_with(')') && t.len() > 2 {
+        let elems = split_commas_depth(&t[1..t.len() - 1]);
+        if elems.len() >= 2 { return Some(elems); }
+    }
+    None
+}
+
+fn fn_handle_c_name(sig: &str) -> String {
+    format!("__ail_cl_{}", sanitize_ident(sig))
+}
+
+fn tuple_c_name(ty: &str) -> String {
+    format!("__ail_tup_{}", sanitize_ident(ty))
+}
+
 fn subst_type(ty: &str, map: &HashMap<String, String>) -> String {
     let (is_ref, is_mut, inner) = strip_ref(ty);
     if is_ref {
@@ -173,6 +253,14 @@ fn subst_type(ty: &str, map: &HashMap<String, String>) -> String {
     if let Some((base, args)) = split_generic(inner) {
         let new_args: Vec<String> = args.iter().map(|a| subst_type(a, map)).collect();
         return format!("{}<{}>", base, new_args.join(", "));
+    }
+    if let Some(elems) = parse_tuple_ty(inner) {
+        let new: Vec<String> = elems.iter().map(|a| subst_type(a, map)).collect();
+        return format!("({})", new.join(", "));
+    }
+    if let Some((params, ret)) = parse_fn_ty(inner) {
+        let new: Vec<String> = params.iter().map(|a| subst_type(a, map)).collect();
+        return format!("fn({}) -> {}", new.join(", "), subst_type(&ret, map));
     }
     inner.to_string()
 }
@@ -311,6 +399,7 @@ struct MonoEnum {
     ail_name: String,
     is_c_like: bool,
     variants: Vec<(String, Vec<String>)>, // (variant_name, concrete_payload_ail_types)
+    discriminants: Vec<i64>, // C-like explicit/auto values, parallel to variants
 }
 
 #[derive(Debug, Clone)]
@@ -350,6 +439,18 @@ struct Codegen<'a> {
     // Emitted closures (hoisted at file scope)
     closures: Vec<ClosureInfo>,
     next_closure_id: usize,
+    // Fat closure handle signatures `fn(..) -> ..` needing typedefs
+    fn_handle_sigs: Vec<String>,
+    // Tuple types `(A, B)` needing typedefs
+    tuple_tys: Vec<String>,
+    // Named fns used as closure values: trampoline wrappers needed
+    trampolines: Vec<String>,
+    // Spawn helper fns (env struct + body), like closures
+    spawn_helpers: Vec<ClosureInfo>,
+    next_spawn_id: usize,
+    cur_task_group: Option<String>,
+    spawn_pending: bool,
+    spawn_loop_depth: usize,
     next_tmp_id: usize,
 
     // Per-function state
@@ -419,6 +520,14 @@ impl<'a> Codegen<'a> {
             mono_fn_seen: HashSet::new(),
             closures: Vec::new(),
             next_closure_id: 1,
+            fn_handle_sigs: Vec::new(),
+            tuple_tys: Vec::new(),
+            trampolines: Vec::new(),
+            spawn_helpers: Vec::new(),
+            next_spawn_id: 1,
+            cur_task_group: None,
+            spawn_pending: false,
+            spawn_loop_depth: 0,
             next_tmp_id: 1,
             cur_fn_name: String::new(),
             cur_fn_ret_ty: "void".to_string(),
@@ -458,6 +567,17 @@ impl<'a> Codegen<'a> {
 
     fn c_type(&mut self, ail_ty: &str) -> String {
         let t = self.resolve_ty(ail_ty);
+        // Raw pointers: `*mut T` -> `T*`, `*const T` -> `const T*`
+        // (arena_alloc returns *mut i64; previously fell through to a
+        // mangled struct name / scalar i64 and invalid C).
+        if let Some(rest) = t.trim().strip_prefix("*mut") {
+            let base_c = self.c_type(rest.trim());
+            return format!("{}*", base_c);
+        }
+        if let Some(rest) = t.trim().strip_prefix("*const") {
+            let base_c = self.c_type(rest.trim());
+            return format!("const {}*", base_c);
+        }
         let (is_ref, is_mut, inner) = strip_ref(&t);
         if is_ref {
             let base_c = self.c_type(inner);
@@ -466,6 +586,22 @@ impl<'a> Codegen<'a> {
             } else {
                 format!("const {}*", base_c)
             };
+        }
+        if let Some((params, ret)) = parse_fn_ty(inner) {
+            // Canonicalize spacing so `fn(i64)->i64` and `fn(i64) -> i64`
+            // are the same handle type.
+            let sig = format!("fn({}) -> {}", params.join(", "), ret);
+            if !self.fn_handle_sigs.contains(&sig) {
+                self.fn_handle_sigs.push(sig.clone());
+            }
+            return fn_handle_c_name(&sig);
+        }
+        if let Some(elems) = parse_tuple_ty(inner) {
+            let tt = format!("({})", elems.join(", "));
+            if !self.tuple_tys.contains(&tt) {
+                self.tuple_tys.push(tt.clone());
+            }
+            return tuple_c_name(&tt);
         }
         match inner {
             "i64" | "usize" | "isize" => "int64_t".to_string(),
@@ -498,7 +634,21 @@ impl<'a> Codegen<'a> {
 
     fn ensure_type_registered(&mut self, ty: &str) {
         let (_, _, inner) = strip_ref(ty);
+        if inner.starts_with("*mut") || inner.starts_with("*const") {
+            return;
+        }
         if is_primitive_type(inner) || is_builtin_owned_type(inner) {
+            return;
+        }
+        if parse_fn_ty(inner).is_some() {
+            let _ = self.c_type(inner);
+            return;
+        }
+        if let Some(elems) = parse_tuple_ty(inner) {
+            let _ = self.c_type(inner);
+            for e in &elems {
+                self.ensure_type_registered(e);
+            }
             return;
         }
         // Generic instantiation e.g. Option<i64>, Result<Cmd, StoreError>, Pair<i64>
@@ -535,11 +685,13 @@ impl<'a> Codegen<'a> {
                 }
                 let idx = self.mono_enums.len();
                 self.mono_enum_map.insert(c_name.clone(), idx);
+                let discriminants = (0..variants.len() as i64).collect();
                 self.mono_enums.push(MonoEnum {
                     c_name,
                     ail_name: inner.to_string(),
                     is_c_like: false,
                     variants,
+                    discriminants,
                 });
                 return;
             }
@@ -581,11 +733,16 @@ impl<'a> Codegen<'a> {
             }
             let is_c_like = ed.variants.iter().all(|v| v.payload_types.is_empty());
             let mut variants = Vec::new();
+            let mut discriminants = Vec::new();
+            let mut next_disc: i64 = 0;
             for v in &ed.variants {
                 for p in &v.payload_types {
                     self.ensure_type_registered(p);
                 }
                 variants.push((v.name.clone(), v.payload_types.clone()));
+                let d = v.value.unwrap_or(next_disc);
+                discriminants.push(d);
+                next_disc = d + 1;
             }
             let idx = self.mono_enums.len();
             self.mono_enum_map.insert(c_name.clone(), idx);
@@ -594,6 +751,7 @@ impl<'a> Codegen<'a> {
                 ail_name: inner.to_string(),
                 is_c_like,
                 variants,
+                discriminants,
             });
             return;
         }
@@ -644,7 +802,9 @@ impl<'a> Codegen<'a> {
         }
         if let Some(&idx) = self.mono_struct_map.get(&c_name) {
             let ms = &self.mono_structs[idx];
-            return ms.fields.iter().any(|(_, fty)| self.is_owned_type_rec(fty, seen));
+            let base = split_generic(inner).map(|(b, _)| b).unwrap_or_else(|| inner.to_string());
+            return ms.fields.iter().any(|(_, fty)| self.is_owned_type_rec(fty, seen))
+                || self.method_defs.contains_key(&(base, "drop".to_string()));
         }
         if let Some(&idx) = self.mono_enum_map.get(&c_name) {
             let me = &self.mono_enums[idx];
@@ -674,6 +834,10 @@ impl<'a> Codegen<'a> {
             t if t.starts_with("Tensor<") => Some(format!("ail_tensor_free({});", ptr_expr)),
             "Tape" => Some(format!("ail_tape_free(*({}));", ptr_expr)),
             "Arena" => Some(format!("ail_arena_free({});", ptr_expr)),
+            // Copy-handle types: locally-created handles are RAII-freed;
+            // params are excluded in emit_function (caller keeps ownership).
+            "MutexI64" => Some(format!("ail_mutex_i64_free(*({}));", ptr_expr)),
+            "ChannelI64" => Some(format!("ail_channel_i64_free(*({}));", ptr_expr)),
             _ => {
                 if self.is_owned_type(inner) {
                     Some(format!("__ail_drop_{}({});", mangle_type_name(inner), ptr_expr))
@@ -748,6 +912,13 @@ impl<'a> Codegen<'a> {
         // Impl methods
         let impls = self.prog.impls.clone();
         for imp in &impls {
+            // Generic impls instantiate per concrete receiver on demand
+            // (emit_method_call); emitting them verbatim leaks literal T.
+            if self.struct_defs.get(&imp.target).map_or(false, |sd| !sd.type_params.is_empty())
+                || self.enum_defs.get(&imp.target).map_or(false, |ed| !ed.type_params.is_empty())
+            {
+                continue;
+            }
             for m in &imp.methods {
                 let c_name = format!("__ail_fn_{}__{}", sanitize_ident(&imp.target), m.name);
                 let (proto, body) = self.emit_function(m, &c_name, Some(&imp.target))?;
@@ -810,7 +981,8 @@ impl<'a> Codegen<'a> {
             }
             out.push_str("typedef enum {\n");
             for (i, (vname, _)) in me.variants.iter().enumerate() {
-                out.push_str(&format!("    {}_{} = {},\n", me.c_name, vname, i));
+                let d = me.discriminants.get(i).copied().unwrap_or(i as i64);
+                out.push_str(&format!("    {}_{} = {},\n", me.c_name, vname, d));
             }
             out.push_str(&format!("}} {};\n\n", me.c_name));
         }
@@ -860,10 +1032,109 @@ impl<'a> Codegen<'a> {
             }
         }
 
+        // Fat closure handle + tuple typedefs (v2 slice 5). Collected
+        // during body lowering; emitted here, after struct/enum typedefs.
+        for sig in &self.fn_handle_sigs.clone() {
+            if let Some((params, ret)) = parse_fn_ty(sig) {
+                let ret_c = self.c_type(&ret);
+                let mut ps = vec!["void*".to_string()];
+                for pt in &params {
+                    ps.push(self.c_type(pt));
+                }
+                out.push_str(&format!(
+                    "typedef struct {{ {} (*fn)({}); void* env; }} {};\n\n",
+                    ret_c,
+                    ps.join(", "),
+                    fn_handle_c_name(sig)
+                ));
+            }
+        }
+        for tt in &self.tuple_tys.clone() {
+            if let Some(elems) = parse_tuple_ty(tt) {
+                out.push_str("typedef struct {\n");
+                for (i, e) in elems.iter().enumerate() {
+                    out.push_str(&format!("    {} _{};\n", self.c_type(e), i));
+                }
+                out.push_str(&format!("}} {};\n\n", tuple_c_name(tt)));
+            }
+        }
+        // Closure env typedefs + prototypes before any closure body, so
+        // nested closures can reference inner env types (v2 slice 5).
+        for cl in &self.closures.clone() {
+            if cl.env_struct.is_empty() { continue; }
+            out.push_str("typedef struct {\n");
+            if cl.captures.is_empty() {
+                out.push_str("    int32_t _empty;\n");
+            } else {
+                for (cn, cty) in &cl.captures {
+                    out.push_str(&format!("    {} {};\n", self.c_type(cty), c_var_name(cn)));
+                }
+            }
+            out.push_str(&format!("}} {};\n", cl.env_struct));
+            let ret_c = self.c_type(&cl.ret_ty);
+            let mut ps = vec!["void* __env_ptr".to_string()];
+            for (pn, pty) in &cl.params {
+                ps.push(format!("{} {}", self.c_type(pty), c_var_name(pn)));
+            }
+            out.push_str(&format!("static {} {}({});\n\n", ret_c, cl.fn_name, ps.join(", ")));
+        }
+
+        for cl in &self.spawn_helpers.clone() {
+            if cl.env_struct.is_empty() { continue; }
+            out.push_str("typedef struct {\n");
+            if cl.captures.is_empty() {
+                out.push_str("    int32_t _empty;\n");
+            } else {
+                for (cn, cty) in &cl.captures {
+                    out.push_str(&format!("    {} {};\n", self.c_type(cty), c_var_name(cn)));
+                }
+            }
+            out.push_str(&format!("}} {};\n", cl.env_struct));
+            out.push_str(&format!("static void* {}(void* __env_ptr);\n\n", cl.fn_name));
+        }
+
+        // Forward declarations for all user functions (so closures and mutual recursion work)
+        for proto in &fn_protos {
+            out.push_str(proto);
+            out.push_str(";\n");
+        }
+        if !fn_protos.is_empty() {
+            out.push('\n');
+        }
+
+        // Trampolines for named fns used as closure values
+        for tname in &self.trampolines.clone() {
+            if let Some(fd) = self.fn_defs.get(tname).copied() {
+                let ret_c = self.c_type(&fd.return_type);
+                let mut ps = vec!["void* __env_ptr".to_string()];
+                let mut acs = Vec::new();
+                for (pn, pt) in &fd.param_types {
+                    ps.push(format!("{} {}", self.c_type(pt), c_var_name(pn)));
+                    acs.push(c_var_name(pn));
+                }
+                out.push_str(&format!("static {} __ail_tramp_{}({}) {{\n", ret_c, tname, ps.join(", ")));
+                out.push_str("    (void)__env_ptr;\n");
+                if ret_c == "void" {
+                    out.push_str(&format!("    __ail_fn_{}({});\n", tname, acs.join(", ")));
+                } else {
+                    out.push_str(&format!("    return __ail_fn_{}({});\n", tname, acs.join(", ")));
+                }
+                out.push_str("}\n\n");
+            }
+        }
+
         // Recursive RAII drop helpers for structs and tagged enums containing owned fields
         for ms in &self.mono_structs.clone() {
-            if self.is_owned_type(&ms.ail_name) {
+            let base = split_generic(&ms.ail_name).map(|(b, _)| b).unwrap_or_else(|| ms.ail_name.clone());
+            if self.is_owned_type(&ms.ail_name)
+                || self.method_defs.contains_key(&(base, "drop".to_string()))
+            {
                 out.push_str(&format!("static inline void __ail_drop_{}({}* p) {{\n", ms.c_name, ms.c_name));
+                // User `fn drop(&mut self)` hook runs before field drops.
+                let base = split_generic(&ms.ail_name).map(|(b, _)| b).unwrap_or_else(|| ms.ail_name.clone());
+                if self.method_defs.contains_key(&(base.clone(), "drop".to_string())) {
+                    out.push_str(&format!("    __ail_fn_{}__drop(p);\n", sanitize_ident(&base)));
+                }
                 for (fnm, fty) in ms.fields.iter().rev() {
                     if let Some(dc) = self.drop_call_for_type(fty, &format!("&p->{}", c_var_name(fnm))) {
                         out.push_str(&format!("    {}\n", dc));
@@ -909,28 +1180,9 @@ impl<'a> Codegen<'a> {
             out.push('\n');
         }
 
-        // Forward declarations for all user functions (so closures and mutual recursion work)
-        for proto in &fn_protos {
-            out.push_str(proto);
-            out.push_str(";\n");
-        }
-        if !fn_protos.is_empty() {
-            out.push('\n');
-        }
-
-        // Hoisted closures (env structs + closure functions)
+        // Hoisted closure bodies (env typedefs + protos emitted earlier)
         for cl in &self.closures.clone() {
-            out.push_str("typedef struct {\n");
-            if cl.captures.is_empty() {
-                out.push_str("    int32_t _empty;\n");
-            } else {
-                for (cn, cty) in &cl.captures {
-                    let ct = self.c_type(cty);
-                    out.push_str(&format!("    {} {};\n", ct, c_var_name(cn)));
-                }
-            }
-            out.push_str(&format!("}} {};\n", cl.env_struct));
-
+            if cl.env_struct.is_empty() { continue; }
             let ret_c = self.c_type(&cl.ret_ty);
             let mut ps = vec!["void* __env_ptr".to_string()];
             for (pn, pty) in &cl.params {
@@ -950,6 +1202,29 @@ impl<'a> Codegen<'a> {
             }
             out.push_str(&cl.body_code);
             out.push_str("}\n\n");
+        }
+
+        // Spawn helper bodies
+        for cl in &self.spawn_helpers.clone() {
+            if cl.env_struct.is_empty() { continue; }
+            out.push_str(&format!("static void* {}(void* __env_ptr) {{\n", cl.fn_name));
+            if cl.captures.is_empty() {
+                out.push_str("    (void)__env_ptr;\n");
+            } else {
+                out.push_str(&format!("    {}* __env = ({}*)__env_ptr;\n", cl.env_struct, cl.env_struct));
+                for (cn, cty) in &cl.captures {
+                    out.push_str(&format!(
+                        "    {} {} = __env->{};\n    (void){};\n",
+                        self.c_type(cty),
+                        c_var_name(cn),
+                        c_var_name(cn),
+                        c_var_name(cn)
+                    ));
+                }
+                out.push_str("    free(__env);\n");
+            }
+            out.push_str(&cl.body_code);
+            out.push_str("    return NULL;\n}\n\n");
         }
 
         // Function definitions
@@ -1362,6 +1637,8 @@ impl<'a> Codegen<'a> {
         self.var_types.clear();
         self.var_c_names.clear();
         self.closure_vars.clear();
+        self.cur_task_group = None;
+        self.spawn_pending = false;
         self.scopes.clear();
         self.loop_scope_depths.clear();
         self.stmts_buf.clear();
@@ -1384,7 +1661,7 @@ impl<'a> Codegen<'a> {
             self.var_types.insert(pn.clone(), pt.clone());
             self.var_c_names.insert(pn.clone(), cv.clone());
             all_param_c_names.push(cv.clone());
-            if self.is_owned_type(&pt) && pt != "Tape" {
+            if self.is_owned_type(&pt) && !matches!(pt.as_str(), "Tape" | "MutexI64" | "ChannelI64") {
                 owned_params.push((cv, pt));
             }
         }
@@ -1434,6 +1711,12 @@ impl<'a> Codegen<'a> {
             }
         }
 
+        if Self::stmts_contain_spawn(&f.body) {
+            let tg = self.fresh_tmp("tg");
+            body.push_str(&format!("    AilTaskGroup {} = ail_task_group_new();\n", tg));
+            self.cur_task_group = Some(tg);
+        }
+
         // Emit function body statements
         let n_stmts = f.body.len();
         let is_void = ret_ty == "void" || ret_ty == "()" || ret_ty.is_empty();
@@ -1454,6 +1737,9 @@ impl<'a> Codegen<'a> {
             self.emit_stmt(st, &mut body)?;
         }
 
+        if self.spawn_pending {
+            self.emit_spawn_join(&mut body);
+        }
         // If void function didn't end with explicit return, drop root scope
         if !ended_with_return {
             if is_void {
@@ -1512,6 +1798,12 @@ impl<'a> Codegen<'a> {
     }
 
     fn mark_moved_if_ident(&mut self, e: &Expr, _out_or_buf: bool) {
+        // Explicit frees pass `&a` / `&mut ar`; unwrap so the RAII live
+        // flag is cleared and scope-exit does not double-free.
+        let e = match e {
+            Expr::Unary { op, operand } if op == "&" || op == "&mut" => operand.as_ref(),
+            other => other,
+        };
         if let Expr::Ident(name) = e {
             if let Some(cv) = self.var_c_names.get(name).cloned() {
                 let mut live_flag = None;
@@ -1549,25 +1841,157 @@ impl<'a> Codegen<'a> {
 
     // ── Statement Emission ──────────────────────────────────────────────
 
+    fn stmts_contain_spawn(stmts: &[Stmt]) -> bool {
+        stmts.iter().any(|st| match st {
+            Stmt::Spawn { .. } => true,
+            Stmt::If { then_body, else_body, .. } => {
+                Self::stmts_contain_spawn(then_body) || Self::stmts_contain_spawn(else_body)
+            }
+            Stmt::While { body, .. } | Stmt::For { body, .. } | Stmt::Loop { body } => {
+                Self::stmts_contain_spawn(body)
+            }
+            _ => false,
+        })
+    }
+
+    fn emit_spawn_join(&mut self, out: &mut String) {
+        if self.spawn_pending {
+            if let Some(tg) = self.cur_task_group.clone() {
+                let pad = self.pad();
+                out.push_str(&format!("{}ail_task_group_join_all(&{});\n", pad, tg));
+                out.push_str(&format!("{}{} = ail_task_group_new();\n", pad, tg));
+            }
+            self.spawn_pending = false;
+        }
+    }
+
+    fn lower_spawn(&mut self, body: &[Stmt]) -> Result<usize, String> {
+        let sid = self.next_spawn_id;
+        self.next_spawn_id += 1;
+        let mut bound: HashSet<String> = HashSet::new();
+        let mut free: Vec<String> = Vec::new();
+        collect_free_vars_stmts(body, &mut bound, &mut free);
+        let mut captures: Vec<(String, String)> = Vec::new();
+        for fv in free {
+            if let Some(ty) = self.var_types.get(&fv) {
+                captures.push((fv, ty.clone()));
+            }
+        }
+        let saved_fn_name = std::mem::replace(&mut self.cur_fn_name, format!("__ail_spawn_{}", sid));
+        let saved_ret_ty = std::mem::replace(&mut self.cur_fn_ret_ty, "void".to_string());
+        let saved_posts = std::mem::take(&mut self.cur_fn_post_conds);
+        let saved_types = std::mem::take(&mut self.var_types);
+        let saved_cnames = std::mem::take(&mut self.var_c_names);
+        let saved_closures = std::mem::take(&mut self.closure_vars);
+        let saved_scopes = std::mem::take(&mut self.scopes);
+        let saved_loops = std::mem::take(&mut self.loop_scope_depths);
+        let saved_buf = std::mem::take(&mut self.stmts_buf);
+        let saved_indent = self.indent;
+        let saved_tg = self.cur_task_group.take();
+        let saved_pending = std::mem::replace(&mut self.spawn_pending, false);
+
+        self.indent = 1;
+        self.scopes.push(Vec::new());
+        for (cn, cty) in &captures {
+            self.var_types.insert(cn.clone(), cty.clone());
+            self.var_c_names.insert(cn.clone(), c_var_name(cn));
+        }
+        let mut body_code = String::new();
+        if Self::stmts_contain_spawn(body) {
+            let tg = self.fresh_tmp("tg");
+            body_code.push_str(&format!("    AilTaskGroup {} = ail_task_group_new();\n", tg));
+            self.cur_task_group = Some(tg);
+        }
+        for st in body {
+            self.emit_stmt(st, &mut body_code)?;
+        }
+        self.emit_spawn_join(&mut body_code);
+        self.emit_drops_from_depth(0, &mut body_code);
+
+        self.cur_fn_name = saved_fn_name;
+        self.cur_fn_ret_ty = saved_ret_ty;
+        self.cur_fn_post_conds = saved_posts;
+        self.var_types = saved_types;
+        self.var_c_names = saved_cnames;
+        self.closure_vars = saved_closures;
+        self.scopes = saved_scopes;
+        self.loop_scope_depths = saved_loops;
+        self.stmts_buf = saved_buf;
+        self.indent = saved_indent;
+        self.cur_task_group = saved_tg;
+        self.spawn_pending = saved_pending;
+
+        while self.spawn_helpers.len() < sid {
+            self.spawn_helpers.push(ClosureInfo {
+                env_struct: String::new(),
+                fn_name: String::new(),
+                captures: Vec::new(),
+                params: Vec::new(),
+                ret_ty: "void".to_string(),
+                body_code: String::new(),
+            });
+        }
+        self.spawn_helpers[sid - 1] = ClosureInfo {
+            env_struct: format!("__ail_senv_{}", sid),
+            fn_name: format!("__ail_spawn_{}", sid),
+            captures,
+            params: Vec::new(),
+            ret_ty: "void".to_string(),
+            body_code,
+        };
+        Ok(sid)
+    }
+
     fn emit_stmt(&mut self, stmt: &Stmt, out: &mut String) -> Result<(), String> {
+        // Join pending spawns before the next non-spawn statement at the
+        // same or shallower loop depth: consecutive spawns run
+        // concurrently, results are visible to what follows.
+        if self.spawn_pending
+            && !matches!(stmt, Stmt::Spawn { .. })
+            && self.loop_scope_depths.len() <= self.spawn_loop_depth
+        {
+            self.emit_spawn_join(out);
+        }
         let pad = self.pad();
         match stmt {
             Stmt::Let { name, ty, value, .. } => {
-                // Handle standalone closure binding: `let f = |x: i64| ...;`
+                // Standalone closure binding: `let f = |x: i64| ...;`
+                // binds a fat handle value (fn ptr + env ptr).
                 if let Expr::Closure { .. } = value {
-                    let cid = self.lower_closure(value, None, None)?;
-                    let cl = self.closures[cid - 1].clone();
+                    let hint = ty.as_ref().map(|t| self.resolve_ty(t));
+                    let (val_c, sig) = self.emit_closure_value(value, hint.as_deref())?;
+                    self.flush_hoisted(out);
                     let cv = c_var_name(name);
-                    let env_var = format!("__ail_cenv_{}", cv);
-                    out.push_str(&format!("{}{} {} = {{0}};\n", pad, cl.env_struct, env_var));
-                    for (cn, _) in &cl.captures {
-                        let ccv = c_var_name(cn);
-                        out.push_str(&format!("{}{}.{} = {};\n", pad, env_var, ccv, ccv));
+                    let ct = self.c_type(&sig);
+                    out.push_str(&format!("{}{} {} = {};\n", pad, ct, cv, val_c));
+                    out.push_str(&format!("{}(void){};\n", pad, cv));
+                    self.var_c_names.insert(name.clone(), cv);
+                    self.var_types.insert(name.clone(), sig);
+                    return Ok(());
+                }
+                // Tuple destructuring: `let (a, b) = tup;`
+                if name.starts_with('(') {
+                    let names: Vec<String> = name
+                        .trim_matches(|c| c == '(' || c == ')')
+                        .split(',')
+                        .map(|n| n.trim().to_string())
+                        .filter(|n| !n.is_empty())
+                        .collect();
+                    let (val_c, val_ty) = self.emit_expr(value, None)?;
+                    self.flush_hoisted(out);
+                    let elems = parse_tuple_ty(strip_ref(&val_ty).2).unwrap_or_default();
+                    let tmp = self.fresh_tmp("destr");
+                    let ct = self.c_type(&val_ty);
+                    out.push_str(&format!("{}{} {} = {};\n", pad, ct, tmp, val_c));
+                    for (i, nm) in names.iter().enumerate() {
+                        let ety = elems.get(i).cloned().unwrap_or_else(|| "i64".to_string());
+                        let ect = self.c_type(&ety);
+                        let cv = c_var_name(nm);
+                        out.push_str(&format!("{}{} {} = {}._{};\n", pad, ect, cv, tmp, i));
+                        out.push_str(&format!("{}(void){};\n", pad, cv));
+                        self.var_types.insert(nm.clone(), ety);
+                        self.var_c_names.insert(nm.clone(), cv);
                     }
-                    out.push_str(&format!("{}(void){};\n", pad, env_var));
-                    self.closure_vars.insert(name.clone(), cid);
-                    self.var_c_names.insert(name.clone(), env_var);
-                    self.var_types.insert(name.clone(), format!("__closure_{}", cid));
                     return Ok(());
                 }
 
@@ -1784,11 +2208,34 @@ impl<'a> Codegen<'a> {
                 Ok(())
             }
             Stmt::Spawn { body } => {
-                // NOT a thread: executes inline sequentially. The CLI warns
-                // (W0601 via ailc_parser::concurrency_warnings); see GAPS.md.
-                out.push_str(&format!("{}{{\n", pad));
-                self.emit_block(body, out)?;
-                out.push_str(&format!("{}}}\n", pad));
+                // Real thread via task group (v2 slice 5). Captures are
+                // copied into a heap env; join happens before the next
+                // non-spawn statement / return / fn exit.
+                let sid = self.lower_spawn(body)?;
+                let cl = self.spawn_helpers[sid - 1].clone();
+                if self.cur_task_group.is_none() {
+                    let tg = self.fresh_tmp("tg");
+                    out.push_str(&format!("{}AilTaskGroup {} = ail_task_group_new();\n", pad, tg));
+                    self.cur_task_group = Some(tg);
+                }
+                let tg = self.cur_task_group.clone().unwrap();
+                let env_var = self.fresh_tmp("senv");
+                out.push_str(&format!(
+                    "{}{}* {} = ({}*)malloc(sizeof({}));\n",
+                    pad, cl.env_struct, env_var, cl.env_struct, cl.env_struct
+                ));
+                for (cn, _) in &cl.captures {
+                    let ccv = self.var_c_names.get(cn).cloned().unwrap_or_else(|| c_var_name(cn));
+                    out.push_str(&format!("{}{}->{} = {};\n", pad, env_var, c_var_name(cn), ccv));
+                }
+                out.push_str(&format!(
+                    "{}ail_task_group_spawn(&{}, {}, {});\n",
+                    pad, tg, cl.fn_name, env_var
+                ));
+                if !self.spawn_pending {
+                    self.spawn_loop_depth = self.loop_scope_depths.len();
+                }
+                self.spawn_pending = true;
                 Ok(())
             }
             Stmt::Expr(e) => {
@@ -1841,6 +2288,7 @@ impl<'a> Codegen<'a> {
     }
 
     fn emit_return_stmt(&mut self, val: Option<&Expr>, out: &mut String) -> Result<(), String> {
+        self.emit_spawn_join(out);
         let pad = self.pad();
         let ret_ty = self.cur_fn_ret_ty.clone();
         if let Some(e) = val {
@@ -1917,7 +2365,16 @@ impl<'a> Codegen<'a> {
             Expr::Index { object, index } => {
                 let (oc, oty) = self.emit_expr(object, None)?;
                 let (ic, _) = self.emit_expr(index, Some("i64"))?;
-                let elem_ty = match oty.as_str() {
+                let (_, _, inner) = strip_ref(&oty);
+                // Raw pointer (arena_alloc): ptr[i] is C pointer indexing.
+                // Vec collections store elements in `.data`. Emitting
+                // `.data[i]` unconditionally produced invalid C for ptr.
+                if let Some(elem) = inner.strip_prefix("*mut").or_else(|| inner.strip_prefix("*const")) {
+                    let elem_ty = elem.trim();
+                    let elem_ty = if elem_ty.is_empty() { "i64" } else { elem_ty };
+                    return Ok((format!("({}[{}])", oc, ic), elem_ty.to_string()));
+                }
+                let elem_ty = match inner {
                     "VecF64" => "f64",
                     "VecStr" => "str",
                     _ => "i64",
@@ -1952,6 +2409,37 @@ impl<'a> Codegen<'a> {
     }
 
     // ── Expression Emission ─────────────────────────────────────────────
+
+    /// Lower a closure literal to a fat handle value `{fn, &env}`.
+    fn emit_closure_value(
+        &mut self,
+        expr: &Expr,
+        expected_ty: Option<&str>,
+    ) -> Result<(String, String), String> {
+        let (hint_params, hint_ret) = expected_ty
+            .and_then(|t| parse_fn_ty(strip_ref(t).2))
+            .map(|(ps, r)| (Some(ps), Some(r)))
+            .unwrap_or((None, None));
+        let cid = self.lower_closure(expr, hint_params, hint_ret)?;
+        let cl = self.closures[cid - 1].clone();
+        let pad = self.pad();
+        let env_var = self.fresh_tmp("cenv");
+        self.stmts_buf.push(format!("{}{} {} = {{0}};\n", pad, cl.env_struct, env_var));
+        for (cn, _) in &cl.captures {
+            let ccv = self.var_c_names.get(cn).cloned().unwrap_or_else(|| c_var_name(cn));
+            self.stmts_buf.push(format!("{}{}.{} = {};\n", pad, env_var, c_var_name(cn), ccv));
+        }
+        let sig = format!(
+            "fn({}) -> {}",
+            cl.params.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>().join(", "),
+            cl.ret_ty
+        );
+        let handle_c = self.c_type(&sig);
+        Ok((
+            format!("(({}){{{}, &{}}})", handle_c, cl.fn_name, env_var),
+            sig,
+        ))
+    }
 
     fn emit_expr(&mut self, expr: &Expr, expected_ty: Option<&str>) -> Result<(String, String), String> {
         match expr {
@@ -1993,8 +2481,20 @@ impl<'a> Codegen<'a> {
                 if let Some(en) = self.variant_to_enum.get(name).cloned() {
                     return self.emit_enum_ctor(&en, name, &[], expected_ty);
                 }
-                if self.fn_defs.contains_key(name) {
-                    return Ok((format!("__ail_fn_{}", name), "fn".to_string()));
+                if let Some(fd) = self.fn_defs.get(name).copied() {
+                    if !self.trampolines.contains(name) {
+                        self.trampolines.push(name.clone());
+                    }
+                    let sig = format!(
+                        "fn({}) -> {}",
+                        fd.param_types.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>().join(", "),
+                        if fd.return_type.trim().is_empty() { "void".to_string() } else { fd.return_type.clone() }
+                    );
+                    let handle_c = self.c_type(&sig);
+                    return Ok((
+                        format!("(({}){{__ail_tramp_{}, NULL}})", handle_c, name),
+                        sig,
+                    ));
                 }
                 Ok((c_var_name(name), "i64".to_string()))
             }
@@ -2030,10 +2530,71 @@ impl<'a> Codegen<'a> {
                     "not" => "!",
                     _ => op.as_str(),
                 };
-                let rty = if cop == "!" { "bool".to_string() } else { oty };
+                let rty = if cop == "!" {
+                    "bool".to_string()
+                } else if cop == "*" {
+                    strip_ref(&oty).2.to_string()
+                } else {
+                    oty
+                };
                 Ok((format!("({}({}))", cop, oc), rty))
             }
             Expr::Binary { op, left, right } => {
+                // Short-circuit: RHS hoisted pre-statements must run only
+                // when the RHS actually evaluates (v2 slice 5).
+                if matches!(op.as_str(), "&&" | "||" | "and" | "or") {
+                    let (lc, _) = self.emit_expr(left, Some("bool"))?;
+                    let saved_buf = std::mem::take(&mut self.stmts_buf);
+                    let scope_lens: Vec<usize> = self.scopes.iter().map(|sc| sc.len()).collect();
+                    self.indent += 1;
+                    let (rc, _) = self.emit_expr(right, Some("bool"))?;
+                    let rhs_buf = std::mem::take(&mut self.stmts_buf);
+                    self.indent -= 1;
+                    // Owned tmps registered while lowering RHS belong to
+                    // the guarded block: drop them inside it, then remove
+                    // them from outer scopes so later drops don't refer
+                    // to block-scoped C vars.
+                    let mut rhs_extra: Vec<OwnedLocal> = Vec::new();
+                    for (si, sc) in self.scopes.iter_mut().enumerate() {
+                        let keep = scope_lens.get(si).copied().unwrap_or(0);
+                        if sc.len() > keep {
+                            rhs_extra.extend(sc.drain(keep..));
+                        }
+                    }
+                    let mut rhs_drops: Vec<String> = Vec::new();
+                    for loc in rhs_extra.iter().rev() {
+                        if let Some(dc) =
+                            self.drop_call_for_type(&loc.ail_ty, &format!("&{}", loc.c_name))
+                        {
+                            rhs_drops.push(format!(
+                                "{}if ({}) {{ {} {} = false; }}\n",
+                                "    ".repeat(self.indent + 1),
+                                loc.live_flag,
+                                dc,
+                                loc.live_flag
+                            ));
+                        }
+                    }
+                    self.stmts_buf = saved_buf;
+                    if rhs_buf.is_empty() && rhs_drops.is_empty() {
+                        let cop = if matches!(op.as_str(), "&&" | "and") { "&&" } else { "||" };
+                        return Ok((format!("(({}) {} ({}))", lc, cop, rc), "bool".to_string()));
+                    }
+                    let pad = self.pad();
+                    let res = self.fresh_tmp("sc");
+                    self.stmts_buf.push(format!("{}bool {} = ({});\n", pad, res, lc));
+                    let guard = if matches!(op.as_str(), "&&" | "and") {
+                        res.clone()
+                    } else {
+                        format!("!{}", res)
+                    };
+                    self.stmts_buf.push(format!("{}if ({}) {{\n", pad, guard));
+                    self.stmts_buf.extend(rhs_buf);
+                    self.stmts_buf.push(format!("{}    {} = ({});\n", pad, res, rc));
+                    self.stmts_buf.extend(rhs_drops);
+                    self.stmts_buf.push(format!("{}}}\n", pad));
+                    return Ok((res, "bool".to_string()));
+                }
                 let (lc, lty) = self.emit_expr(left, None)?;
                 let (rc, rty) = self.emit_expr(right, Some(&lty))?;
                 if (op == "==" || op == "!=") && (lty == "str" || rty == "str") {
@@ -2042,9 +2603,23 @@ impl<'a> Codegen<'a> {
                     return Ok((res, "bool".to_string()));
                 }
                 if (op == "==" || op == "!=") && (lty == "String" || rty == "String") {
-                    let eq = format!("ail_string_eq(&{}, &{})", lc, rc);
+                    let eq = format!("ail_string_eq({}, {})", addr_of(&lc, &lty), addr_of(&rc, &rty));
                     let res = if op == "!=" { format!("(!{})", eq) } else { eq };
                     return Ok((res, "bool".to_string()));
+                }
+                if is_tensor_ty(&lty) && is_tensor_ty(&rty) {
+                    let f = match op.as_str() {
+                        "+" => Some("ail_tensor_add"),
+                        "-" => Some("ail_tensor_sub"),
+                        "*" => Some("ail_tensor_mul"),
+                        "@" => Some("ail_tensor_matmul"),
+                        _ => None,
+                    };
+                    if let Some(f) = f {
+                        let call = format!("{}({}, {})", f, addr_of(&lc, &lty), addr_of(&rc, &rty));
+                        let tmp = self.register_owned_tmp("Tensor", call);
+                        return Ok((tmp, "Tensor".to_string()));
+                    }
                 }
                 if op == "+" && lty == "str" && rty == "str" {
                     return Ok((format!("ail_str_concat({}, {})", lc, rc), "str".to_string()));
@@ -2067,6 +2642,12 @@ impl<'a> Codegen<'a> {
                 let (oc, oty) = self.emit_expr(object, None)?;
                 let (is_ref, _, inner) = strip_ref(&oty);
                 let op = if is_ref { "->" } else { "." };
+                if let Ok(idx) = field.parse::<usize>() {
+                    if let Some(elems) = parse_tuple_ty(inner) {
+                        let fty = elems.get(idx).cloned().unwrap_or_else(|| "i64".to_string());
+                        return Ok((format!("({}{}_{})", oc, op, idx), fty));
+                    }
+                }
                 let fty = self.lookup_field_type(inner, field).unwrap_or_else(|| "i64".to_string());
                 Ok((format!("({}{}{})", oc, op, c_var_name(field)), fty))
             }
@@ -2075,25 +2656,71 @@ impl<'a> Codegen<'a> {
                 let (ic, _) = self.emit_expr(index, Some("i64"))?;
                 let (_, _, inner) = strip_ref(&oty);
                 match inner {
-                    "VecI64" => Ok((format!("ail_vec_i64_get(&{}, {})", oc, ic), "i64".to_string())),
-                    "VecF64" => Ok((format!("ail_vec_f64_get(&{}, {})", oc, ic), "f64".to_string())),
-                    "VecStr" => Ok((format!("ail_vec_str_get(&{}, {})", oc, ic), "str".to_string())),
-                    _ => Ok((format!("({}[{}])", oc, ic), "i64".to_string())),
+                    "VecI64" => Ok((format!("ail_vec_i64_get({}, {})", addr_of(&oc, &oty), ic), "i64".to_string())),
+                    "VecF64" => Ok((format!("ail_vec_f64_get({}, {})", addr_of(&oc, &oty), ic), "f64".to_string())),
+                    "VecStr" => Ok((format!("ail_vec_str_get({}, {})", addr_of(&oc, &oty), ic), "str".to_string())),
+                    _ => {
+                        let elem_ty = inner
+                            .strip_prefix("*mut")
+                            .or_else(|| inner.strip_prefix("*const"))
+                            .map(|e| e.trim())
+                            .filter(|e| !e.is_empty())
+                            .unwrap_or("i64");
+                        Ok((format!("({}[{}])", oc, ic), elem_ty.to_string()))
+                    }
                 }
             }
             Expr::StructLit { name, fields } => {
-                let target_ty = expected_ty
-                    .filter(|et| et.starts_with(name))
-                    .unwrap_or(name)
-                    .to_string();
+                // Generic struct literal `Box { val: 42 }`: infer type
+                // args from field value types vs declared field types.
+                let generic_decl = self
+                    .struct_defs
+                    .get(name)
+                    .filter(|sd| !sd.type_params.is_empty())
+                    .copied();
+                let mut pre_lowered: Option<Vec<(String, String)>> = None;
+                let target_ty = if let Some(sd) = generic_decl {
+                    if let Some(et) = expected_ty.filter(|et| et.contains('<')) {
+                        et.to_string()
+                    } else {
+                        let mut lowered = Vec::new();
+                        let mut subst: HashMap<String, String> = HashMap::new();
+                        for (fnm, fval) in fields {
+                            let (vc, vty) = self.emit_expr(fval, None)?;
+                            if let Some((_, decl_ty)) = sd.fields.iter().find(|(n, _)| n == fnm) {
+                                let (_, _, d_inner) = strip_ref(decl_ty);
+                                if sd.type_params.iter().any(|tp| tp.name == d_inner) {
+                                    subst.entry(d_inner.to_string()).or_insert_with(|| vty.clone());
+                                }
+                            }
+                            lowered.push((vc, vty));
+                        }
+                        let targs: Vec<String> = sd
+                            .type_params
+                            .iter()
+                            .map(|tp| subst.get(&tp.name).cloned().unwrap_or_else(|| "i64".to_string()))
+                            .collect();
+                        pre_lowered = Some(lowered);
+                        format!("{}<{}>", name, targs.join(", "))
+                    }
+                } else {
+                    expected_ty
+                        .filter(|et| et.starts_with(name))
+                        .unwrap_or(name)
+                        .to_string()
+                };
                 self.ensure_type_registered(&target_ty);
                 let ct = self.c_type(&target_ty);
                 let tmp = self.fresh_tmp("st");
                 let pad = self.pad();
                 self.stmts_buf.push(format!("{}{} {} = {{0}};\n", pad, ct, tmp));
-                for (fnm, fval) in fields {
+                for (fi, (fnm, fval)) in fields.iter().enumerate() {
                     let fty = self.lookup_field_type(&target_ty, fnm);
-                    let (vc, vty) = self.emit_expr(fval, fty.as_deref())?;
+                    let (vc, vty) = if let Some(pre) = &pre_lowered {
+                        pre[fi].clone()
+                    } else {
+                        self.emit_expr(fval, fty.as_deref())?
+                    };
                     if self.is_owned_type(&vty) {
                         self.mark_moved_if_ident(fval, true);
                         let mut transferred_lf = None;
@@ -2198,11 +2825,31 @@ impl<'a> Codegen<'a> {
             Expr::MethodCall { receiver, method, args } => {
                 self.emit_method_call(receiver, method, args, expected_ty)
             }
-            Expr::Closure { .. } => {
-                let cid = self.lower_closure(expr, None, None)?;
-                Ok((format!("__ail_closure_{}", cid), format!("__closure_{}", cid)))
+            Expr::Closure { .. } => self.emit_closure_value(expr, expected_ty),
+            Expr::TupleLit(elems) => {
+                if elems.is_empty() {
+                    return Ok(("0".to_string(), "void".to_string()));
+                }
+                let hint_elems = expected_ty.and_then(|t| parse_tuple_ty(strip_ref(t).2));
+                let mut lowered = Vec::new();
+                for (i, el) in elems.iter().enumerate() {
+                    let hint = hint_elems.as_ref().and_then(|h| h.get(i)).map(|s| s.as_str());
+                    lowered.push(self.emit_expr(el, hint)?);
+                }
+                let ty = format!(
+                    "({})",
+                    lowered.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>().join(", ")
+                );
+                let ct = self.c_type(&ty);
+                let tmp = self.fresh_tmp("tup");
+                let pad = self.pad();
+                self.stmts_buf.push(format!("{}{} {} = {{0}};\n", pad, ct, tmp));
+                for (i, (ec, _)) in lowered.iter().enumerate() {
+                    self.stmts_buf.push(format!("{}{}._{} = {};\n", pad, tmp, i, ec));
+                }
+                Ok((tmp, ty))
             }
-            Expr::TupleLit(_) | Expr::Launch { .. } => Ok(("0".to_string(), "i64".to_string())),
+            Expr::Launch { .. } => Ok(("0".to_string(), "i64".to_string())),
         }
     }
 
@@ -2349,6 +2996,19 @@ impl<'a> Codegen<'a> {
                 let (ac, aty) = self.emit_expr(a, pty)?;
                 if self.is_owned_type(&aty) {
                     self.mark_moved_if_ident(a, true);
+                    // Transfer tmp ownership into the enum payload, else
+                    // both tmp and enum drop the same allocation.
+                    let pad2 = self.pad();
+                    let mut transferred_lf = None;
+                    for sc in self.scopes.iter().rev() {
+                        if let Some(loc) = sc.iter().rev().find(|l| l.c_name == ac) {
+                            transferred_lf = Some(loc.live_flag.clone());
+                            break;
+                        }
+                    }
+                    if let Some(lf) = transferred_lf {
+                        self.stmts_buf.push(format!("{}{} = false;\n", pad2, lf));
+                    }
                 }
                 self.stmts_buf.push(format!(
                     "{}{}.data.v_{}.f{} = {};\n",
@@ -2644,6 +3304,23 @@ impl<'a> Codegen<'a> {
             }
         };
 
+        // Fat-handle variable call: `f(args)` where f: fn(..) -> ..
+        if let Some(vty) = self.var_types.get(&name).cloned() {
+            if let Some((params, ret)) = parse_fn_ty(strip_ref(&vty).2) {
+                let cv = self.var_c_names.get(&name).cloned().unwrap_or_else(|| c_var_name(&name));
+                let mut acs = vec![format!("{}.env", cv)];
+                for (i, a) in args.iter().enumerate() {
+                    acs.push(self.emit_expr(a, params.get(i).map(|s| s.as_str()))?.0);
+                }
+                let call = format!("{}.fn({})", cv, acs.join(", "));
+                if self.is_owned_type(&ret) {
+                    let tmp = self.register_owned_tmp(&ret, call);
+                    return Ok((tmp, ret));
+                }
+                return Ok((call, ret));
+            }
+        }
+
         // Closure variable call: `f(args)`
         if let Some(&cid) = self.closure_vars.get(&name) {
             let cl = self.closures[cid - 1].clone();
@@ -2654,6 +3331,14 @@ impl<'a> Codegen<'a> {
                 acs.push(self.emit_expr(a, pt)?.0);
             }
             return Ok((format!("{}({})", cl.fn_name, acs.join(", ")), cl.ret_ty));
+        }
+
+        // Free HOF combinators vec_map/vec_filter/vec_fold(vec, ...)
+        // delegate to the method lowering with correct elem hints.
+        if matches!(name.as_str(), "vec_map" | "vec_filter" | "vec_fold") && args.len() >= 2 {
+            let method = &name[4..];
+            let hof_args: Vec<Expr> = args[1..].to_vec();
+            return self.emit_method_call(&args[0], method, &hof_args, expected_ty);
         }
 
         // Prelude enum constructors
@@ -2897,6 +3582,7 @@ impl<'a> Codegen<'a> {
         }
         let acs: Vec<String> = lowered.iter().map(|(c, _)| c.clone()).collect();
         let ty0 = lowered.first().map(|(_, t)| t.as_str()).unwrap_or("i64");
+        let ptrs: Vec<String> = lowered.iter().map(|(c, t)| addr_of(c, t)).collect();
 
         let (call, ret_ty) = match name {
             "argc" => ("ail_argc()".to_string(), "i64"),
@@ -3026,27 +3712,56 @@ impl<'a> Codegen<'a> {
                 let ptr = if lowered[0].1.starts_with('&') { acs[0].clone() } else { format!("&{}", acs[0]) };
                 (format!("ail_tensor_set({}, {}, {}, (double)({}))", ptr, acs[1], acs[2], acs[3]), "void")
             }
-            "tensor_add" => (format!("ail_tensor_add(&{}, &{})", acs[0], acs[1]), "Tensor"),
-            "tensor_sub" => (format!("ail_tensor_sub(&{}, &{})", acs[0], acs[1]), "Tensor"),
-            "tensor_mul" => (format!("ail_tensor_mul(&{}, &{})", acs[0], acs[1]), "Tensor"),
-            "tensor_matmul" => (format!("ail_tensor_matmul(&{}, &{})", acs[0], acs[1]), "Tensor"),
-            "tensor_transpose" => (format!("ail_tensor_transpose(&{})", acs[0]), "Tensor"),
-            "tensor_relu" => (format!("ail_tensor_relu(&{})", acs[0]), "Tensor"),
-            "tensor_tanh" => (format!("ail_tensor_tanh(&{})", acs[0]), "Tensor"),
-            "tensor_sigmoid" => (format!("ail_tensor_sigmoid(&{})", acs[0]), "Tensor"),
-            "tensor_sum" => (format!("ail_tensor_sum(&{})", acs[0]), "f64"),
-            "tensor_mean" => (format!("ail_tensor_mean(&{})", acs[0]), "f64"),
-            "tensor_print" => (format!("ail_tensor_print(&{})", acs[0]), "void"),
+            "tensor_add" => (format!("ail_tensor_add({}, {})", ptrs[0], ptrs[1]), "Tensor"),
+            "tensor_sub" => (format!("ail_tensor_sub({}, {})", ptrs[0], ptrs[1]), "Tensor"),
+            "tensor_mul" => (format!("ail_tensor_mul({}, {})", ptrs[0], ptrs[1]), "Tensor"),
+            "tensor_matmul" => (format!("ail_tensor_matmul({}, {})", ptrs[0], ptrs[1]), "Tensor"),
+            "tensor_transpose" => (format!("ail_tensor_transpose({})", ptrs[0]), "Tensor"),
+            "tensor_relu" => (format!("ail_tensor_relu({})", ptrs[0]), "Tensor"),
+            "tensor_tanh" => (format!("ail_tensor_tanh({})", ptrs[0]), "Tensor"),
+            "tensor_sigmoid" => (format!("ail_tensor_sigmoid({})", ptrs[0]), "Tensor"),
+            "tensor_sum" => (format!("ail_tensor_sum({})", ptrs[0]), "f64"),
+            "tensor_mean" => (format!("ail_tensor_mean({})", ptrs[0]), "f64"),
+            "tensor_print" => (format!("ail_tensor_print({})", ptrs[0]), "void"),
 
             // Procedural VecI64 / VecF64 / VecStr aliases
-            "vec_i64_len" => (format!("({}).len", acs[0]), "i64"),
-            "vec_i64_get" => (format!("ail_vec_i64_get(&{}, {})", acs[0], acs[1]), "i64"),
-            "vec_i64_set" => (format!("ail_vec_i64_set(&{}, {}, {})", acs[0], acs[1], acs[2]), "void"),
-            "vec_i64_push" => (format!("ail_vec_i64_push(&{}, {})", acs[0], acs[1]), "void"),
-            "vec_i64_pop" => (format!("ail_vec_i64_pop(&{})", acs[0]), "i64"),
+            "vec_i64_len" => (format!("ail_vec_i64_len({})", ptrs[0]), "i64"),
+            "vec_i64_get" => (format!("ail_vec_i64_get({}, {})", ptrs[0], acs[1]), "i64"),
+            "vec_i64_set" => (format!("ail_vec_i64_set({}, {}, {})", ptrs[0], acs[1], acs[2]), "void"),
+            "vec_i64_push" => (format!("ail_vec_i64_push({}, {})", ptrs[0], acs[1]), "void"),
+            "vec_i64_pop" => (format!("ail_vec_i64_pop({})", ptrs[0]), "i64"),
             "vec_i64_free" => {
                 self.mark_moved_if_ident(&args[0], true);
-                (format!("ail_vec_i64_free(&{})", acs[0]), "void")
+                (format!("ail_vec_i64_free({})", ptrs[0]), "void")
+            }
+            // Procedural VecF64 aliases (same missing-arm class as
+            // arena_alloc: check passed, C compile failed implicit decl)
+            "vec_f64_len" => (format!("ail_vec_f64_len({})", ptrs[0]), "i64"),
+            "vec_f64_get" => (format!("ail_vec_f64_get({}, {})", ptrs[0], acs[1]), "f64"),
+            "vec_f64_set" => (format!("ail_vec_f64_set({}, {}, (double)({}))", ptrs[0], acs[1], acs[2]), "void"),
+            "vec_f64_push" => (format!("ail_vec_f64_push({}, (double)({}))", ptrs[0], acs[1]), "void"),
+            "vec_f64_clear" => (format!("ail_vec_f64_clear({})", ptrs[0]), "void"),
+            "vec_f64_clone" => (format!("ail_vec_f64_clone({})", ptrs[0]), "VecF64"),
+            "vec_f64_free" => {
+                self.mark_moved_if_ident(&args[0], true);
+                (format!("ail_vec_f64_free({})", ptrs[0]), "void")
+            }
+            "gguf_save_header" => (format!("ail_gguf_save_header({}, {}, {})", acs[0], acs[1], acs[2]), "bool"),
+            "gguf_verify_magic" => (format!("ail_gguf_verify_magic({})", acs[0]), "bool"),
+            "http_serve" => {
+                // Runtime wants a raw C fn pointer; a named AIL fn lowers
+                // to a fat closure handle, so pass __ail_fn_<name> directly.
+                let handler = match &args[2] {
+                    Expr::Ident(nm) if self.fn_defs.contains_key(nm) && !self.var_c_names.contains_key(nm) => {
+                        // Arg lowering registered a trampoline for the fat
+                        // handle we are discarding; drop it or -Werror
+                        // unused-function fires.
+                        self.trampolines.retain(|t| t != nm);
+                        format!("__ail_fn_{}", nm)
+                    }
+                    _ => acs[2].clone(),
+                };
+                (format!("ail_http_serve({}, {}, {})", acs[0], acs[1], handler), "i64")
             }
 
             // Legacy fs_read & text counting helpers (02_cli_tool)
@@ -3057,16 +3772,19 @@ impl<'a> Codegen<'a> {
 
             // Concurrency primitives
             "mutex_i64_new" => (format!("ail_mutex_i64_new({})", acs[0]), "MutexI64"),
-            "mutex_i64_add" => (format!("ail_mutex_i64_add({}, {})", acs[0], acs[1]), "i64"),
+            "mutex_i64_add" => (format!("ail_mutex_i64_add({}, {})", acs[0], acs[1]), "void"),
             "mutex_i64_get" => (format!("ail_mutex_i64_get({})", acs[0]), "i64"),
-            "mutex_i64_free" => (format!("ail_mutex_i64_free({})", acs[0]), "void"),
+            "mutex_i64_free" => {
+                self.mark_moved_if_ident(&args[0], true);
+                (format!("ail_mutex_i64_free({})", acs[0]), "void")
+            }
 
             // Python interop & AI-native runtime
             "py_eval_f64" => (format!("ail_py_eval_f64({})", acs[0]), "f64"),
             "py_eval_str" => (format!("ail_py_eval_str({})", acs[0]), "str"),
-            "scaled_dot_product_attention" => (format!("ail_scaled_dot_product_attention(&{}, &{}, &{})", acs[0], acs[1], acs[2]), "Tensor"),
-            "lora_forward" => (format!("ail_lora_forward(&{}, &{}, &{}, &{}, (double)({}))", acs[0], acs[1], acs[2], acs[3], acs[4]), "Tensor"),
-            "moe_top1_forward" => (format!("ail_moe_top1_forward(&{}, &{}, &{}, &{})", acs[0], acs[1], acs[2], acs[3]), "Tensor"),
+            "scaled_dot_product_attention" => (format!("ail_scaled_dot_product_attention({}, {}, {})", ptrs[0], ptrs[1], ptrs[2]), "Tensor"),
+            "lora_forward" => (format!("ail_lora_forward({}, {}, {}, {}, (double)({}))", ptrs[0], ptrs[1], ptrs[2], ptrs[3], acs[4]), "Tensor"),
+            "moe_top1_forward" => (format!("ail_moe_top1_forward({}, {}, {}, {})", ptrs[0], ptrs[1], ptrs[2], ptrs[3]), "Tensor"),
 
             // Core Stdlib: fs, env, proc, time, json, net
             "fs_read_to_string" | "fs_read_string" => (format!("ail_fs_read_string({})", acs[0]), "String"),
@@ -3101,6 +3819,34 @@ impl<'a> Codegen<'a> {
             "net_tcp_recv" => (format!("ail_net_tcp_recv({}, {}, {})", acs[0], acs[1], acs[2]), "String"),
             "net_tcp_close" => (format!("ail_net_tcp_close({})", acs[0]), "void"),
 
+            // Alloc accounting, arena, channel, safetensors (v2 slice 5:
+            // previously fell through to undeclared `name(args)` typed i64)
+            "alloc_live_count" => ("ail_alloc_live_count()".to_string(), "i64"),
+            "alloc_live_reset" => ("ail_alloc_live_reset()".to_string(), "void"),
+            "arena_free" => {
+                self.mark_moved_if_ident(&args[0], true);
+                (format!("ail_arena_free({})", ptrs[0]), "void")
+            }
+            "arena_reset" => (format!("ail_arena_reset({})", ptrs[0]), "void"),
+            // arena_alloc(&mut Arena, bytes) -> *mut i64 (Python hir.py
+            // parity). Runtime returns void*; cast so ptr[i] is i64
+            // indexing, not scalar arithmetic.
+            "arena_alloc" => (
+                format!("((int64_t*)ail_arena_alloc({}, (size_t)({})))", ptrs[0], acs[1]),
+                "*mut i64",
+            ),
+            "channel_i64_new" => (format!("ail_channel_i64_new({})", acs[0]), "ChannelI64"),
+            "channel_i64_send" => (format!("ail_channel_i64_send({}, {})", acs[0], acs[1]), "bool"),
+            "channel_i64_recv" => (format!("ail_channel_i64_recv({})", acs[0]), "i64"),
+            "channel_i64_close" => (format!("ail_channel_i64_close({})", acs[0]), "void"),
+            "channel_i64_free" => {
+                self.mark_moved_if_ident(&args[0], true);
+                (format!("ail_channel_i64_free({})", acs[0]), "void")
+            }
+            "safetensors_load" => (format!("ail_safetensors_load({})", acs[0]), "Tensor"),
+            "safetensors_load_named" => (format!("ail_safetensors_load_named({}, {})", acs[0], acs[1]), "Tensor"),
+            "safetensors_save" => (format!("ail_safetensors_save({}, {}, {})", acs[0], acs[1], ptrs[2]), "bool"),
+
             _ => (format!("{}({})", name, acs.join(", ")), "i64"),
         };
 
@@ -3128,6 +3874,42 @@ impl<'a> Codegen<'a> {
         // HOF combinators on VecI64 / VecF64: .map(), .filter(), .fold()
         if (inner == "VecI64" || inner == "VecF64") && matches!(method, "map" | "filter" | "fold") {
             return self.emit_vec_hof(&rc, is_ref, inner, method, args);
+        }
+
+        // Builtin methods on Tensor (v2 slice 5: previously fell through
+        // to the silent `0` fallback, computing wrong results)
+        if is_tensor_ty(inner) {
+            let (call, ret) = match method {
+                "sum" => (format!("ail_tensor_sum({})", rptr), "f64"),
+                "mean" => (format!("ail_tensor_mean({})", rptr), "f64"),
+                "clone" => (format!("ail_tensor_clone({})", rptr), "Tensor"),
+                "relu" => (format!("ail_tensor_relu({})", rptr), "Tensor"),
+                "tanh" => (format!("ail_tensor_tanh({})", rptr), "Tensor"),
+                "sigmoid" => (format!("ail_tensor_sigmoid({})", rptr), "Tensor"),
+                "transpose" => (format!("ail_tensor_transpose({})", rptr), "Tensor"),
+                "print" => (format!("ail_tensor_print({})", rptr), "void"),
+                "get" => {
+                    let (a0, _) = self.emit_expr(&args[0], Some("i64"))?;
+                    let (a1, _) = self.emit_expr(&args[1], Some("i64"))?;
+                    (format!("ail_tensor_get({}, {}, {})", rptr, a0, a1), "f64")
+                }
+                "set" => {
+                    let (a0, _) = self.emit_expr(&args[0], Some("i64"))?;
+                    let (a1, _) = self.emit_expr(&args[1], Some("i64"))?;
+                    let (a2, _) = self.emit_expr(&args[2], Some("f64"))?;
+                    (format!("ail_tensor_set({}, {}, {}, (double)({}))", rptr, a0, a1, a2), "void")
+                }
+                "free" => {
+                    self.mark_moved_if_ident(receiver, true);
+                    (format!("ail_tensor_free({})", rptr), "void")
+                }
+                _ => (format!("0 /* unknown Tensor.{} */", method), "i64"),
+            };
+            if self.is_owned_type(ret) {
+                let tmp = self.register_owned_tmp(ret, call);
+                return Ok((tmp, ret.to_string()));
+            }
+            return Ok((call, ret.to_string()));
         }
 
         // Builtin methods on String
@@ -3213,7 +3995,7 @@ impl<'a> Codegen<'a> {
                 "set" => {
                     let (k, _) = self.emit_expr(&args[0], Some("str"))?;
                     let (v, _) = self.emit_expr(&args[1], Some("i64"))?;
-                    (format!("ail_map_i64_set({}, {}, {})", rptr, k, v), "void")
+                    (format!("ail_map_i64_set({}, {}, {})", rptr, k, v), "bool")
                 }
                 "get" => {
                     let (k, _) = self.emit_expr(&args[0], Some("str"))?;
@@ -3318,8 +4100,37 @@ impl<'a> Codegen<'a> {
             }
         }
 
-        // User-defined impl method
-        if let Some(m) = self.method_defs.get(&(inner.to_string(), method.to_string())).copied() {
+        // User-defined impl method (generic receivers monomorphize)
+        let method_base = split_generic(inner).map(|(b, _)| b).unwrap_or_else(|| inner.to_string());
+        if let Some(m) = self
+            .method_defs
+            .get(&(inner.to_string(), method.to_string()))
+            .or_else(|| self.method_defs.get(&(method_base.clone(), method.to_string())))
+            .copied()
+        {
+            // Concrete generic receiver: instantiate the method.
+            let mut mono_c_name: Option<String> = None;
+            let mut subst: HashMap<String, String> = HashMap::new();
+            if let Some((base, targs)) = split_generic(inner) {
+                if let Some(sd) = self.struct_defs.get(&base).copied() {
+                    for (tp, ta) in sd.type_params.iter().zip(targs.iter()) {
+                        subst.insert(tp.name.clone(), ta.clone());
+                    }
+                }
+                let suffix: Vec<String> = targs.iter().map(|t| mangle_type_name(t)).collect();
+                let c_name = format!("__ail_fn_{}__{}__{}", sanitize_ident(&base), suffix.join("__"), method);
+                if self.mono_fn_seen.insert(c_name.clone()) {
+                    let mut decl = m.clone();
+                    decl.param_types = decl
+                        .param_types
+                        .iter()
+                        .map(|(pn, pt)| (pn.clone(), pt.replace("Self", inner)))
+                        .collect();
+                    decl.return_type = decl.return_type.replace("Self", inner);
+                    self.mono_fns.push((c_name.clone(), decl, subst.clone()));
+                }
+                mono_c_name = Some(c_name);
+            }
             let mut acs = Vec::new();
             let self_wants_ref = m
                 .param_types
@@ -3336,7 +4147,7 @@ impl<'a> Codegen<'a> {
                 let pt = m
                     .param_types
                     .get(i + 1)
-                    .map(|(_, t)| self.resolve_self_ty(t, Some(inner)));
+                    .map(|(_, t)| subst_type(&self.resolve_self_ty(t, Some(inner)), &subst));
                 let (ac, aty) = self.emit_expr(a, pt.as_deref())?;
                 let final_ac = if let Some(ref pty) = pt {
                     let (p_ref, _, _) = strip_ref(pty);
@@ -3351,13 +4162,16 @@ impl<'a> Codegen<'a> {
                 };
                 acs.push(final_ac);
             }
-            let ret_ty = self.resolve_self_ty(&m.return_type, Some(inner));
-            let call = format!(
-                "__ail_fn_{}__{}({})",
-                sanitize_ident(inner),
-                method,
-                acs.join(", ")
-            );
+            let ret_ty = subst_type(&self.resolve_self_ty(&m.return_type, Some(inner)), &subst);
+            let call = match &mono_c_name {
+                Some(cn) => format!("{}({})", cn, acs.join(", ")),
+                None => format!(
+                    "__ail_fn_{}__{}({})",
+                    sanitize_ident(inner),
+                    method,
+                    acs.join(", ")
+                ),
+            };
             if self.is_owned_type(&ret_ty) {
                 let tmp = self.register_owned_tmp(&ret_ty, call);
                 return Ok((tmp, ret_ty));

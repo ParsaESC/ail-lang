@@ -48,7 +48,7 @@ run_one() {
     caseid=${casedir#tests-rs/cases/}
     expect_file=$casedir/expect.txt
 
-    mode="" expect="" code="" file_ref="" args="" xfail="" diag_line=""
+    mode="" expect="" code="" file_ref="" args="" xfail="" retired="" diag_line=""
     env_list="" exact="" have_exact=0 manifest_err=""
     # repeatable expectations, one per line, in scratch files
     scratch=$(mktemp -d "$TMP/case.XXXXXX")
@@ -66,6 +66,7 @@ run_one() {
             args) args=$val ;;
             env) env_list="$env_list $val" ;;
             xfail) xfail=$val ;;
+            retired) retired=$val ;;
             diag_line) diag_line=$val ;;
             stdout_contains) printf '%s\n' "$val" >> "$scratch/contains" ;;
             stdout_not_contains) printf '%s\n' "$val" >> "$scratch/not_contains" ;;
@@ -165,14 +166,16 @@ run_one() {
     fi
 
     if [ -z "$fail_reason" ]; then
-        if [ -n "$xfail" ]; then status=XPASS; else status=PASS; fi
+        if [ -n "$xfail" ] || [ -n "$retired" ]; then status=XPASS; else status=PASS; fi
     else
-        if [ -n "$xfail" ]; then status=XFAIL; else status=FAIL; fi
+        if [ -n "$retired" ]; then status=RETIRED;
+        elif [ -n "$xfail" ]; then status=XFAIL; else status=FAIL; fi
     fi
     {
         printf '%s\t%s\n' "$status" "$caseid"
         [ -n "$fail_reason" ] && printf '  %s\n' "$fail_reason"
         [ -n "$xfail" ] && printf '  xfail: %s\n' "$xfail"
+        [ -n "$retired" ] && printf '  retired-expectation: %s\n' "$retired"
         [ "$status" != PASS ] && [ -n "$detail" ] && printf '  %s\n' "$detail"
     } > "$result"
     rm -rf "$scratch"
@@ -204,7 +207,7 @@ for d in $CASES; do
 done
 wait
 
-pass=0; fail=0; xfailn=0; xpass=0; total=0
+pass=0; fail=0; xfailn=0; xpass=0; retiredn=0; total=0
 for d in $CASES; do
     id=$(printf '%s' "$d" | tr '/' '_')
     total=$((total + 1))
@@ -219,6 +222,7 @@ for d in $CASES; do
         FAIL) fail=$((fail + 1)) ;;
         XFAIL) xfailn=$((xfailn + 1)) ;;
         XPASS) xpass=$((xpass + 1)) ;;
+        RETIRED) retiredn=$((retiredn + 1)) ;;
     esac
     # PASS lines are one-liners; everything else prints its detail too
     if [ "$status" = PASS ]; then
@@ -228,9 +232,9 @@ for d in $CASES; do
     fi
 done
 
-echo "cases: $total total, $pass pass, $fail fail, $xfailn xfail, $xpass xpass"
+echo "cases: $total total, $pass pass, $fail fail, $xfailn xfail, $xpass xpass, $retiredn retired-expectation"
 if [ "$fail" -ne 0 ] || [ "$xpass" -ne 0 ]; then
     echo "CASES FAILED"
     exit 1
 fi
-echo "ALL CASES PASSED (xfail=$xfailn)"
+echo "ALL CASES PASSED (xfail=$xfailn, retired-expectation=$retiredn)"

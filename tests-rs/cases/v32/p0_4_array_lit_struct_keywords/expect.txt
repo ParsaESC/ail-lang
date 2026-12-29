@@ -4,4 +4,3 @@ mode=run
 expect=ok
 stdout_contains=c11_ok
 note=strict-C11 gcc check of generated C not extracted; run behavior only
-xfail=codegen emits invalid C for vec_i64_len(&arr) on array-literal vec (&arr is a pointer); run fails at C compile

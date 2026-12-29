@@ -4,4 +4,3 @@ mode=run
 expect=ok
 stdout_contains=while_pre_ok
 note=generated-C placement asserts + strict-C11 check not extracted; run behavior only
-xfail=while condition (a @ b).sum() > 0.0 not re-evaluated correctly: iters stays 0, in-source assert_eq(iters,4) fails
