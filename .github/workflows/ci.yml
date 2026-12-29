@@ -92,14 +92,17 @@ jobs:
         run: |
           & .\ailc-rs\target\ailc-rs.exe test tools\ail_kv\main.ail
           if ($LASTEXITCODE -ne 0) { throw "ailc-rs test failed" }
-      - name: Smoke fmt lint doc
+      - name: Smoke fmt
         run: |
-          $bin = ".\ailc-rs\target\ailc-rs.exe"
-          & $bin fmt --check examples\01_hello_world\main.ail
+          & .\ailc-rs\target\ailc-rs.exe fmt --check examples\01_hello_world\main.ail
           if ($LASTEXITCODE -ne 0) { throw "fmt --check failed" }
-          & $bin lint examples\01_hello_world\main.ail
+      - name: Smoke lint
+        run: |
+          & .\ailc-rs\target\ailc-rs.exe lint examples\01_hello_world\main.ail
           if ($LASTEXITCODE -ne 0) { throw "lint failed" }
-          & $bin doc stdlib -o "$env:TEMP\ail_api.md" --json
+      - name: Smoke doc
+        run: |
+          & .\ailc-rs\target\ailc-rs.exe doc stdlib -o "$env:TEMP\ail_api.md" --json
           if ($LASTEXITCODE -ne 0) { throw "doc failed" }
       - name: Verify native .exe build + std::net Winsock2 / std::fs / std::time smoke
         run: |

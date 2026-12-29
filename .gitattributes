@@ -1,0 +1,6 @@
+# Keep LF everywhere: fmt --check and golden tests are byte-exact,
+# and Windows checkouts otherwise rewrite sources to CRLF.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.ico binary
