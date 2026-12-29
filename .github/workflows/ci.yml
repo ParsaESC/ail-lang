@@ -2,8 +2,9 @@ name: AIL Native Multi-OS CI (Python-free since v2)
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, "feat/**"]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   linux-x86_64:
