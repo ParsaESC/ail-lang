@@ -1,0 +1,8 @@
+
+fn consume(v: VecI64) -> i64 { return v.len(); }
+fn main() -> i64 {
+    let v = vec_i64_new();
+    let _n = consume(v);
+    let f: fn(i64) -> i64 = |x| x + v.len();
+    return f(1);
+}

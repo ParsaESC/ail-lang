@@ -6,7 +6,7 @@ fn cubic(x: f64) -> f64 {
     return x * x * x;
 }
 
-fn main() -> i64 {
+@fs fn main() -> i64 {
     // 1. First-class calculus: d/dx(x^3) at x=2 is 12; d2/dx2(x^3) at x=2 is 12
     let g = grad_scalar(cubic, 2.0);
     let j = jvp_scalar(cubic, 2.0, 3.0);

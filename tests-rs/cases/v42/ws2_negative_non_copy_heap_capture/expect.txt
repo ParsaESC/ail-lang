@@ -1,0 +1,5 @@
+# Frozen from tests/test_v42_hardening.py::test_ws2_negative_safety_checks
+source=tests/test_v42_hardening.py::test_ws2_negative_safety_checks
+mode=check
+expect=ok
+note=superseded by v2 Phase 3 slice 3 (escaping closures): owned heap capture is now legal; source unchanged

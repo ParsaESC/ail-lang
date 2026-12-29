@@ -1,0 +1,9 @@
+
+fn main() -> i64 {
+    let t: Tensor<f64, [2, 2]> = tensor_ones(2, 2);
+    spawn {
+        let s = tensor_sum(&t);
+        println(s);
+    }
+    return 0;
+}

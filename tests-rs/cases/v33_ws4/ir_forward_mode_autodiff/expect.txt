@@ -1,0 +1,4 @@
+# Frozen from tests/test_v33_ws4_ai_concurrency.py::test_ir_forward_mode_autodiff_univariate_and_multivariate
+source=tests/test_v33_ws4_ai_concurrency.py::test_ir_forward_mode_autodiff_univariate_and_multivariate
+mode=run
+expect=ok

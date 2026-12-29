@@ -1,0 +1,5 @@
+# Frozen from tests/test_v33_ws1_raii.py::test_raii_zero_leaks_across_scopes_loops_and_early_return
+source=tests/test_v33_ws1_raii.py::test_raii_zero_leaks_across_scopes_loops_and_early_return
+mode=run
+expect=ok
+stdout_exact=52\n0

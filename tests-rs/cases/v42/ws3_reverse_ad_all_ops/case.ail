@@ -1,0 +1,131 @@
+
+fn eval_loss(
+    x: &Tensor<f64, [2, 3]>,
+    w1: &Tensor<f64, [3, 4]>,
+    b1: &Tensor<f64, [2, 4]>,
+    s: &Tensor<f64, [2, 4]>,
+    c: &Tensor<f64, [2, 4]>,
+    w2: &Tensor<f64, [4, 2]>,
+    tgt: &Tensor<f64, [2, 2]>
+) -> f64 {
+    let t = tape_new();
+    let nx = ad_var(t, x, false);
+    let nw1 = ad_var(t, w1, false);
+    let nb1 = ad_var(t, b1, false);
+    let ns = ad_var(t, s, false);
+    let nc = ad_var(t, c, false);
+    let nw2 = ad_var(t, w2, false);
+    let ntgt = ad_var(t, tgt, false);
+
+    let z1 = ad_add(t, ad_matmul(t, nx, nw1), nb1);
+    let h1 = ad_tanh(t, z1);
+    let h2 = ad_relu(t, ad_sub(t, ad_mul(t, h1, ns), nc));
+    let pred = ad_matmul(t, h2, nw2);
+    let reg = ad_sum(t, ad_mul(t, nw2, nw2));
+    let loss = ad_add(t, ad_mse(t, pred, ntgt), reg);
+    let val = ad_scalar(t, loss);
+    tape_free(t);
+    return val;
+}
+
+fn main() -> i64 {
+    let x = tensor_randn(2, 3, 11);
+    let mut w1 = tensor_randn(3, 4, 22);
+    let mut b1 = tensor_randn(2, 4, 33);
+    let mut s = tensor_fill(2, 4, 1.3);
+    let mut c = tensor_fill(2, 4, -0.4);
+    let mut w2 = tensor_randn(4, 2, 44);
+    let tgt = tensor_randn(2, 2, 55);
+
+    let t = tape_new();
+    let nx = ad_var(t, &x, false);
+    let nw1 = ad_var(t, &w1, true);
+    let nb1 = ad_var(t, &b1, true);
+    let ns = ad_var(t, &s, true);
+    let nc = ad_var(t, &c, true);
+    let nw2 = ad_var(t, &w2, true);
+    let ntgt = ad_var(t, &tgt, false);
+
+    let z1 = ad_add(t, ad_matmul(t, nx, nw1), nb1);
+    let h1 = ad_tanh(t, z1);
+    let h2 = ad_relu(t, ad_sub(t, ad_mul(t, h1, ns), nc));
+    let pred = ad_matmul(t, h2, nw2);
+    let reg = ad_sum(t, ad_mul(t, nw2, nw2));
+    let loss = ad_add(t, ad_mse(t, pred, ntgt), reg);
+    ad_backward(t, loss);
+
+    let gw1 = ad_grad(t, nw1);
+    let gb1 = ad_grad(t, nb1);
+    let gs = ad_grad(t, ns);
+    let gc = ad_grad(t, nc);
+    let gw2 = ad_grad(t, nw2);
+    tape_free(t);
+
+    let eps: f64 = 0.000001;
+    let mut max_err: f64 = 0.0;
+
+    for r in 0..3 {
+        for k in 0..4 {
+            let orig = tensor_get(&w1, r, k);
+            tensor_set(&mut w1, r, k, orig + eps);
+            let lp = eval_loss(&x, &w1, &b1, &s, &c, &w2, &tgt);
+            tensor_set(&mut w1, r, k, orig - eps);
+            let lm = eval_loss(&x, &w1, &b1, &s, &c, &w2, &tgt);
+            tensor_set(&mut w1, r, k, orig);
+            let err = fabs(tensor_get(&gw1, r, k) - (lp - lm) / (2.0 * eps));
+            if err > max_err { max_err = err; }
+        }
+    }
+    for r in 0..2 {
+        for k in 0..4 {
+            let orig = tensor_get(&b1, r, k);
+            tensor_set(&mut b1, r, k, orig + eps);
+            let lp = eval_loss(&x, &w1, &b1, &s, &c, &w2, &tgt);
+            tensor_set(&mut b1, r, k, orig - eps);
+            let lm = eval_loss(&x, &w1, &b1, &s, &c, &w2, &tgt);
+            tensor_set(&mut b1, r, k, orig);
+            let err = fabs(tensor_get(&gb1, r, k) - (lp - lm) / (2.0 * eps));
+            if err > max_err { max_err = err; }
+        }
+    }
+    for r in 0..2 {
+        for k in 0..4 {
+            let orig = tensor_get(&s, r, k);
+            tensor_set(&mut s, r, k, orig + eps);
+            let lp = eval_loss(&x, &w1, &b1, &s, &c, &w2, &tgt);
+            tensor_set(&mut s, r, k, orig - eps);
+            let lm = eval_loss(&x, &w1, &b1, &s, &c, &w2, &tgt);
+            tensor_set(&mut s, r, k, orig);
+            let err = fabs(tensor_get(&gs, r, k) - (lp - lm) / (2.0 * eps));
+            if err > max_err { max_err = err; }
+        }
+    }
+    for r in 0..2 {
+        for k in 0..4 {
+            let orig = tensor_get(&c, r, k);
+            tensor_set(&mut c, r, k, orig + eps);
+            let lp = eval_loss(&x, &w1, &b1, &s, &c, &w2, &tgt);
+            tensor_set(&mut c, r, k, orig - eps);
+            let lm = eval_loss(&x, &w1, &b1, &s, &c, &w2, &tgt);
+            tensor_set(&mut c, r, k, orig);
+            let err = fabs(tensor_get(&gc, r, k) - (lp - lm) / (2.0 * eps));
+            if err > max_err { max_err = err; }
+        }
+    }
+    for r in 0..4 {
+        for k in 0..2 {
+            let orig = tensor_get(&w2, r, k);
+            tensor_set(&mut w2, r, k, orig + eps);
+            let lp = eval_loss(&x, &w1, &b1, &s, &c, &w2, &tgt);
+            tensor_set(&mut w2, r, k, orig - eps);
+            let lm = eval_loss(&x, &w1, &b1, &s, &c, &w2, &tgt);
+            tensor_set(&mut w2, r, k, orig);
+            let err = fabs(tensor_get(&gw2, r, k) - (lp - lm) / (2.0 * eps));
+            if err > max_err { max_err = err; }
+        }
+    }
+
+    assert(max_err < 0.00001, "reverse-mode AD gradient error must be < 1e-5");
+    println(f"AD_MAX_ERR={max_err}");
+    return 0;
+}

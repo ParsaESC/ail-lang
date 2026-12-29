@@ -1,0 +1,8 @@
+# Frozen from tests/test_v43_hardening.py::test_ws2_ail_kv_migrated_to_map_i64_and_leak_free
+source=tests/test_v43_hardening.py::test_ws2_ail_kv_migrated_to_map_i64_and_leak_free
+mode=run
+expect=ok
+file=tools/ail_kv/main.ail
+args=--self-test
+stdout_contains="self_test":"ok"
+note=source-text asserts (MapI64 present, str_hash absent) and ASan part not extracted

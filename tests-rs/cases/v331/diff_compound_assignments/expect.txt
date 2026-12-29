@@ -1,0 +1,4 @@
+# Frozen from tests/test_v331_fixes.py::test_diff_compound_assignments
+source=tests/test_v331_fixes.py::test_diff_compound_assignments
+mode=run
+expect=ok

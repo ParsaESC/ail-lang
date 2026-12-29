@@ -1,26 +1,87 @@
-name: AIL Release
+name: AIL Release (Python-free since v2)
+
 on:
   push:
     tags: ["v*"]
+
+permissions:
+  contents: write
+
 jobs:
   package:
+    name: Package (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with: { python-version: "3.11" }
-      - name: Build native runtime (Unix)
-        if: runner.os != 'Windows'
-        run: make build-runtime
-      - name: Archive release artifact
-        shell: bash
+      - name: Build ailc-rs (zero-cargo)
         run: |
-          mkdir -p dist
-          tar -czf "dist/ail-${{ github.ref_name }}-${{ runner.os }}.tar.gz" ailc bin runtime stdlib docs playground README.md LICENSE || true
+          set -euo pipefail
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            pwsh -File ailc-rs/build.ps1
+          else
+            sh ailc-rs/build.sh
+          fi
+      - name: Smoke the built compiler
+        run: |
+          set -euo pipefail
+          BIN=./ailc-rs/target/ailc-rs
+          if [ "$RUNNER_OS" = "Windows" ]; then BIN=./ailc-rs/target/ailc-rs.exe; fi
+          "$BIN" --version
+          "$BIN" check --compact-json examples/01_hello_world/main.ail
+      - name: Stage release archive
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          case "$RUNNER_OS" in
+            Linux)   PLAT=linux-x86_64;   BIN=ailc-rs ;;
+            macOS)   PLAT=macos-aarch64;  BIN=ailc-rs ;;
+            Windows) PLAT=windows-x86_64; BIN=ailc-rs.exe ;;
+            *) echo "unknown RUNNER_OS $RUNNER_OS" >&2; exit 1 ;;
+          esac
+          STAGE="ail-${TAG}-${PLAT}"
+          mkdir -p "dist/${STAGE}/share/ail"
+          cp "ailc-rs/target/${BIN}" "dist/${STAGE}/${BIN}"
+          cp -R runtime stdlib "dist/${STAGE}/share/ail/"
+          cp AIL_SPEC_MINI.md "dist/${STAGE}/share/ail/"
+          cp README.md LICENSE LICENSE-MIT LICENSE-APACHE "dist/${STAGE}/"
+          tar -czf "dist/${STAGE}.tar.gz" -C dist "${STAGE}"
+          rm -rf "dist/${STAGE}"
+          ls -l dist
       - uses: actions/upload-artifact@v4
         with:
           name: ail-${{ runner.os }}
-          path: dist/
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release with SHA256SUMS
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "AIL $GITHUB_REF_NAME" \
+            --generate-notes

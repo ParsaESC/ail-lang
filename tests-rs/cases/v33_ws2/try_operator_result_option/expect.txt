@@ -1,0 +1,5 @@
+# Frozen from tests/test_v33_ws2_language.py::test_try_operator_result_and_option
+source=tests/test_v33_ws2_language.py::test_try_operator_result_and_option
+mode=run
+expect=ok
+stdout_exact=26

@@ -1,0 +1,9 @@
+
+@kernel
+fn vadd(a: *f64, b: *f64, c: *mut f64, n: i64) {
+    let idx = block_idx_x() * block_dim_x() + thread_idx_x();
+    if idx < n {
+        c[idx] = a[idx] + b[idx];
+    }
+}
+fn main() -> i64 { return 0; }

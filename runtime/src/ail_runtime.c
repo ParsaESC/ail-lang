@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #define _GNU_SOURCE
+#define _DARWIN_C_SOURCE
 #include "ail_runtime.h"
 
 #include <time.h>
@@ -23,7 +24,6 @@
 #include <sys/socket.h>
 #include <sys/select.h>
 #include <poll.h>
-#include <sys/epoll.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
@@ -130,7 +130,12 @@ int64_t ail_peak_rss_kb(void) {
     return 0;
 #else
     struct rusage ru;
-    return (getrusage(RUSAGE_SELF, &ru) == 0) ? (int64_t)ru.ru_maxrss : 0;
+    if (getrusage(RUSAGE_SELF, &ru) != 0) return 0;
+#ifdef __APPLE__
+    return (int64_t)(ru.ru_maxrss / 1024); /* macOS reports bytes */
+#else
+    return (int64_t)ru.ru_maxrss; /* Linux reports KiB */
+#endif
 #endif
 }
 
@@ -200,6 +205,12 @@ int64_t ail_vec_i64_len(const AilVecI64* v) { return v->len; }
 int64_t ail_vec_i64_pop(AilVecI64* v) { return v->data[--v->len]; }
 void ail_vec_i64_clear(AilVecI64* v) { if (v) v->len = 0; }
 void ail_vec_i64_free(AilVecI64* v) { if (!v) return; if (v->data) { atomic_fetch_sub_explicit(&g_live_allocs, 1, memory_order_relaxed); free(v->data); } v->data = NULL; v->len = v->cap = 0; }
+AilVecI64 ail_vec_i64_clone(const AilVecI64* v) {
+    AilVecI64 out = ail_vec_i64_new();
+    if (!v) return out;
+    for (int64_t i = 0; i < v->len; i++) ail_vec_i64_push(&out, v->data[i]);
+    return out;
+}
 
 AilVecF64 ail_vec_f64_new(void) { AilVecF64 v = { NULL, 0, 0 }; return v; }
 void ail_vec_f64_push(AilVecF64* v, double val) {
@@ -224,6 +235,12 @@ void ail_vec_f64_set(AilVecF64* v, int64_t idx, double val) { v->data[idx] = val
 int64_t ail_vec_f64_len(const AilVecF64* v) { return v->len; }
 void ail_vec_f64_clear(AilVecF64* v) { if (v) v->len = 0; }
 void ail_vec_f64_free(AilVecF64* v) { if (!v) return; if (v->data) { atomic_fetch_sub_explicit(&g_live_allocs, 1, memory_order_relaxed); free(v->data); } v->data = NULL; v->len = v->cap = 0; }
+AilVecF64 ail_vec_f64_clone(const AilVecF64* v) {
+    AilVecF64 out = ail_vec_f64_new();
+    if (!v) return out;
+    for (int64_t i = 0; i < v->len; i++) ail_vec_f64_push(&out, v->data[i]);
+    return out;
+}
 
 /* ── Strings & Filesystem ──────────────────────────────────────────── */
 int64_t ail_str_len(const char* s) { return s ? (int64_t)strlen(s) : 0; }
@@ -488,7 +505,9 @@ int64_t ail_bench_actor_msgs(int64_t n_msgs) {
     return ail_bench_channel_ops(n_msgs);
 }
 
+#if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("O3,fast-math")))
+#endif
 double ail_parallel_map_reduce_f64(int64_t n) {
     double sum = 0.0;
     #pragma omp parallel for simd reduction(+:sum) schedule(static)
@@ -499,7 +518,7 @@ double ail_parallel_map_reduce_f64(int64_t n) {
     return sum;
 }
 
-/* ── Linux Epoll Zero-Allocation HTTP/1.1 Server ───────────────────── */
+/* ── Portable poll() HTTP/1.1 Server (POSIX; -1 on Windows) ──────── */
 #ifdef _WIN32
 int64_t ail_http_serve(int64_t port, int64_t max_requests, AilHttpHandler handler) {
     (void)port; (void)max_requests; (void)handler;
@@ -527,65 +546,66 @@ int64_t ail_http_serve(int64_t port, int64_t max_requests, AilHttpHandler handle
     if (listen(srv, 1024) < 0) { close(srv); return -3; }
     set_nonblocking(srv);
 
-    int ep = epoll_create1(0);
-    if (ep < 0) { close(srv); return -4; }
-    struct epoll_event ev;
-    ev.events = EPOLLIN;
-    ev.data.fd = srv;
-    epoll_ctl(ep, EPOLL_CTL_ADD, srv, &ev);
-
     /* Static pre-allocated buffers: ZERO heap allocations per HTTP request! */
     static char req_buf[4096];
     static char resp_buf[8192];
-    struct epoll_event events[128];
+    struct pollfd fds[129];
+    int nfds_tracked = 1;
+    fds[0].fd = srv;
+    fds[0].events = POLLIN;
+    fds[0].revents = 0;
     int64_t served = 0;
 
     while (max_requests <= 0 || served < max_requests) {
-        int nfds = epoll_wait(ep, events, 128, 5000);
-        if (nfds < 0) { if (errno == EINTR) continue; break; }
-        if (nfds == 0) break;
-        for (int i = 0; i < nfds; i++) {
-            int fd = events[i].data.fd;
+        int ready = poll(fds, (nfds_t)nfds_tracked, 5000);
+        if (ready < 0) { if (errno == EINTR) continue; break; }
+        if (ready == 0) break;
+        for (int i = 0; i < nfds_tracked; i++) {
+            if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+            int fd = fds[i].fd;
             if (fd == srv) {
                 while (1) {
                     int cli = accept(srv, NULL, NULL);
                     if (cli < 0) break;
                     setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
                     set_nonblocking(cli);
-                    struct epoll_event cev;
-                    cev.events = EPOLLIN;
-                    cev.data.fd = cli;
-                    epoll_ctl(ep, EPOLL_CTL_ADD, cli, &cev);
+                    if (nfds_tracked < 129) {
+                        fds[nfds_tracked].fd = cli;
+                        fds[nfds_tracked].events = POLLIN;
+                        fds[nfds_tracked].revents = 0;
+                        nfds_tracked++;
+                    } else {
+                        close(cli);
+                    }
                 }
             } else {
                 ssize_t n = recv(fd, req_buf, sizeof(req_buf) - 1, 0);
-                if (n <= 0) {
-                    epoll_ctl(ep, EPOLL_CTL_DEL, fd, NULL);
-                    close(fd);
-                    continue;
+                if (n > 0) {
+                    req_buf[n] = '\0';
+                    char method[16] = "GET";
+                    char path[256] = "/";
+                    sscanf(req_buf, "%15s %255s", method, path);
+                    const char* body = handler ? handler(method, path) : "OK";
+                    size_t body_len = strlen(body);
+                    int rlen = snprintf(
+                        resp_buf, sizeof(resp_buf),
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                        body_len, body);
+                    if (rlen > 0) {
+                        ssize_t _w = send(fd, resp_buf, (size_t)rlen, 0);
+                        (void)_w;
+                    }
+                    served++;
                 }
-                req_buf[n] = '\0';
-                char method[16] = "GET";
-                char path[256] = "/";
-                sscanf(req_buf, "%15s %255s", method, path);
-                const char* body = handler ? handler(method, path) : "OK";
-                size_t body_len = strlen(body);
-                int rlen = snprintf(
-                    resp_buf, sizeof(resp_buf),
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
-                    body_len, body);
-                if (rlen > 0) {
-                    ssize_t _w = send(fd, resp_buf, (size_t)rlen, 0);
-                    (void)_w;
-                }
-                epoll_ctl(ep, EPOLL_CTL_DEL, fd, NULL);
                 close(fd);
-                served++;
+                fds[i] = fds[nfds_tracked - 1];
+                nfds_tracked--;
+                i--;
                 if (max_requests > 0 && served >= max_requests) break;
             }
         }
     }
-    close(ep);
+    for (int i = 1; i < nfds_tracked; i++) close(fds[i].fd);
     close(srv);
     return served;
 }
@@ -1341,6 +1361,20 @@ const char* ail_str_slice(const char* s, int64_t start, int64_t end) {
     memcpy(slot, s + start, n);
     slot[n] = '\0';
     return slot;
+}
+/* Byte length of the UTF-8 scalar starting at idx (1..4). Invalid or
+   truncated sequences yield 1 so iteration always makes progress and
+   never reads past the NUL terminator. */
+int64_t ail_str_char_len(const char* s, int64_t idx) {
+    if (!s || idx < 0) return 1;
+    const unsigned char* p = (const unsigned char*)s + idx;
+    unsigned char c = p[0];
+    if (c == 0) return 1;
+    int64_t n = (c < 0x80) ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : (c >> 3) == 0x1E ? 4 : 1;
+    for (int64_t i = 1; i < n; i++) {
+        if ((p[i] & 0xC0) != 0x80) return 1;
+    }
+    return n;
 }
 int64_t ail_str_byte_at(const char* s, int64_t idx) {
     if (!s || idx < 0) return -1;

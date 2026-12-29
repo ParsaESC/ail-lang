@@ -36,7 +36,7 @@
       <option value="shape_err">02. Static Shape Error (E0301)</option>
       <option value="move_err">03. Use-After-Move Error (E0401)</option>
       <option value="race_err">04. Spawn Data-Race Error (E0501)</option>
-      <option value="wasm_fib">05. WebAssembly Fibonacci</option>
+      <option value="wasm_fib">05. Fibonacci (simulated in-browser)</option>
     </select>
     <button class="primary" id="runBtn">Analyze &amp; Run</button>
   </div>
@@ -160,14 +160,14 @@ function analyzeAndRun(src) {
   if (diags.length > 0) {
     out = diags.join("\n");
   } else {
-    const lines = ["[ailc 1.0.0] Static checks passed (HIR shape check + MIR borrow/race check)."];
+    const lines = ["[ailc-rs playground simulation] Static checks passed (shape + borrow/race heuristics; not the real compiler)."];
     if (src.includes("Hello from AIL Playground!")) {
       lines.push("Hello from AIL Playground!");
       lines.push("72.000000");
     } else if (src.includes("fn fib(")) {
       let a = 0n, b = 1n;
       for (let i = 2; i <= 20; i++) { const t = a + b; a = b; b = t; }
-      lines.push(`WASM export fib(20) = ${b.toString()}`);
+      lines.push(`fib(20) = ${b.toString()} (JS simulation; WASM backend retired in v2)`);
     } else {
       lines.push("Compilation succeeded (0 errors).");
     }

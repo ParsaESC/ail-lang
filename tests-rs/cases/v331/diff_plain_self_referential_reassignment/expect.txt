@@ -1,0 +1,4 @@
+# Frozen from tests/test_v331_fixes.py::test_diff_plain_and_self_referential_reassignment
+source=tests/test_v331_fixes.py::test_diff_plain_and_self_referential_reassignment
+mode=run
+expect=ok

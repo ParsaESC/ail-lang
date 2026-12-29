@@ -1,0 +1,7 @@
+
+        fn main() {
+            let a: Tensor<f64, [2, 3]> = tensor_zeros(2, 3);
+            let b: Tensor<f64, [5, 4]> = tensor_zeros(5, 4);
+            let c = a @ b;
+        }
+        

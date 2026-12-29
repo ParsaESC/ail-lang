@@ -1,0 +1,6 @@
+# Frozen from tests/test_v32_fixes.py::test_p3_4_gpu_and_wasm_emit_e0603_not_zero
+source=tests/test_v32_fixes.py::test_p3_4_gpu_and_wasm_emit_e0603_not_zero
+mode=check
+expect=ok
+note=Python asserted ROCm target compiles this @kernel source; frozen as check-ok. WASM-string E0603 part is target-specific, not extracted
+retired=@kernel/CUDA/ROCm retired in v2 (PLAN_V2 Phase 2): Python ROCm target compiled this source; ailc-rs keeps hard E0002 honesty error by design

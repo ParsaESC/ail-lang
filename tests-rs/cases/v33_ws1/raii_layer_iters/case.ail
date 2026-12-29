@@ -1,0 +1,27 @@
+
+        struct Layer {
+            w: Tensor<f64, [4, 4]>,
+            b: Tensor<f64, [4, 4]>,
+        }
+
+        fn run_iters() -> f64 {
+            let mut acc: f64 = 0.0;
+            let mut i = 0;
+            while i < 5 {
+                let x = tensor_ones(4, 4);
+                let l = Layer {
+                    w: tensor_ones(4, 4),
+                    b: tensor_zeros(4, 4),
+                };
+                acc = acc + (x @ l.w).sum();
+                i = i + 1;
+            }
+            return acc;
+        }
+
+        fn main() -> i64 {
+            let s = run_iters();
+            assert_near(s, 320.0, 1e-6);
+            return 0;
+        }
+        

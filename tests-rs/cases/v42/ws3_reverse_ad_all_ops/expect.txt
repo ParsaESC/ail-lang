@@ -1,0 +1,6 @@
+# Frozen from tests/test_v42_hardening.py::test_ws3_reverse_ad_all_ops_finite_diff_strict_c11_and_asan
+source=tests/test_v42_hardening.py::test_ws3_reverse_ad_all_ops_finite_diff_strict_c11_and_asan
+mode=run
+expect=ok
+stdout_contains=AD_MAX_ERR=
+note=in-source assert bounds gradient error <1e-5; Python float parse + strict-C11/ASan parts not extracted

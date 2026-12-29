@@ -1,0 +1,21 @@
+
+@diff
+fn with_abs(x: f64) -> f64 {
+    return abs(x * x - 4.0);
+}
+
+@diff
+fn with_fabs(x: f64) -> f64 {
+    return fabs(3.0 * x + 1.0);
+}
+
+fn main() -> i64 {
+    // |x^2 - 4|: for x=3.0 (u=5>0) -> +2x = 6.0; for x=1.0 (u=-3<0) -> -2x = -2.0
+    assert_near(with_abs_grad(3.0), 6.0, 1e-12);
+    assert_near(with_abs_grad(1.0), -2.0, 1e-12);
+
+    // |3x + 1|: for x=2.0 (u=7>0) -> +3.0; for x=-2.0 (u=-5<0) -> -3.0
+    assert_near(with_fabs_grad(2.0), 3.0, 1e-12);
+    assert_near(with_fabs_grad(-2.0), -3.0, 1e-12);
+    return 0;
+}

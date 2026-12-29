@@ -1,0 +1,5 @@
+// Broken on purpose: missing stdlib import (E0202). Fix adds use line.
+fn main() -> i64 {
+    println(sigmoid_f64(0.0));
+    return 0;
+}

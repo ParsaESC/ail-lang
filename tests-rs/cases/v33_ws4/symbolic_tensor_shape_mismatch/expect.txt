@@ -1,0 +1,5 @@
+# Frozen from tests/test_v33_ws4_ai_concurrency.py::test_symbolic_tensor_shapes_and_broadcasting
+source=tests/test_v33_ws4_ai_concurrency.py::test_symbolic_tensor_shapes_and_broadcasting
+mode=check
+expect=error
+code=E0301

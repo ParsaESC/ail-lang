@@ -1,0 +1,5 @@
+# Frozen from tests/test_v42_hardening.py::test_new_string_and_vec_clear_helpers
+source=tests/test_v42_hardening.py::test_new_string_and_vec_clear_helpers
+mode=run
+expect=ok
+stdout_exact=WS1_HELPERS_OK

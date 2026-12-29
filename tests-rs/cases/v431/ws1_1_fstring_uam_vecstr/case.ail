@@ -1,0 +1,7 @@
+
+fn main() -> i64 {
+    let v = ["a"];
+    let w = v;
+    let _s = f"{v.len()}";
+    w.len()
+}

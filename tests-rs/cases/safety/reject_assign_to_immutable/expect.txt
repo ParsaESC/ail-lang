@@ -1,0 +1,5 @@
+# Frozen from tests/test_safety_and_conformance.py::test_reject_assign_to_immutable
+source=tests/test_safety_and_conformance.py::test_reject_assign_to_immutable
+mode=check
+expect=error
+code=E0403

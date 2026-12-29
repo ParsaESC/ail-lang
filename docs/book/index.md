@@ -1,14 +1,14 @@
-# The AIL Programming Language Book (v1.0.0)
+# The AIL Programming Language Book (v2, Python-free)
 
 ## 1. Philosophy & Design Trade-offs
 AIL bridges two worlds that historically forced developers to split codebases across Python and C++/Rust:
 - **Zero-GC native systems control**: Deterministic memory via ownership, arenas, and C11 native binaries (`libailrt.a`).
-- **AI-native first-class abstractions**: Static `Tensor<dtype, [M, N]>` shape checking, `@` matmul, reverse-mode `Tape` autodiff, and `@kernel` GPU/SIMT programming.
+- **AI-native first-class abstractions**: Static `Tensor<dtype, [M, N]>` shape checking, `@` matmul, reverse-mode `Tape` autodiff, and reverse-mode autodiff. (`@kernel` GPU backends were retired in v2.)
 
 **Documented Trade-offs**:
 - *Static Shape Checking vs. Flexibility*: AIL checks statically known dimensions at compile time (`E0301`) while permitting symbolic/dynamic dimensions (`[M, N]`) so dynamic batch sizes remain ergonomic.
 - *Value Ownership vs. Ergonomics*: Scalar primitives (`i64`, `f64`, `bool`, `str`) are `Copy`; heap-backed resources (`Tensor`, `Vec`, `Arena`, `struct`) are `Move`, preventing silent deep copies and double-frees without requiring a garbage collector.
-- *C11 Native Backend vs. Direct Machine Code*: Lowering LIR to C11 gives immediate portability across GCC/Clang, AVX2/SSE auto-vectorization, and trivial C/libc FFI, at the cost of a ~55 ms C linker step and dependence on a host C compiler.
+- *C11 Native Backend vs. Direct Machine Code*: Lowering to C11 gives immediate portability across GCC/Clang, AVX2/SSE auto-vectorization, and trivial C/libc FFI, at the cost of a ~55 ms C linker step and dependence on a host C compiler.
 
 ## 2. Bindings, Functions & Control Flow
 ```ail
@@ -33,7 +33,6 @@ let c: Tensor<f64, [2, 4]> = a @ b; // verified at compile time!
 ```
 See `examples/06_mlp_autodiff/main.ail` for a full trained neural network using `std::nn` and `std::autodiff`.
 
-## 5. GPU Kernels, WebAssembly & Interop
-- **GPU Kernels**: Annotate `@kernel fn ...` and launch with `launch my_kernel<<<grid, block>>>(...)`. Emit CUDA `.cu` with `ail build --target cuda`.
-- **WebAssembly**: Compile directly to `.wasm` with `ail build --target wasm`.
-- **C / Python / ONNX**: Declare `extern "C" fn ...;` to import C libraries, or `pub extern "C" fn ... { ... }` with `ail build --shared` to export native `.so` libraries callable from Python/NumPy `ctypes` and verified against ONNX Runtime.
+## 5. Interop (GPU/WASM backends retired in v2)
+- **Retired**: `@kernel` CUDA/ROCm and the WASM backend were deleted with the Python compiler; see `archive/retired-examples/`.
+- **C / Python / ONNX**: Declare `extern "C" fn ...;` to import C libraries (link extra C with `ailc-rs build --link-c helper.c`), or `pub extern "C" fn ... { ... }` with `ailc-rs build --shared` to export native `.so` libraries callable from Python/NumPy `ctypes`.

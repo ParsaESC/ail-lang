@@ -1,0 +1,6 @@
+# Frozen from tests/test_v44_stdlib.py::test_ws3_ailc_rs_stage4_string_and_full_parity
+source=tests/test_v44_stdlib.py::test_ws3_ailc_rs_stage4_string_and_full_parity
+mode=check
+expect=error
+code=E0201
+note=whole-corpus ailc-rs parity sweep not extracted

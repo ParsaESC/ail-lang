@@ -1,0 +1,22 @@
+
+@diff
+fn compound_ops(x: f64) -> f64 {
+    let mut acc: f64 = x;
+    acc += x * x;         // x + x^2
+    acc -= 3.0 * x;       // x^2 - 2x
+    acc *= x + 1.0;       // (x^2 - 2x)(x + 1) = x^3 - x^2 - 2x
+    acc /= 2.0;           // 0.5*(x^3 - x^2 - 2x)
+    return acc;
+}
+
+fn main() -> i64 {
+    // f'(x) = 0.5 * (3x^2 - 2x - 2)
+    let x1: f64 = 2.5;
+    let exp1: f64 = 0.5 * (3.0 * x1 * x1 - 2.0 * x1 - 2.0);
+    assert_near(compound_ops_grad(x1), exp1, 1e-12);
+
+    let x2: f64 = -1.25;
+    let exp2: f64 = 0.5 * (3.0 * x2 * x2 - 2.0 * x2 - 2.0);
+    assert_near(compound_ops_grad(x2), exp2, 1e-12);
+    return 0;
+}

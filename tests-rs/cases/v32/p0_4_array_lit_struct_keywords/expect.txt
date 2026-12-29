@@ -1,0 +1,6 @@
+# Frozen from tests/test_v32_fixes.py::test_p0_4_c11_strict_array_lit_struct_sort_and_keywords
+source=tests/test_v32_fixes.py::test_p0_4_c11_strict_array_lit_struct_sort_and_keywords
+mode=run
+expect=ok
+stdout_contains=c11_ok
+note=strict-C11 gcc check of generated C not extracted; run behavior only

@@ -1,5 +1,5 @@
 #!/bin/sh
-# AIL v1.0.0 Cross-Platform POSIX Installer (Linux / macOS)
+# AIL Cross-Platform POSIX Installer (Python-free since v2) (Linux / macOS)
 # Usage:
 #   ./scripts/install.sh [--from-source] [--verify-sha256 <SHA256SUMS>] [--prefix <dir>]
 # Environment:
@@ -54,14 +54,12 @@ if [ -n "$VERIFY_SUMS" ]; then
         echo "error: checksum file not found: $VERIFY_SUMS" >&2
         exit 1
     fi
-    if command -v python3 >/dev/null 2>&1 && [ -f "$REPO_ROOT/scripts/gen_checksums.py" ]; then
-        python3 -B "$REPO_ROOT/scripts/gen_checksums.py" --verify "$VERIFY_SUMS"
-    elif command -v sha256sum >/dev/null 2>&1; then
+    if command -v sha256sum >/dev/null 2>&1; then
         (cd "$(dirname -- "$VERIFY_SUMS")" && sha256sum -c "$(basename -- "$VERIFY_SUMS")")
     elif command -v shasum >/dev/null 2>&1; then
         (cd "$(dirname -- "$VERIFY_SUMS")" && shasum -a 256 -c "$(basename -- "$VERIFY_SUMS")")
     else
-        echo "error: no SHA-256 verifier (python3, sha256sum, or shasum) found" >&2
+        echo "error: no SHA-256 verifier (sha256sum or shasum) found" >&2
         exit 1
     fi
 fi

@@ -74,7 +74,7 @@ pub fn apply_cli_flag(cfg: &mut ServerConfig, arg: str, next_arg: str) -> i64 {
     1
 }
 
-pub fn parse_process_config() -> ServerConfig {
+@env pub fn parse_process_config() -> ServerConfig {
     let mut cfg = default_config();
     let n = argc();
     let mut i = 1;
@@ -328,7 +328,7 @@ pub fn run_self_test(cfg: &ServerConfig) -> i64 {
     0
 }
 
-fn main() -> i64 {
+@env fn main() -> i64 {
     let mut cfg = parse_process_config();
     // Verify CLI flag parser on simulated flags when run without explicit --self-test
     if !cfg.self_test {

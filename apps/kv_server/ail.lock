@@ -5,5 +5,5 @@ lock_version = 1
 name = "kv_server"
 version = "0.1.0"
 path = "."
-sha256 = "035e5c68aec4aca4384f16345ee4d7c0fa02b4f7cb9057efde631781ef6b03b0"
+sha256 = "b6fc40fad76490f164f2f3d6f06b1d2f2942e53b7da0a3bfe4ec96d9650d8928"
 files = 3

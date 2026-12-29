@@ -1,0 +1,11 @@
+
+fn main() -> i64 {
+    let r1 = -5 % 3;
+    let r2 = -7 / 2;
+    let big = 9007199254740993 / 1;
+    assert_eq(r1, -2);
+    assert_eq(r2, -3);
+    assert_eq(big, 9007199254740993);
+    println("fold_ok");
+    return 0;
+}

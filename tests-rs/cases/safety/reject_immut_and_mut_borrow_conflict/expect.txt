@@ -1,0 +1,5 @@
+# Frozen from tests/test_safety_and_conformance.py::test_reject_immut_and_mut_borrow_conflict
+source=tests/test_safety_and_conformance.py::test_reject_immut_and_mut_borrow_conflict
+mode=check
+expect=error
+code=E0402

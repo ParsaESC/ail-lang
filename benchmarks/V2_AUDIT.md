@@ -1,5 +1,9 @@
 # AIL v2.0.0 Claims Audit (`benchmarks/V2_AUDIT.md`)
 
+> **Historical (pre-v2):** measurements/record from the Python-compiler
+> era; runners deleted in v2 Phase 2, task subjects kept as data.
+
+
 Every quantitative and capability claim made in AIL v2.0.0 (`RESULTS.md` and `AGENT_RESULTS.md`) was re-audited in v3.0.0 under strict non-strawman baselines, real backend execution, and apples-to-apples comparisons.
 
 | # | v2.0.0 Claim | Verification Method in v3.0.0 | Audit Verdict | v2.0.0 Value | v3.0.0 Measured Value & Explanation |

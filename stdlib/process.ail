@@ -2,5 +2,5 @@
 /// Runtime-backed process exit and shell command execution.
 /// Safety note: `run` invokes the system shell — never pass untrusted input.
 
-pub fn exit(code: i64) -> void { proc_exit(code); }
-pub fn run(cmd: str) -> i64 { return proc_run(cmd); }
+@proc pub fn exit(code: i64) -> void { proc_exit(code); }
+@proc pub fn run(cmd: str) -> i64 { return proc_run(cmd); }

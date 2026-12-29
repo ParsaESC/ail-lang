@@ -1,0 +1,6 @@
+# Frozen from tests/test_v33_ws2_language.py::test_monomorphized_generics_functions_and_structs
+source=tests/test_v33_ws2_language.py::test_monomorphized_generics_functions_and_structs
+mode=run
+expect=ok
+stdout_exact=42
+note=generated-C monomorphization symbol asserts not extracted; run behavior only

@@ -1,0 +1,5 @@
+# Frozen from tests/test_v42_hardening.py::test_capturing_closures_and_hof_strict_iso_c11
+source=tests/test_v42_hardening.py::test_capturing_closures_and_hof_strict_iso_c11
+mode=run
+expect=ok
+note=strict-C11 gcc check of generated C not extracted; run behavior only (exit 0 encodes in-source asserts)

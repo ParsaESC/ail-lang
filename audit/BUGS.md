@@ -1,5 +1,10 @@
 # AIL v3.3.0 — Fixed Bugs & Verification Ledger
 
+> **Historical (pre-v2):** this document describes the retired Python
+> compiler era. Python was deleted in v2 Phase 2; see GAPS.md and
+> PLAN_V2.md for current truth. Kept as record, not current claims.
+
+
 This ledger tracks bugs fixed across v3.2.0, v3.2.1, and v3.3.0, all covered by automated regression tests (`114 / 114` passing).
 
 ## v3.3.0 — Architecture & Soundness Upgrades (Verified in `tests/test_v33_ws1..5_*.py`)

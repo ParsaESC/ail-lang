@@ -1,0 +1,5 @@
+# Frozen from tests/test_v32_fixes.py::test_p0_2_constant_folding_exact_c11_div_mod
+source=tests/test_v32_fixes.py::test_p0_2_constant_folding_exact_c11_div_mod
+mode=run
+expect=ok
+stdout_contains=fold_ok

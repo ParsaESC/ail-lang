@@ -1,0 +1,7 @@
+# Frozen from tests/test_v44_stdlib.py::test_ws1_4_fstring_e0401_exact_line_col_span
+source=tests/test_v44_stdlib.py::test_ws1_4_fstring_e0401_exact_line_col_span
+mode=check
+expect=error
+code=E0401
+diag_line=4
+note=Python also asserted diagnostic col > 15; frozen as code + line 4

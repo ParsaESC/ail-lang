@@ -1,0 +1,4 @@
+# Frozen from tests/test_v331_fixes.py::test_diff_abs_and_fabs
+source=tests/test_v331_fixes.py::test_diff_abs_and_fabs
+mode=run
+expect=ok

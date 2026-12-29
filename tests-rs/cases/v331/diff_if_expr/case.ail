@@ -1,0 +1,14 @@
+
+@diff
+fn relu_quad(x: f64) -> f64 {
+    let y: f64 = if x > 0.0 { x * x + 2.0 * x } else { 0.5 * x };
+    return y;
+}
+
+fn main() -> i64 {
+    // x > 0: f'(x) = 2x + 2 -> at x=3.0 => 8.0
+    assert_near(relu_quad_grad(3.0), 8.0, 1e-12);
+    // x <= 0: f'(x) = 0.5 -> at x=-4.0 => 0.5
+    assert_near(relu_quad_grad(-4.0), 0.5, 1e-12);
+    return 0;
+}

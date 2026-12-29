@@ -1,0 +1,28 @@
+
+        struct Box<T> {
+            val: T,
+        }
+
+        impl<T> Box<T> {
+            fn get(&self) -> T {
+                return self.val;
+            }
+        }
+
+        fn pair<T>(a: T, b: T) -> (T, T) {
+            return (a, b);
+        }
+
+        fn main() -> i64 {
+            let pi = pair(10, 20);
+            let pf = pair(1.5, 2.5);
+            let bi = Box { val: 42 };
+            let bf = Box { val: 3.5 };
+            assert_eq(pi.0 + pi.1, 30);
+            assert_near(pf.0 + pf.1, 4.0, 1e-6);
+            assert_eq(bi.get(), 42);
+            assert_near(bf.get(), 3.5, 1e-6);
+            println(bi.get());
+            return 0;
+        }
+        

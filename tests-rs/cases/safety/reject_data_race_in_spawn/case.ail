@@ -1,0 +1,8 @@
+
+        fn main() {
+            let mut shared = 0;
+            spawn {
+                shared = shared + 1;
+            }
+        }
+        

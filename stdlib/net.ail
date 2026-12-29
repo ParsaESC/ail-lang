@@ -5,13 +5,13 @@ pub struct SocketAddrV4 { a: i64, b: i64, c: i64, d: i64, port: i64 }
 pub struct TcpListenerCfg { port: i64, backlog: i64, reuse_addr: bool, nodelay: bool }
 pub struct HttpResponseMeta { status_code: i64, content_length: i64, keep_alive: bool }
 
-pub fn tcp_listen(host: str, port: i64) -> i64 { return net_tcp_listen(host, port); }
-pub fn tcp_local_port(fd: i64) -> i64 { return net_tcp_local_port(fd); }
-pub fn tcp_accept(listener_fd: i64, timeout_ms: i64) -> i64 { return net_tcp_accept(listener_fd, timeout_ms); }
-pub fn tcp_connect(host: str, port: i64, timeout_ms: i64) -> i64 { return net_tcp_connect(host, port, timeout_ms); }
-pub fn tcp_send(fd: i64, data: str) -> i64 { return net_tcp_send(fd, data); }
-pub fn tcp_recv(fd: i64, max_bytes: i64, timeout_ms: i64) -> String { return net_tcp_recv(fd, max_bytes, timeout_ms); }
-pub fn tcp_close(fd: i64) -> void { net_tcp_close(fd); }
+@net pub fn tcp_listen(host: str, port: i64) -> i64 { return net_tcp_listen(host, port); }
+@net pub fn tcp_local_port(fd: i64) -> i64 { return net_tcp_local_port(fd); }
+@net pub fn tcp_accept(listener_fd: i64, timeout_ms: i64) -> i64 { return net_tcp_accept(listener_fd, timeout_ms); }
+@net pub fn tcp_connect(host: str, port: i64, timeout_ms: i64) -> i64 { return net_tcp_connect(host, port, timeout_ms); }
+@net pub fn tcp_send(fd: i64, data: str) -> i64 { return net_tcp_send(fd, data); }
+@net pub fn tcp_recv(fd: i64, max_bytes: i64, timeout_ms: i64) -> String { return net_tcp_recv(fd, max_bytes, timeout_ms); }
+@net pub fn tcp_close(fd: i64) -> void { net_tcp_close(fd); }
 
 pub fn http_health_body() -> str { return "ok"; }
 pub fn addr_v4_new(a: i64, b: i64, c: i64, d: i64, port: i64) -> SocketAddrV4 {

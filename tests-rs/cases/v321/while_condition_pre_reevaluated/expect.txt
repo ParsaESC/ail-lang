@@ -1,0 +1,6 @@
+# Frozen from tests/test_v321_fixes.py::test_1_while_condition_pre_reevaluated_each_iteration
+source=tests/test_v321_fixes.py::test_1_while_condition_pre_reevaluated_each_iteration
+mode=run
+expect=ok
+stdout_contains=while_pre_ok
+note=generated-C placement asserts + strict-C11 check not extracted; run behavior only

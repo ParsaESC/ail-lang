@@ -1,0 +1,23 @@
+
+        enum MaybeTensor {
+            Some(Tensor<f64, [2, 2]>),
+            None,
+        }
+
+        fn make_and_drop() {
+            let m = MaybeTensor::Some(tensor_ones(2, 2));
+            let _v = match m {
+                MaybeTensor::Some(t) => t.sum(),
+                MaybeTensor::None => 0.0,
+            };
+        }
+
+        fn main() -> i64 {
+            alloc_live_reset();
+            make_and_drop();
+            let live = alloc_live_count();
+            assert_eq(live, 0);
+            println(live);
+            return 0;
+        }
+        

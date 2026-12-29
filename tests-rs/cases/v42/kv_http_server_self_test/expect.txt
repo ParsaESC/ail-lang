@@ -1,0 +1,8 @@
+# Frozen from tests/test_v42_hardening.py::test_kv_http_server_self_test_and_cli_flags
+source=tests/test_v42_hardening.py::test_kv_http_server_self_test_and_cli_flags
+mode=run
+expect=ok
+file=tools/ail_kv/main.ail
+args=--self-test --host 127.0.0.1 --port 9090 --verbose
+stdout_contains=kv_http_server[127.0.0.1:9090]
+note=Python also parsed last stdout line as JSON {self_test:ok,host,port,checks:7}; frozen as exit-0 + banner contains

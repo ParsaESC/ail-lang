@@ -1,0 +1,46 @@
+// Phase 3 slice 1: collection iteration fixture (run, compare stdout).
+fn make() -> VecI64 {
+    let mut v = vec_i64_new();
+    v.push(5); v.push(6);
+    return v;
+}
+fn total(v: &VecI64) -> i64 {
+    let mut t = 0;
+    for x in v { t += x; }
+    return t;
+}
+fn main() {
+    let mut v = vec_i64_new();
+    v.push(10); v.push(20); v.push(30); v.push(40);
+    println(total(&v));
+    for (i, x) in v.enumerate() { println(f"{i}:{x}"); }
+    for x in v.skip(1).take(2) { println(x); }
+    let mut w = vec_str_new();
+    w.push("a"); w.push("b"); w.push("c");
+    for (n, s) in v.zip(w) { println(f"{n}={s}"); }
+    for s in w { println(s); }
+    let mut f = vec_f64_new();
+    f.push(1.5); f.push(2.5);
+    for y in f { println(y); }
+    for ch in "héllo" { println(ch); }
+    let owned = string_new("aéß");
+    for (i, ch) in owned.enumerate() { println(f"{i}{ch}"); }
+    for (i, ch) in "aébc".skip(1).take(2).enumerate() { println(f"{i}{ch}"); }
+    let mut m = map_i64_new();
+    m.set("x", 7); m.set("yy", 8);
+    let mut tot = 0;
+    let mut key_bytes = 0;
+    for (k, val) in m { key_bytes += str_len(k); tot += val; }
+    println(tot);
+    println(key_bytes);
+    for x in v {
+        if x == 20 { continue; }
+        if x == 40 { break; }
+        println(x);
+    }
+    let mut grid = 0;
+    for a in v.take(2) { for b in v.take(2) { grid += a * b; } }
+    println(grid);
+    for x in make() { println(x); }
+    println(v.len());
+}

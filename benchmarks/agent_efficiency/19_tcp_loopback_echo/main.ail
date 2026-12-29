@@ -1,4 +1,4 @@
-fn main() {
+@net fn main() {
     let srv = net_tcp_listen("127.0.0.1", 0);
     let port = net_tcp_local_port(srv);
     let cli = net_tcp_connect("127.0.0.1", port, 2000);

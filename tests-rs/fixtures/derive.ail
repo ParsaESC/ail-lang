@@ -1,0 +1,26 @@
+// @derive fixture (v2 Phase 2): Debug/Clone/Eq/Serialize on a struct
+// with owned String + VecI64 fields. Clone must be deep (independent),
+// Eq must compare owned contents, Serialize must match the Python shape.
+@derive(Debug, Clone, Eq, Serialize)
+pub struct Profile {
+    name: String,
+    scores: VecI64,
+    age: i64,
+}
+
+fn main() -> i64 {
+    let mut p = Profile { name: string_new("ada"), scores: vec_i64_new(), age: 36 };
+    p.scores.push(10);
+    p.scores.push(20);
+    let mut q = p.clone();
+    assert(p.eq(q.clone()), "clone should equal original");
+    q.scores.push(30);
+    q.name.push_str(" lovelace");
+    assert_eq(p.scores.len(), 2);
+    assert(p.name.eq("ada"), "original name must be unchanged by clone mutation");
+    assert(!p.eq(q), "mutated clone must not equal original");
+    p.debug_print();
+    println(p.schema_json());
+    assert(p.schema_json() == "{\"struct\":\"Profile\",\"fields\":\"name,scores,age\"}", "schema_json shape");
+    return 0;
+}

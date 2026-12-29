@@ -1,0 +1,5 @@
+# Frozen from tests/test_safety_and_conformance.py::test_reject_wrong_arity
+source=tests/test_safety_and_conformance.py::test_reject_wrong_arity
+mode=check
+expect=error
+code=E0203

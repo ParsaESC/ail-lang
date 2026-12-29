@@ -1,0 +1,53 @@
+
+        enum Result<T, E> {
+            Ok(T),
+            Err(E),
+        }
+
+        enum Option<T> {
+            Some(T),
+            None,
+        }
+
+        fn safe_div(a: i64, b: i64) -> Result<i64, i64> {
+            if b == 0 {
+                return Result::Err(-1);
+            }
+            return Result::Ok(a / b);
+        }
+
+        fn compute(a: i64, b: i64) -> Result<i64, i64> {
+            let q = safe_div(a, b)?;
+            return Result::Ok(q + 10);
+        }
+
+        fn find_pos(x: i64) -> Option<i64> {
+            if x > 0 {
+                return Option::Some(x * 2);
+            }
+            return Option::None;
+        }
+
+        fn chain_opt(x: i64) -> Option<i64> {
+            let v = find_pos(x)?;
+            return Option::Some(v + 1);
+        }
+
+        fn main() -> i64 {
+            let r1 = compute(20, 4);
+            let r2 = compute(20, 0);
+            let v1 = match r1 { Result::Ok(v) => v, Result::Err(e) => e };
+            let v2 = match r2 { Result::Ok(v) => v, Result::Err(e) => e };
+            assert_eq(v1, 15);
+            assert_eq(v2, -1);
+
+            let o1 = chain_opt(5);
+            let o2 = chain_opt(-3);
+            let ov1 = match o1 { Option::Some(v) => v, Option::None => 0 };
+            let ov2 = match o2 { Option::Some(v) => v, Option::None => 0 };
+            assert_eq(ov1, 11);
+            assert_eq(ov2, 0);
+            println(v1 + ov1);
+            return 0;
+        }
+        

@@ -1,0 +1,2 @@
+struct Pt { x: i64, y: i64 }
+fn f(p: Pt) -> i64 { return p.z; }

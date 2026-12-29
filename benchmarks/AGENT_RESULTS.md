@@ -1,5 +1,9 @@
 # AIL v3.1.0 Non-Tautological Agent Methodology (`audit/AGENT_METHODOLOGY.md`)
 
+> **Historical (pre-v2):** measurements/record from the Python-compiler
+> era; runners deleted in v2 Phase 2, task subjects kept as data.
+
+
 ## What Was Wrong in v3.0.0
 The v3.0.0 agent benchmark scored other compilers against AIL's own JSON diagnostic schema, creating a tautological 100% vs 0% comparison.
 

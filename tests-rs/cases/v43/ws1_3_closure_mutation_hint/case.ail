@@ -1,0 +1,9 @@
+
+fn main() -> i64 {
+    let mut x = 1;
+    let f = |a: i64| -> i64 {
+        x = x + a;
+        x
+    };
+    0
+}

@@ -1,11 +1,14 @@
 /// AIL Standard Library — std::interop (v3.1.0)
-/// C ABI descriptors, Python/NumPy bridge, ONNX tensor handles, and WASM memory views.
+/// C ABI descriptors, ONNX tensor handles, and memory-view helpers.
+/// NOTE: numpy_eval is optional runtime interop: it shells out to a
+/// user-installed python3+NumPy at run time (never needed to build,
+/// test, or run AIL itself) and must never receive untrusted input.
 
 pub struct FfiSymbol { abi_id: i64, arg_count: i64, returns_ptr: bool }
 pub struct CBufferView { ptr_addr: i64, len_bytes: i64, elem_size: i64 }
 pub struct OnnxTensorDesc { rank: i64, elem_type: i64, total_elems: i64 }
 
-pub fn numpy_eval(expr: str) -> f64 { return py_eval_f64(expr); }
+@proc pub fn numpy_eval(expr: str) -> f64 { return py_eval_f64(expr); }
 pub fn ffi_cdecl(args: i64, ret_ptr: bool) -> FfiSymbol { return FfiSymbol { abi_id: 1, arg_count: args, returns_ptr: ret_ptr }; }
 pub fn ffi_stdcall(args: i64, ret_ptr: bool) -> FfiSymbol { return FfiSymbol { abi_id: 2, arg_count: args, returns_ptr: ret_ptr }; }
 pub fn ffi_is_stdcall(sym: &FfiSymbol) -> bool { return sym.abi_id == 2; }

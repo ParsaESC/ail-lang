@@ -1,0 +1,5 @@
+# Frozen from tests/test_v32_fixes.py::test_p2_3_module_visibility_and_duplicate_collision
+source=tests/test_v32_fixes.py::test_p2_3_module_visibility_and_duplicate_collision
+mode=check
+expect=error
+code=E0202

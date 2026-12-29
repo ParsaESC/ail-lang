@@ -7,12 +7,21 @@ use ailc_hir::Sha256;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DepSource {
+    Path,
+    Git { url: String, rev: String },
+    Registry { package: String, index: String },
+}
 
 #[derive(Debug, Clone)]
 pub struct DepSpec {
     pub name: String,
     pub path: String,
     pub version: String,
+    pub source: DepSource,
 }
 
 #[derive(Debug, Clone)]
@@ -22,6 +31,7 @@ pub struct Manifest {
     pub edition: String,
     pub entry: String,
     pub release: bool,
+    pub registry_index: Option<String>,
     pub dependencies: BTreeMap<String, DepSpec>,
 }
 
@@ -30,8 +40,18 @@ pub struct LockEntry {
     pub name: String,
     pub version: String,
     pub path: String,
+    pub source: String,
     pub sha256: String,
     pub files: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct PublishReport {
+    pub name: String,
+    pub version: String,
+    pub tarball: PathBuf,
+    pub sha256: String,
+    pub files: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -316,6 +336,7 @@ pub fn parse_manifest_str(content: &str) -> Result<Manifest, (usize, String)> {
     let mut edition = "2024".to_string();
     let mut entry = "src/main.ail".to_string();
     let mut release = false;
+    let mut registry_index: Option<String> = None;
     let mut dependencies: BTreeMap<String, DepSpec> = BTreeMap::new();
     let mut seen_keys: HashSet<String> = HashSet::new();
 
@@ -330,11 +351,11 @@ pub fn parse_manifest_str(content: &str) -> Result<Manifest, (usize, String)> {
                 return Err((line_no, format!("malformed section header '{}'", line)));
             }
             let sec = line[1..line.len() - 1].trim();
-            if sec != "package" && sec != "dependencies" && sec != "build" {
+            if sec != "package" && sec != "dependencies" && sec != "build" && sec != "registry" {
                 return Err((
                     line_no,
                     format!(
-                        "unknown section '[{}]': expected [package], [dependencies], or [build]",
+                        "unknown section '[{}]': expected [package], [dependencies], [build], or [registry]",
                         sec
                     ),
                 ));
@@ -392,30 +413,105 @@ pub fn parse_manifest_str(content: &str) -> Result<Manifest, (usize, String)> {
                     ))
                 }
             },
+            "registry" => match key {
+                "index" => registry_index = Some(parse_toml_string(val, line_no)?),
+                _ => {
+                    return Err((
+                        line_no,
+                        format!("unknown key '{}' in [registry]", key),
+                    ))
+                }
+            },
             "dependencies" => {
-                let tbl = parse_inline_table(val, line_no)?;
-                let dep_path = tbl
-                    .get("path")
-                    .cloned()
-                    .ok_or_else(|| (line_no, format!("dependency '{}' requires a 'path' field", key)))?;
-                let dep_ver = tbl
-                    .get("version")
-                    .cloned()
-                    .unwrap_or_else(|| "0.1.0".to_string());
+                // Shorthand: dep = "1.2.3" means registry package of same name.
+                let tbl = if val.starts_with('"') {
+                    let mut m = BTreeMap::new();
+                    m.insert("version".to_string(), parse_toml_string(val, line_no)?);
+                    m.insert("registry".to_string(), key.to_string());
+                    m
+                } else {
+                    parse_inline_table(val, line_no)?
+                };
                 for tk in tbl.keys() {
-                    if tk != "path" && tk != "version" {
+                    if !matches!(
+                        tk.as_str(),
+                        "path" | "version" | "git" | "rev" | "tag" | "registry" | "index"
+                    ) {
                         return Err((
                             line_no,
                             format!("unknown dependency field '{}' for '{}'", tk, key),
                         ));
                     }
                 }
+                let dep_ver = tbl
+                    .get("version")
+                    .cloned()
+                    .unwrap_or_else(|| "0.1.0".to_string());
+                let kinds = ["path", "git", "registry"]
+                    .iter()
+                    .filter(|k| tbl.contains_key(**k))
+                    .count();
+                if kinds != 1 {
+                    return Err((
+                        line_no,
+                        format!(
+                            "dependency '{}' needs exactly one of 'path', 'git', or 'registry'",
+                            key
+                        ),
+                    ));
+                }
+                let (dep_path, source) = if let Some(p) = tbl.get("path") {
+                    (p.clone(), DepSource::Path)
+                } else if let Some(url) = tbl.get("git") {
+                    let rev = match (tbl.get("rev"), tbl.get("tag")) {
+                        (Some(r), None) | (None, Some(r)) => r.clone(),
+                        _ => {
+                            return Err((
+                                line_no,
+                                format!(
+                                    "git dependency '{}' requires exactly one of 'rev' or 'tag'",
+                                    key
+                                ),
+                            ))
+                        }
+                    };
+                    (
+                        String::new(),
+                        DepSource::Git {
+                            url: url.clone(),
+                            rev,
+                        },
+                    )
+                } else {
+                    let reg = tbl.get("registry").unwrap().clone();
+                    // registry = "name" + index from dep or [registry];
+                    // registry = "<url-or-path>" is the index itself.
+                    let looks_like_index = reg.contains("://")
+                        || reg.contains('/')
+                        || reg.contains('\\')
+                        || reg.ends_with(".json");
+                    let (package, index) = if looks_like_index {
+                        (key.to_string(), Some(reg))
+                    } else {
+                        (reg, tbl.get("index").cloned())
+                    };
+                    // Index may come from [registry] section parsed later;
+                    // resolved after the whole manifest is read.
+                    (
+                        String::new(),
+                        DepSource::Registry {
+                            package,
+                            index: index.unwrap_or_default(),
+                        },
+                    )
+                };
                 dependencies.insert(
                     key.to_string(),
                     DepSpec {
                         name: key.to_string(),
                         path: dep_path,
                         version: dep_ver,
+                        source,
                     },
                 );
             }
@@ -436,13 +532,40 @@ pub fn parse_manifest_str(content: &str) -> Result<Manifest, (usize, String)> {
     {
         return Err((1, format!("unsafe 'build.entry' path '{}': must stay inside project directory", entry)));
     }
-    for (dep_k, dep_v) in &dependencies {
-        if dep_v.path.contains('\0') || Path::new(&dep_v.path).is_absolute() {
-            return Err((1, format!("unsafe dependency '{}' path '{}': absolute or NUL path rejected", dep_k, dep_v.path)));
-        }
-        let parent_hops = dep_v.path.split(|c| c == '/' || c == '\\').filter(|&seg| seg == "..").count();
-        if parent_hops > 1 {
-            return Err((1, format!("unsafe dependency '{}' path '{}': multi-level '..' traversal rejected", dep_k, dep_v.path)));
+    for (dep_k, dep_v) in dependencies.iter_mut() {
+        match &mut dep_v.source {
+            DepSource::Path => {
+                if dep_v.path.contains('\0') || Path::new(&dep_v.path).is_absolute() {
+                    return Err((1, format!("unsafe dependency '{}' path '{}': absolute or NUL path rejected", dep_k, dep_v.path)));
+                }
+                let parent_hops = dep_v.path.split(|c| c == '/' || c == '\\').filter(|&seg| seg == "..").count();
+                if parent_hops > 1 {
+                    return Err((1, format!("unsafe dependency '{}' path '{}': multi-level '..' traversal rejected", dep_k, dep_v.path)));
+                }
+            }
+            DepSource::Git { url, rev } => {
+                if url.is_empty() || url.starts_with('-') || url.contains('\0') || rev.is_empty() || rev.starts_with('-') || rev.contains('\0') {
+                    return Err((1, format!("unsafe git dependency '{}': url/rev must be non-empty and not start with '-'", dep_k)));
+                }
+            }
+            DepSource::Registry { package, index } => {
+                if index.is_empty() {
+                    match &registry_index {
+                        Some(idx) => *index = idx.clone(),
+                        None => {
+                            return Err((1, format!(
+                                "registry dependency '{}' needs an index: set [registry] index or dep 'index' field",
+                                dep_k
+                            )))
+                        }
+                    }
+                }
+                if package.is_empty()
+                    || !package.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                {
+                    return Err((1, format!("invalid registry package name '{}'", package)));
+                }
+            }
         }
     }
 
@@ -452,6 +575,7 @@ pub fn parse_manifest_str(content: &str) -> Result<Manifest, (usize, String)> {
         edition,
         entry,
         release,
+        registry_index,
         dependencies,
     })
 }
@@ -524,6 +648,467 @@ fn hash_package_dir(pkg_dir: &Path) -> Result<(String, usize), String> {
     Ok((hasher.finish_hex(), rel_files.len()))
 }
 
+// ── Remote sources: git + static registry index ─────────────────────────
+
+fn cache_root() -> PathBuf {
+    if let Ok(d) = std::env::var("AIL_CACHE_DIR") {
+        if !d.is_empty() {
+            return PathBuf::from(d);
+        }
+    }
+    if let Ok(d) = std::env::var("XDG_CACHE_HOME") {
+        if !d.is_empty() {
+            return PathBuf::from(d).join("ail");
+        }
+    }
+    if let Ok(d) = std::env::var("LOCALAPPDATA") {
+        if !d.is_empty() {
+            return PathBuf::from(d).join("ail").join("cache");
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".cache").join("ail")
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    h.finish_hex()
+}
+
+fn run_cmd(prog: &str, args: &[&str], what: &str) -> Result<String, String> {
+    let out = Command::new(prog)
+        .args(args)
+        .output()
+        .map_err(|e| format!("{}: failed to run '{}' (is it installed?): {}", what, prog, e))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{}: '{} {}' failed: {}",
+            what,
+            prog,
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Resolve a git dependency into the cache. Returns (dir, lock source).
+/// The checked-out tree is exported with `git archive`, so the cache copy
+/// has no `.git` and content hashing covers exactly the locked tree.
+fn fetch_git_dep(url: &str, rev: &str) -> Result<(PathBuf, String), String> {
+    let key = &sha256_hex(url.as_bytes())[..16];
+    let root = cache_root().join("git");
+    let repo = root.join(format!("{}.git", key));
+    fs::create_dir_all(&root).map_err(|e| format!("failed to create {}: {}", root.display(), e))?;
+    if !repo.is_dir() {
+        run_cmd(
+            "git",
+            &["clone", "--bare", "--quiet", url, &repo.to_string_lossy()],
+            "git dependency clone",
+        )?;
+    }
+    let repo_s = repo.to_string_lossy().to_string();
+    let resolve = |repo_s: &str| -> Result<String, String> {
+        run_cmd(
+            "git",
+            &["-C", repo_s, "rev-parse", &format!("{}^{{commit}}", rev)],
+            "git dependency rev resolve",
+        )
+    };
+    let commit = match resolve(&repo_s) {
+        Ok(c) => c,
+        Err(_) => {
+            // Unknown rev locally: fetch once, then resolve or fail loudly.
+            run_cmd(
+                "git",
+                &["-C", &repo_s, "fetch", "--quiet", "--tags", "origin"],
+                "git dependency fetch",
+            )?;
+            resolve(&repo_s).map_err(|e| format!("git dependency rev '{}' not found in {}: {}", rev, url, e))?
+        }
+    };
+    let tree = run_cmd(
+        "git",
+        &["-C", &repo_s, "rev-parse", &format!("{}^{{tree}}", commit)],
+        "git dependency tree hash",
+    )?;
+    let dest = root.join(format!("{}-{}", key, &commit[..12.min(commit.len())]));
+    if !dest.is_dir() {
+        let tmp = root.join(format!(".tmp-{}-{}", key, std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp)
+            .map_err(|e| format!("failed to create {}: {}", tmp.display(), e))?;
+        let archive = Command::new("git")
+            .args(["-C", &repo_s, "archive", &commit])
+            .output()
+            .map_err(|e| format!("git archive failed to run: {}", e))?;
+        if !archive.status.success() {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(format!(
+                "git archive {} failed: {}",
+                commit,
+                String::from_utf8_lossy(&archive.stderr).trim()
+            ));
+        }
+        let tar_path = root.join(format!(".tmp-{}-{}.tar", key, std::process::id()));
+        fs::write(&tar_path, &archive.stdout)
+            .map_err(|e| format!("failed to write {}: {}", tar_path.display(), e))?;
+        let untar = run_cmd(
+            "tar",
+            &["-xf", &tar_path.to_string_lossy(), "-C", &tmp.to_string_lossy()],
+            "git dependency unpack",
+        );
+        let _ = fs::remove_file(&tar_path);
+        if let Err(e) = untar {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(e);
+        }
+        if fs::rename(&tmp, &dest).is_err() {
+            // Another process won the race; keep theirs.
+            let _ = fs::remove_dir_all(&tmp);
+        }
+    }
+    Ok((
+        dest,
+        format!("git+{}#{} tree:{}", url, commit, tree),
+    ))
+}
+
+fn fetch_bytes(location: &str, what: &str) -> Result<Vec<u8>, String> {
+    if location.starts_with("https://") || location.starts_with("http://") {
+        let out = Command::new("curl")
+            .args(["-fsSL", "--max-time", "60", location])
+            .output()
+            .map_err(|e| {
+                format!(
+                    "{}: failed to run 'curl' (required for http(s) registry): {}",
+                    what, e
+                )
+            })?;
+        if !out.status.success() {
+            return Err(format!(
+                "{}: curl {} failed: {}",
+                what,
+                location,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(out.stdout)
+    } else {
+        let p = location.strip_prefix("file://").unwrap_or(location);
+        let path = if Path::new(p).is_dir() {
+            Path::new(p).join("index.json")
+        } else {
+            PathBuf::from(p)
+        };
+        fs::read(&path).map_err(|e| format!("{}: failed to read {}: {}", what, path.display(), e))
+    }
+}
+
+/// Minimal JSON string-field extractor for the registry index. The index is
+/// a flat, documented shape; this avoids a general JSON parser in ailc-pkg.
+fn json_str_field<'a>(text: &'a str, key: &str) -> Option<String> {
+    let pat = format!("\"{}\"", key);
+    let mut search = text;
+    loop {
+        let i = search.find(&pat)?;
+        let rest = search[i + pat.len()..].trim_start();
+        if let Some(rest) = rest.strip_prefix(':') {
+            let rest = rest.trim_start();
+            if let Some(rest) = rest.strip_prefix('"') {
+                let mut out = String::new();
+                let mut chars = rest.chars();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\\' => match chars.next() {
+                            Some('n') => out.push('\n'),
+                            Some('t') => out.push('\t'),
+                            Some(other) => out.push(other),
+                            None => return None,
+                        },
+                        '"' => return Some(out),
+                        _ => out.push(c),
+                    }
+                }
+                return None;
+            }
+        }
+        search = &search[i + pat.len()..];
+    }
+}
+
+/// Slice of index JSON covering one package+version entry:
+/// "name": { "versions": { "1.0.0": { ... } } }
+fn index_entry<'a>(index: &'a str, package: &str, version: &str) -> Option<&'a str> {
+    let pkg_pat = format!("\"{}\"", package);
+    let pi = index.find(&pkg_pat)?;
+    let after_pkg = &index[pi + pkg_pat.len()..];
+    let ver_pat = format!("\"{}\"", version);
+    let vi = after_pkg.find(&ver_pat)?;
+    let after_ver = &after_pkg[vi + ver_pat.len()..];
+    let open = after_ver.find('{')?;
+    let mut depth = 0i32;
+    for (i, c) in after_ver[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&after_ver[open..open + i + 1]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn resolve_relative(index: &str, rel: &str) -> String {
+    if rel.contains("://") || Path::new(rel).is_absolute() {
+        return rel.to_string();
+    }
+    let base = index.strip_suffix('/').unwrap_or(index);
+    if base.ends_with(".json") {
+        match base.rfind('/') {
+            Some(pos) => format!("{}/{}", &base[..pos], rel),
+            None => rel.to_string(),
+        }
+    } else {
+        // Index given as a directory (local) or base URL.
+        format!("{}/{}", base, rel)
+    }
+}
+
+/// Reject absolute paths, `..` traversal, and link entries before unpacking.
+fn validate_tarball_entries(tarball: &Path) -> Result<Vec<String>, String> {
+    let listing = run_cmd(
+        "tar",
+        &["-tzf", &tarball.to_string_lossy()],
+        "registry tarball list",
+    )?;
+    let verbose = run_cmd(
+        "tar",
+        &["-tvzf", &tarball.to_string_lossy()],
+        "registry tarball list",
+    )?;
+    for line in verbose.lines() {
+        let kind = line.chars().next().unwrap_or('-');
+        if kind == 'l' || kind == 'h' {
+            return Err(format!(
+                "registry tarball {} contains a link entry, refusing to unpack: {}",
+                tarball.display(),
+                line
+            ));
+        }
+    }
+    let mut names = Vec::new();
+    for name in listing.lines() {
+        let n = name.trim();
+        if n.is_empty() {
+            continue;
+        }
+        if n.starts_with('/') || n.starts_with('\\') || n.split('/').any(|seg| seg == "..") {
+            return Err(format!(
+                "registry tarball {} contains unsafe path '{}', refusing to unpack",
+                tarball.display(),
+                n
+            ));
+        }
+        names.push(n.to_string());
+    }
+    Ok(names)
+}
+
+fn fetch_registry_dep(
+    package: &str,
+    version: &str,
+    index: &str,
+) -> Result<(PathBuf, String), String> {
+    let index_bytes = fetch_bytes(index, "registry index")?;
+    let index_text = String::from_utf8_lossy(&index_bytes).to_string();
+    let entry = index_entry(&index_text, package, version).ok_or_else(|| {
+        format!(
+            "registry index {} has no package '{}' version '{}'",
+            index, package, version
+        )
+    })?;
+    let tarball_rel = json_str_field(entry, "tarball")
+        .ok_or_else(|| format!("registry entry {}@{} missing 'tarball'", package, version))?;
+    let expected_sha = json_str_field(entry, "sha256")
+        .ok_or_else(|| format!("registry entry {}@{} missing 'sha256'", package, version))?;
+    let tarball_loc = resolve_relative(index, &tarball_rel);
+    let bytes = fetch_bytes(&tarball_loc, "registry tarball")?;
+    let actual_sha = sha256_hex(&bytes);
+    if actual_sha != expected_sha.to_lowercase() {
+        return Err(format!(
+            "registry tarball sha256 mismatch for {}@{}: index says {}, downloaded {} (refusing to unpack)",
+            package, version, expected_sha, actual_sha
+        ));
+    }
+    let root = cache_root().join("registry");
+    fs::create_dir_all(&root).map_err(|e| format!("failed to create {}: {}", root.display(), e))?;
+    let dest = root.join(format!("{}-{}-{}", package, version, &actual_sha[..12]));
+    let marker = dest.join(".ail-tarball-sha256");
+    let cached_ok = fs::read_to_string(&marker)
+        .map(|s| s.trim() == actual_sha)
+        .unwrap_or(false);
+    if !cached_ok {
+        let tmp_tar = root.join(format!(".tmp-{}-{}.tar.gz", package, std::process::id()));
+        fs::write(&tmp_tar, &bytes)
+            .map_err(|e| format!("failed to write {}: {}", tmp_tar.display(), e))?;
+        let validated = validate_tarball_entries(&tmp_tar);
+        if let Err(e) = validated {
+            let _ = fs::remove_file(&tmp_tar);
+            return Err(e);
+        }
+        let tmp_dir = root.join(format!(".tmp-{}-{}-dir", package, std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir)
+            .map_err(|e| format!("failed to create {}: {}", tmp_dir.display(), e))?;
+        let untar = run_cmd(
+            "tar",
+            &[
+                "-xzf",
+                &tmp_tar.to_string_lossy(),
+                "-C",
+                &tmp_dir.to_string_lossy(),
+            ],
+            "registry tarball unpack",
+        );
+        let _ = fs::remove_file(&tmp_tar);
+        if let Err(e) = untar {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(e);
+        }
+        // Flatten a single top-level directory (name-version/) if present.
+        let mut inner = tmp_dir.clone();
+        if !tmp_dir.join("ail.toml").is_file() {
+            if let Ok(rd) = fs::read_dir(&tmp_dir) {
+                let dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+                if dirs.len() == 1 && dirs[0].join("ail.toml").is_file() {
+                    inner = dirs[0].clone();
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&dest);
+        fs::create_dir_all(&dest)
+            .map_err(|e| format!("failed to create {}: {}", dest.display(), e))?;
+        copy_dir_recursive(&inner, &dest)?;
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::write(&marker, format!("{}\n", actual_sha))
+            .map_err(|e| format!("failed to write {}: {}", marker.display(), e))?;
+    }
+    Ok((
+        dest,
+        format!(
+            "registry+{}#{}@{} sha256:{}",
+            index, package, version, actual_sha
+        ),
+    ))
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    for entry in fs::read_dir(src)
+        .map_err(|e| format!("failed to read {}: {}", src.display(), e))?
+        .flatten()
+    {
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            fs::create_dir_all(&to)
+                .map_err(|e| format!("failed to create {}: {}", to.display(), e))?;
+            copy_dir_recursive(&from, &to)?;
+        } else if from.is_file() {
+            fs::copy(&from, &to)
+                .map_err(|e| format!("failed to copy {}: {}", from.display(), e))?;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_dep_dir(base_dir: &Path, dep: &DepSpec) -> Result<(PathBuf, String), String> {
+    match &dep.source {
+        DepSource::Path => Ok((base_dir.join(&dep.path), String::new())),
+        DepSource::Git { url, rev } => fetch_git_dep(url, rev),
+        DepSource::Registry { package, index } => {
+            fetch_registry_dep(package, &dep.version, index)
+        }
+    }
+}
+
+/// `ailc-rs publish --dry-run`: validate manifest, build the release
+/// tarball locally, report its sha256. No server exists to upload to.
+pub fn publish_dry_run(project_dir: &Path) -> Result<PublishReport, String> {
+    let manifest_path = project_dir.join("ail.toml");
+    let manifest = parse_manifest(&manifest_path)
+        .map_err(|(l, m)| format!("{}:{}: {}", manifest_path.display(), l, m))?;
+    let canon = fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+    let mut files = Vec::new();
+    collect_pkg_files(&canon, &canon, &mut files)?;
+    let readme = canon.join("README.md");
+    if readme.is_file() {
+        files.push(readme);
+    }
+    let mut rel: Vec<String> = files
+        .iter()
+        .map(|p| {
+            p.strip_prefix(&canon)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    rel.sort();
+    rel.dedup();
+    if !rel.iter().any(|f| f == "ail.toml") {
+        return Err("publish: ail.toml missing from package files".to_string());
+    }
+    let target = canon.join("target");
+    fs::create_dir_all(&target)
+        .map_err(|e| format!("failed to create {}: {}", target.display(), e))?;
+    let tarball = target.join(format!("{}-{}.tar.gz", manifest.name, manifest.version));
+    let prefix = format!("{}-{}/", manifest.name, manifest.version);
+    let mut args: Vec<String> = vec![
+        "--sort=name".into(),
+        "--owner=0".into(),
+        "--group=0".into(),
+        "--numeric-owner".into(),
+        "--mtime=@0".into(),
+        "-czf".into(),
+        tarball.to_string_lossy().to_string(),
+        "-C".into(),
+        canon.to_string_lossy().to_string(),
+        format!("--transform=s,^,{},", prefix),
+    ];
+    args.extend(rel.iter().cloned());
+    let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    if run_cmd("tar", &arg_refs, "publish tarball").is_err() {
+        // Non-GNU tar (macOS bsdtar): retry without GNU-only flags.
+        let mut args2: Vec<String> = vec![
+            "-czf".into(),
+            tarball.to_string_lossy().to_string(),
+            "-C".into(),
+            canon.to_string_lossy().to_string(),
+            "-s".into(),
+            format!(",^,{},", prefix),
+        ];
+        args2.extend(rel.iter().cloned());
+        let arg_refs2: Vec<&str> = args2.iter().map(|s| s.as_str()).collect();
+        run_cmd("tar", &arg_refs2, "publish tarball")?;
+    }
+    validate_tarball_entries(&tarball)?;
+    let bytes = fs::read(&tarball)
+        .map_err(|e| format!("failed to read {}: {}", tarball.display(), e))?;
+    Ok(PublishReport {
+        name: manifest.name,
+        version: manifest.version,
+        tarball,
+        sha256: sha256_hex(&bytes),
+        files: rel,
+    })
+}
+
 fn collect_transitive_deps(
     base_dir: &Path,
     manifest: &Manifest,
@@ -532,7 +1117,8 @@ fn collect_transitive_deps(
     search_paths: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     for (dep_name, dep) in &manifest.dependencies {
-        let dep_dir = base_dir.join(&dep.path);
+        let (dep_dir, dep_source) = resolve_dep_dir(base_dir, dep)
+            .map_err(|e| format!("dependency '{}': {}", dep_name, e))?;
         if !dep_dir.is_dir() {
             return Err(format!(
                 "dependency '{}' path not found: {}",
@@ -569,7 +1155,12 @@ fn collect_transitive_deps(
             LockEntry {
                 name: dep_name.clone(),
                 version: eff_version,
-                path: dep.path.replace('\\', "/"),
+                path: if dep_source.is_empty() {
+                    dep.path.replace('\\', "/")
+                } else {
+                    canon.to_string_lossy().replace('\\', "/")
+                },
+                source: dep_source,
                 sha256,
                 files,
             },
@@ -606,6 +1197,7 @@ pub fn compute_lockfile(project_dir: &Path) -> Result<(Lockfile, Vec<PathBuf>), 
             name: manifest.name.clone(),
             version: manifest.version.clone(),
             path: ".".to_string(),
+            source: String::new(),
             sha256: root_sha,
             files: root_files,
         },
@@ -637,6 +1229,9 @@ pub fn render_lockfile(lock: &Lockfile) -> String {
         out.push_str(&format!("name = \"{}\"\n", pkg.name));
         out.push_str(&format!("version = \"{}\"\n", pkg.version));
         out.push_str(&format!("path = \"{}\"\n", pkg.path));
+        if !pkg.source.is_empty() {
+            out.push_str(&format!("source = \"{}\"\n", pkg.source));
+        }
         out.push_str(&format!("sha256 = \"{}\"\n", pkg.sha256));
         out.push_str(&format!("files = {}\n", pkg.files));
     }
@@ -646,7 +1241,7 @@ pub fn render_lockfile(lock: &Lockfile) -> String {
 pub fn parse_lockfile_str(content: &str) -> Result<Lockfile, String> {
     let mut lock_version = 1u32;
     let mut packages: Vec<LockEntry> = Vec::new();
-    let mut cur: Option<(String, String, String, String, usize)> = None;
+    let mut cur: Option<(String, String, String, String, String, usize)> = None;
 
     for (idx, raw) in content.lines().enumerate() {
         let line_no = idx + 1;
@@ -655,16 +1250,18 @@ pub fn parse_lockfile_str(content: &str) -> Result<Lockfile, String> {
             continue;
         }
         if line == "[[package]]" {
-            if let Some((name, version, path, sha256, files)) = cur.take() {
+            if let Some((name, version, path, source, sha256, files)) = cur.take() {
                 packages.push(LockEntry {
                     name,
                     version,
                     path,
+                    source,
                     sha256,
                     files,
                 });
             }
             cur = Some((
+                String::new(),
                 String::new(),
                 String::new(),
                 String::new(),
@@ -683,9 +1280,10 @@ pub fn parse_lockfile_str(content: &str) -> Result<Lockfile, String> {
                 "name" => c.0 = parse_toml_string(val, line_no).map_err(|(_, m)| m)?,
                 "version" => c.1 = parse_toml_string(val, line_no).map_err(|(_, m)| m)?,
                 "path" => c.2 = parse_toml_string(val, line_no).map_err(|(_, m)| m)?,
-                "sha256" => c.3 = parse_toml_string(val, line_no).map_err(|(_, m)| m)?,
+                "source" => c.3 = parse_toml_string(val, line_no).map_err(|(_, m)| m)?,
+                "sha256" => c.4 = parse_toml_string(val, line_no).map_err(|(_, m)| m)?,
                 "files" => {
-                    c.4 = val
+                    c.5 = val
                         .parse::<usize>()
                         .map_err(|_| format!("ail.lock:{}: invalid files count", line_no))?
                 }
@@ -697,11 +1295,12 @@ pub fn parse_lockfile_str(content: &str) -> Result<Lockfile, String> {
                 .map_err(|_| format!("ail.lock:{}: invalid lock_version", line_no))?;
         }
     }
-    if let Some((name, version, path, sha256, files)) = cur.take() {
+    if let Some((name, version, path, source, sha256, files)) = cur.take() {
         packages.push(LockEntry {
             name,
             version,
             path,
+            source,
             sha256,
             files,
         });
@@ -743,7 +1342,7 @@ pub fn verify_lockfile(project_dir: &Path) -> Result<(Lockfile, Vec<PathBuf>), S
     }
 
     for (a, b) in existing.packages.iter().zip(computed.packages.iter()) {
-        if a.name != b.name || a.version != b.version || a.sha256 != b.sha256 || a.files != b.files
+        if a.name != b.name || a.version != b.version || a.source != b.source || a.sha256 != b.sha256 || a.files != b.files
         {
             return Err(format!(
                 "ail.lock verification failed for package '{}': expected sha256={} (files={}), actual sha256={} (files={})",

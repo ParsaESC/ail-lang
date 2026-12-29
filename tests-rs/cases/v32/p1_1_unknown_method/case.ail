@@ -1,0 +1,2 @@
+struct S { a: i64 }
+fn main() -> i64 { let s = S { a: 1 }; s.does_not_exist(); return 0; }

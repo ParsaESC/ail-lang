@@ -11,6 +11,7 @@ extern crate ailc_hir;
 extern crate ailc_lexer;
 extern crate ailc_parser;
 extern crate ailc_pkg;
+extern crate ailc_tools;
 extern crate ailc_typeck;
 
 use std::collections::HashMap;
@@ -23,7 +24,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_JSON_DEPTH: usize = 64;
 const SERVER_NAME: &str = "ailc-rs";
-const SERVER_VERSION: &str = "1.0.0";
+const SERVER_VERSION: &str = "2.0.0";
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 const EMBEDDED_SPEC_MINI: &str = include_str!("../../../AIL_SPEC_MINI.md");
 
@@ -591,7 +592,7 @@ fn resolve_input_file(args: &HashMap<String, JsonVal>) -> Result<InputFile, Stri
 
 // ── MCP Tools Catalog & Dispatch ────────────────────────────────────────
 
-const TOOLS_LIST_JSON: &str = r#"{"tools":[{"name":"ail_check","description":"Type, symbol, and borrow check an AIL file or inline source; returns compact JSON diagnostics.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_fix","description":"Apply idempotent deterministic auto-fixes (e.g. missing mut) and re-check an AIL file or inline source.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_hir","description":"Resolve transitive imports and emit HIR JSON + SHA-256 fingerprint.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_map","description":"Return a compact symbol map (structs, enums, traits, consts, functions) for an AIL file or inline source.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"compact":{"type":"boolean"}}}},{"name":"ail_query","description":"Search AIL declarations matching a symbol name in a file, inline source, or across stdlib/tools/examples.","inputSchema":{"type":"object","properties":{"symbol":{"type":"string"},"path":{"type":"string"},"source":{"type":"string"}},"required":["symbol"]}},{"name":"ail_emit_c","description":"Emit strict ISO C11 code for an AIL file or inline source.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"release":{"type":"boolean"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_build","description":"Compile an AIL file or inline source to a native binary via strict ISO C11.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"output":{"type":"string"},"output_path":{"type":"string"},"release":{"type":"boolean"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_run","description":"Compile and execute an AIL file or inline source in a temp binary, returning exit code and captured stdout/stderr.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"release":{"type":"boolean"},"args":{"type":"array","items":{"type":"string"}},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_spec_mini","description":"Return AIL_SPEC_MINI.md (<650 tokens) to bootstrap agent AIL syntax/type knowledge in 1 call.","inputSchema":{"type":"object","properties":{}}}]}"#;
+const TOOLS_LIST_JSON: &str = r#"{"tools":[{"name":"ail_check","description":"Type, symbol, and borrow check an AIL file or inline source; returns compact JSON diagnostics.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_fix","description":"Apply idempotent deterministic auto-fixes (e.g. missing mut) and re-check an AIL file or inline source.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_hir","description":"Resolve transitive imports and emit HIR JSON + SHA-256 fingerprint.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_map","description":"Return a compact symbol map (structs, enums, traits, consts, functions) for an AIL file or inline source.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"compact":{"type":"boolean"}}}},{"name":"ail_query","description":"Search AIL declarations matching a symbol name in a file, inline source, or across stdlib/tools/examples.","inputSchema":{"type":"object","properties":{"symbol":{"type":"string"},"path":{"type":"string"},"source":{"type":"string"}},"required":["symbol"]}},{"name":"ail_emit_c","description":"Emit strict ISO C11 code for an AIL file or inline source.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"release":{"type":"boolean"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_build","description":"Compile an AIL file or inline source to a native binary via strict ISO C11.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"output":{"type":"string"},"output_path":{"type":"string"},"release":{"type":"boolean"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_run","description":"Compile and execute an AIL file or inline source in a temp binary, returning exit code and captured stdout/stderr.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"release":{"type":"boolean"},"args":{"type":"array","items":{"type":"string"}},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_explain","description":"Explain a diagnostic code (E0001-E0603, W0001-W0602): title, explanation, failing/passing examples, fix guidance.","inputSchema":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}},{"name":"ail_index","description":"Compact project symbol + call graph index (modules, symbols with signatures, call edges) for a file or directory.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}}}},{"name":"ail_verify","description":"Agent pre-commit gate: fmt check + lint + type/borrow check per file, compact JSON per stage.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}}}},{"name":"ail_context","description":"Generate deterministic AIL.agent.md project context (graph, entry points, public API, conventions) as markdown text.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}}}},{"name":"ail_spec_mini","description":"Return AIL_SPEC_MINI.md (<650 tokens) to bootstrap agent AIL syntax/type knowledge in 1 call.","inputSchema":{"type":"object","properties":{}}}]}"#;
 
 fn handle_tool_call(
     id_json: &str,
@@ -599,6 +600,103 @@ fn handle_tool_call(
     args: &HashMap<String, JsonVal>,
 ) -> String {
     match tool_name {
+        "ail_explain" => {
+            let code = match args.get("code").and_then(|v| v.as_str()) {
+                Some(c) if !c.is_empty() => c,
+                _ => return jsonrpc_err(id_json, -32602, "missing required parameter 'code'"),
+            };
+            let txt = ailc_tools::explain_json(code);
+            let is_err = ailc_tools::explain_lookup(code).is_none();
+            jsonrpc_ok(id_json, &mcp_tool_result(&txt, is_err))
+        }
+        "ail_index" | "ail_context" | "ail_verify" => {
+            let target = PathBuf::from(
+                args.get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("."),
+            );
+            let sources = collect_sources_mcp(&target);
+            if tool_name == "ail_verify" {
+                let mut issues: Vec<String> = Vec::new();
+                let mut stage_ok = [true, true, true]; // fmt, lint, check
+                for (rel, src) in &sources {
+                    if ailc_tools::format_source(src) != *src {
+                        stage_ok[0] = false;
+                        issues.push(format!(
+                            "{{\"stage\":\"fmt\",\"file\":\"{}\",\"c\":\"FMT\"}}",
+                            esc_json(rel)
+                        ));
+                    }
+                    match ailc_tools::lint_source(src) {
+                        Ok(diags) => {
+                            for d in diags {
+                                stage_ok[1] = false;
+                                issues.push(format!(
+                                    "{{\"stage\":\"lint\",\"file\":\"{}\",\"c\":\"{}\",\"m\":\"{}:{} {}\"}}",
+                                    esc_json(rel),
+                                    d.code,
+                                    d.line,
+                                    d.col,
+                                    esc_json(&d.msg)
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            stage_ok[1] = false;
+                            issues.push(format!(
+                                "{{\"stage\":\"lint\",\"file\":\"{}\",\"c\":\"E0002\",\"m\":\"{}\"}}",
+                                esc_json(rel),
+                                esc_json(&e)
+                            ));
+                        }
+                    }
+                    let file_path = if target.is_dir() {
+                        target.join(rel)
+                    } else {
+                        target.clone()
+                    };
+                    let opts = ailc_hir::HirLoadOptions {
+                        search_paths: extract_include_dirs(args),
+                        stdlib_dir: None,
+                        repo_root: None,
+                    };
+                    if let Err(diags) = run_frontend_checks(&file_path, &opts) {
+                        stage_ok[2] = false;
+                        for d in diags {
+                            issues.push(format!(
+                                "{{\"stage\":\"check\",\"file\":\"{}\",\"c\":\"{}\",\"m\":\"{}:{} {}\"}}",
+                                esc_json(rel),
+                                d.code,
+                                d.line,
+                                d.col,
+                                esc_json(&d.msg)
+                            ));
+                        }
+                    }
+                }
+                let ok = stage_ok.iter().all(|b| *b);
+                let txt = format!(
+                    "{{\"ok\":{},\"files_checked\":{},\"issue_count\":{},\"stages\":{{\"fmt\":{{\"ok\":{}}},\"lint\":{{\"ok\":{}}},\"check\":{{\"ok\":{}}}}},\"issues\":[{}]}}",
+                    ok,
+                    sources.len(),
+                    issues.len(),
+                    stage_ok[0],
+                    stage_ok[1],
+                    stage_ok[2],
+                    issues.join(",")
+                );
+                return jsonrpc_ok(id_json, &mcp_tool_result(&txt, !ok));
+            }
+            let idx = ailc_tools::index_sources(&sources);
+            if tool_name == "ail_index" {
+                let txt = ailc_tools::index_json(&idx, &target.to_string_lossy());
+                jsonrpc_ok(id_json, &mcp_tool_result(&txt, !idx.errors.is_empty()))
+            } else {
+                let md =
+                    ailc_tools::agent_context_markdown(&idx, &target.to_string_lossy());
+                jsonrpc_ok(id_json, &mcp_tool_result(&md, false))
+            }
+        }
         "ail_spec_mini" => {
             let text = find_repo_root(None)
                 .and_then(|r| fs::read_to_string(r.join("AIL_SPEC_MINI.md")).ok())
@@ -876,6 +974,8 @@ fn handle_tool_call(
             let cg_opts = ailc_codegen::CodegenOptions {
                 release,
                 source_file: path.to_string(),
+                test_mode: false,
+                bench_mode: false,
             };
             match ailc_codegen::emit_c(&hir.merged, &cg_opts) {
                 Ok(c_code) => jsonrpc_ok(id_json, &mcp_tool_result(&c_code, false)),
@@ -912,6 +1012,8 @@ fn handle_tool_call(
             let cg_opts = ailc_codegen::CodegenOptions {
                 release,
                 source_file: path.to_string(),
+                test_mode: false,
+                bench_mode: false,
             };
             let c_code = match ailc_codegen::emit_c(&hir.merged, &cg_opts) {
                 Ok(c) => c,
@@ -972,6 +1074,8 @@ fn handle_tool_call(
             let cg_opts = ailc_codegen::CodegenOptions {
                 release,
                 source_file: path.to_string(),
+                test_mode: false,
+                bench_mode: false,
             };
             let c_code = match ailc_codegen::emit_c(&hir.merged, &cg_opts) {
                 Ok(c) => c,
@@ -1014,6 +1118,35 @@ fn handle_tool_call(
         }
         _ => jsonrpc_err(id_json, -32602, &format!("unknown tool '{}'", tool_name)),
     }
+}
+
+/// `(relative_path, source)` pairs for a file-or-dir target, sorted.
+fn collect_sources_mcp(target: &Path) -> Vec<(String, String)> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    if target.is_file() {
+        files.push(target.to_path_buf());
+    } else {
+        collect_ail_files(target, &mut files);
+    }
+    files.sort();
+    let mut out: Vec<(String, String)> = Vec::new();
+    for f in &files {
+        if let Ok(src) = fs::read_to_string(f) {
+            let rel = if target.is_dir() {
+                f.strip_prefix(target)
+                    .unwrap_or(f)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            } else {
+                f.file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| f.to_string_lossy().to_string())
+            };
+            out.push((rel, src));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 fn collect_ail_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -1104,6 +1237,103 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
             -32601,
             &format!("Method not found: {}", method),
         )),
+    }
+}
+
+// ── Streamable HTTP transport (v2 Phase 3 slice 5) ─────────────────────
+//
+// Minimal MCP streamable-HTTP: POST a JSON-RPC message, get the JSON-RPC
+// response as `application/json`; notifications get 202 with no body.
+// Binds 127.0.0.1 only and has NO authentication: local-only by design,
+// never expose this port. Stdio remains the primary transport. One
+// request per connection (`Connection: close`), 1 MiB body cap.
+
+pub fn run_mcp_http(port: u16) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    let listener = match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("ailc-rs mcp --http: cannot bind 127.0.0.1:{}: {}", port, e);
+            std::process::exit(1);
+        }
+    };
+    eprintln!(
+        "ailc-rs mcp streamable HTTP on http://127.0.0.1:{}/mcp (localhost only, no auth)",
+        port
+    );
+    for stream in listener.incoming() {
+        let mut stream = match stream {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+        // Read headers up to the blank line, then Content-Length body.
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break Some(pos + 4);
+            }
+            if buf.len() > 64 * 1024 {
+                break None;
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => break None,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => break None,
+            }
+        };
+        let header_end = match header_end {
+            Some(h) => h,
+            None => continue,
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let mut lines = headers.lines();
+        let request_line = lines.next().unwrap_or("");
+        let method = request_line.split_whitespace().next().unwrap_or("");
+        let content_length: usize = headers
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, v)| v.trim().parse().ok())
+            .unwrap_or(0);
+        if content_length > 1024 * 1024 {
+            let _ = stream.write_all(
+                b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            continue;
+        }
+        while buf.len() < header_end + content_length {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+        }
+        let body = String::from_utf8_lossy(
+            &buf[header_end..(header_end + content_length).min(buf.len())],
+        )
+        .into_owned();
+        let (status, payload): (&str, String) = if method != "POST" {
+            (
+                "405 Method Not Allowed",
+                "{\"error\":\"POST JSON-RPC to /mcp\"}".to_string(),
+            )
+        } else {
+            match handle_jsonrpc_line(&body) {
+                Some(resp) => ("200 OK", resp),
+                None => ("202 Accepted", String::new()),
+            }
+        };
+        let response = format!(
+            "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            status,
+            payload.len(),
+            payload
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
     }
 }
 

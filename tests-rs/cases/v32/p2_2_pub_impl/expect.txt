@@ -1,0 +1,5 @@
+# Frozen from tests/test_v32_fixes.py::test_p2_2_pub_impl_rejected
+source=tests/test_v32_fixes.py::test_p2_2_pub_impl_rejected
+mode=check
+expect=error
+code=E0002

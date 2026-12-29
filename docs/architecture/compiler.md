@@ -1,5 +1,10 @@
 # AIL Modular Compiler Architecture (API v1.0.0)
 
+> **Historical (pre-v2):** this document describes the retired Python
+> compiler era. Python was deleted in v2 Phase 2; see GAPS.md and
+> PLAN_V2.md for current truth. Kept as record, not current claims.
+
+
 `ailc` is organized into 8 strictly separated, independently testable stages:
 
 | Stage | Module | Input | Output | Key Invariants & Error Codes | Extension Point |

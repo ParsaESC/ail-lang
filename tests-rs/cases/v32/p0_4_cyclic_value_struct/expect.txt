@@ -1,0 +1,5 @@
+# Frozen from tests/test_v32_fixes.py::test_p0_4_cyclic_value_struct_rejected
+source=tests/test_v32_fixes.py::test_p0_4_cyclic_value_struct_rejected
+mode=check
+expect=error
+code=E0201

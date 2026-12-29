@@ -1,0 +1,5 @@
+# Frozen from tests/test_v431_hardening.py::test_ws2_1_map_i64_heavy_tombstone_churn_rehashes_asan
+source=tests/test_v431_hardening.py::test_ws2_1_map_i64_heavy_tombstone_churn_rehashes_asan
+mode=run
+expect=ok
+note=ASan/LSan/UBSan part not extracted; run behavior only

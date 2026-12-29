@@ -1,5 +1,9 @@
 # AIL v1.0.0 — General Availability (GA) Release Notes
 
+> **Historical (pre-v2):** measurements/record from the Python-compiler
+> era; runners deleted in v2 Phase 2, task subjects kept as data.
+
+
 **Release Date:** 2026-12-23  
 **License:** Dual-licensed under **MIT OR Apache-2.0** (`LICENSE-MIT`, `LICENSE-APACHE`)
 

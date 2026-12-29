@@ -1,0 +1,7 @@
+fn main() -> i64 {
+        let x = 1;
+    if x == 1 {
+            println("one { not a brace }");
+    }
+        return x;
+}

@@ -1,0 +1,17 @@
+
+struct Outer { inner: Inner, val: i64 }
+struct Inner { x: i64 }
+
+fn main() -> i64 {
+    let arr = [10, 20, 30];
+    assert_eq(vec_i64_len(&arr), 3);
+    assert_eq(vec_i64_get(&arr, 0), 10);
+    assert_eq(vec_i64_get(&arr, 2), 30);
+    let double = 7;
+    let switch = 5;
+    let o = Outer { inner: Inner { x: double + switch }, val: 99 };
+    assert_eq(o.inner.x, 12);
+    assert_eq(o.val, 99);
+    println("c11_ok");
+    return 0;
+}

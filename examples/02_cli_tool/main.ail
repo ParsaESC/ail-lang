@@ -2,7 +2,7 @@ use std::fs;
 use std::io;
 
 /// AIL word/line/byte counter CLI tool.
-fn main() -> i64 {
+@fs @env fn main() -> i64 {
     if argc() < 2 {
         println("usage: ail-wc <file>");
         return 1;

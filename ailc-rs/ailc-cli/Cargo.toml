@@ -13,3 +13,4 @@ ailc-codegen = { path = "../ailc-codegen" }
 ailc-pkg = { path = "../ailc-pkg" }
 ailc-mcp = { path = "../ailc-mcp" }
 ailc-lsp = { path = "../ailc-lsp" }
+ailc-tools = { path = "../ailc-tools" }

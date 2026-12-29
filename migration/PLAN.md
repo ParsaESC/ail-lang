@@ -1,5 +1,10 @@
 # AIL Python-to-Rust Compiler Migration Plan (`migration/PLAN.md`)
 
+> **Historical (pre-v2):** this document describes the retired Python
+> compiler era. Python was deleted in v2 Phase 2; see GAPS.md and
+> PLAN_V2.md for current truth. Kept as record, not current claims.
+
+
 ## Overview
 AIL v1.0–v3.0 used a Python compiler frontend (`ailc/`), which kept cold `ail check` latency around ~91 ms. In v3.1.0, we initiated the incremental migration to a native Rust compiler workspace (`ailc-rs/`), delivering compiled Stage 1 (`ailc-lexer`) and Stage 2 (`ailc-parser`) crates plus the `ailc-rs` CLI binary.
 

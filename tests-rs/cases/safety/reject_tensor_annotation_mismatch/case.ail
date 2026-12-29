@@ -1,0 +1,5 @@
+
+        fn main() {
+            let a: Tensor<f64, [4, 4]> = tensor_zeros(2, 3);
+        }
+        

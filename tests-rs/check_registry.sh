@@ -1,0 +1,156 @@
+#!/bin/sh
+# Registry/git dependency tests: local file:// git repo + local fake
+# registry index directory. No network.
+set -u
+cd "$(dirname "$0")/.." || exit 1
+AILC=./ailc-rs/target/ailc-rs
+[ -x "$AILC" ] || { echo "FAIL ailc-rs not built"; exit 1; }
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+export AIL_CACHE_DIR="$TMP/cache"
+export GIT_AUTHOR_NAME=ail-test GIT_AUTHOR_EMAIL=ail@test GIT_COMMITTER_NAME=ail-test GIT_COMMITTER_EMAIL=ail@test
+FAIL=0
+# sha256sum is GNU; macOS ships shasum.
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | cut -d' ' -f1
+    else
+        shasum -a 256 "$1" | cut -d' ' -f1
+    fi
+}
+ok() { echo "ok   $1"; }
+bad() {
+    echo "FAIL $1"; FAIL=1
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then echo "::error title=registry::$1"; fi
+}
+
+# --- a library package, published dry-run, served from a fake registry ---
+mkdir -p "$TMP/mathlib/src"
+cat > "$TMP/mathlib/ail.toml" <<'EOF'
+[package]
+name = "mathlib"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+
+[build]
+entry = "src/mathlib.ail"
+release = false
+EOF
+cat > "$TMP/mathlib/src/mathlib.ail" <<'EOF'
+pub fn mathlib_answer() -> i64 = 42;
+EOF
+OUT=$("$AILC" publish --dry-run "$TMP/mathlib") || bad publish_dry_run_exit
+echo "$OUT" | grep -q '"ok":true' && ok publish_dry_run || bad publish_dry_run
+SHA=$(echo "$OUT" | sed -n 's/.*"sha256":"\([0-9a-f]*\)".*/\1/p')
+[ -n "$SHA" ] && [ -f "$TMP/mathlib/target/mathlib-0.2.0.tar.gz" ] && ok publish_tarball || bad publish_tarball
+"$AILC" publish "$TMP/mathlib" >/dev/null 2>&1 && bad publish_without_dry_run_rejected || ok publish_without_dry_run_rejected
+
+mkdir -p "$TMP/registry"
+cp "$TMP/mathlib/target/mathlib-0.2.0.tar.gz" "$TMP/registry/"
+cat > "$TMP/registry/index.json" <<EOF
+{"packages":{"mathlib":{"versions":{"0.2.0":{"tarball":"mathlib-0.2.0.tar.gz","sha256":"$SHA"}}}}}
+EOF
+
+# --- a git dependency library ---
+mkdir -p "$TMP/gitlib/src"
+cat > "$TMP/gitlib/ail.toml" <<'EOF'
+[package]
+name = "gitlib"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+
+[build]
+entry = "src/gitlib.ail"
+release = false
+EOF
+cat > "$TMP/gitlib/src/gitlib.ail" <<'EOF'
+pub fn gitlib_bonus() -> i64 = 8;
+EOF
+git -C "$TMP/gitlib" init -q
+git -C "$TMP/gitlib" add -A
+git -C "$TMP/gitlib" commit -qm init
+git -C "$TMP/gitlib" tag v0.1.0
+
+# --- app depending on both ---
+mkdir -p "$TMP/app/src"
+cat > "$TMP/app/ail.toml" <<EOF
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+
+[registry]
+index = "$TMP/registry"
+
+[dependencies]
+mathlib = { registry = "mathlib", version = "0.2.0" }
+gitlib = { git = "file://$TMP/gitlib", tag = "v0.1.0" }
+
+[build]
+entry = "src/main.ail"
+release = false
+EOF
+cat > "$TMP/app/src/main.ail" <<'EOF'
+use mathlib;
+use gitlib;
+fn main() { println(f"sum={mathlib_answer() + gitlib_bonus()}"); }
+EOF
+"$AILC" lock "$TMP/app" >/dev/null && ok lock_remote_deps || bad lock_remote_deps
+grep -q 'source = "registry+' "$TMP/app/ail.lock" && ok lock_registry_source || bad lock_registry_source
+grep -q 'source = "git+file://' "$TMP/app/ail.lock" && ok lock_git_source || bad lock_git_source
+OUT=$("$AILC" run --locked "$TMP/app" 2>&1)
+[ "$OUT" = "sum=50" ] && ok run_locked_remote || { bad run_locked_remote; echo "$OUT"; }
+
+# --- tamper: modify cached registry dep, --locked must fail ---
+CACHED=$(find "$AIL_CACHE_DIR/registry" -name mathlib.ail | head -1)
+echo 'pub fn mathlib_answer() -> i64 = 1;' > "$CACHED"
+"$AILC" check --locked "$TMP/app" >/dev/null 2>&1 && bad tamper_cache_detected || ok tamper_cache_detected
+# restore by clearing cache; locked rebuild refetches and verifies
+rm -rf "$AIL_CACHE_DIR"
+OUT=$("$AILC" run --locked "$TMP/app" 2>&1)
+[ "$OUT" = "sum=50" ] && ok locked_refetch_verifies || { bad locked_refetch_verifies; echo "$OUT"; }
+
+# --- tamper: corrupt tarball in registry, sha mismatch must hard-fail ---
+printf 'x' >> "$TMP/registry/mathlib-0.2.0.tar.gz"
+rm -rf "$AIL_CACHE_DIR"
+"$AILC" lock "$TMP/app" >/dev/null 2>&1 && bad tarball_sha_mismatch_rejected || ok tarball_sha_mismatch_rejected
+
+# --- traversal tarball rejected even with matching sha in index ---
+mkdir -p "$TMP/evil"
+printf 'pub fn evil() -> i64 = 0;\n' > "$TMP/evil/evil.ail"
+tar -czf "$TMP/registry/evil-0.1.0.tar.gz" -C "$TMP/evil" --transform 's,^evil,../evil,' evil.ail 2>/dev/null \
+  || tar -czf "$TMP/registry/evil-0.1.0.tar.gz" -C "$TMP/evil" -s ',^evil,../evil,' evil.ail
+ESHA=$(sha256_of "$TMP/registry/evil-0.1.0.tar.gz")
+cat > "$TMP/registry/index.json" <<EOF
+{"packages":{"evil":{"versions":{"0.1.0":{"tarball":"evil-0.1.0.tar.gz","sha256":"$ESHA"}}}}}
+EOF
+mkdir -p "$TMP/app2/src"
+cat > "$TMP/app2/ail.toml" <<EOF
+[package]
+name = "app2"
+version = "0.1.0"
+edition = "2024"
+
+[registry]
+index = "$TMP/registry"
+
+[dependencies]
+evil = { registry = "evil", version = "0.1.0" }
+
+[build]
+entry = "src/main.ail"
+release = false
+EOF
+printf 'fn main() { println("x"); }\n' > "$TMP/app2/src/main.ail"
+if tar -tzf "$TMP/registry/evil-0.1.0.tar.gz" | grep -q '^\.\./'; then
+  "$AILC" lock "$TMP/app2" >/dev/null 2>&1 && bad traversal_tarball_rejected || ok traversal_tarball_rejected
+else
+  echo "ok   traversal_tarball_rejected (skipped: tar refused to create ../ entry)"
+fi
+
+[ "$FAIL" = 0 ] && echo "ALL REGISTRY TESTS PASSED" || echo "REGISTRY TESTS FAILED"
+exit "$FAIL"

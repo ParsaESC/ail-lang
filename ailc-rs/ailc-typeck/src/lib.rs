@@ -5,8 +5,9 @@
 //! 1. Generics & demand-driven monomorphization (`Option<T>`, `Result<T, E>`, user `<T>`).
 //! 2. Traits & bounds (`E0205` on missing trait impl methods, arity mismatches, unsatisfied `<T: Trait>` bounds).
 //! 3. ADTs & exhaustive `match` (`E0204` across user enums & prelude `Option`/`Result`, plus payload bindings).
-//! 4. Closures & `?` propagation (contextual param inference, `E0403` outer mutation, `E0603` non-Copy/escape, `?` validation).
+//! 4. Closures & `?` propagation (contextual param inference, FnMut/FnOnce owned captures, escaping heap handles, `?` validation).
 //! 5. Contracts (`@pre` / `@post` typed as `bool`, with `result` bound to function return type in `@post`).
+//! 6. Undefined variables (`E0202`, scope-correct incl. f-string interpolations and assign targets).
 
 extern crate ailc_parser;
 
@@ -32,6 +33,10 @@ pub enum Ty {
     Struct(String, Vec<Ty>),
     Enum(String, Vec<Ty>),
     Fn(Vec<Ty>, Box<Ty>),
+    /// Raw pointer `*mut T` / `*const T` (e.g. `arena_alloc` result).
+    Ptr(Box<Ty>),
+    /// Trait object `dyn Trait` (Phase 3 slice 4): owned heap box + vtable.
+    Dyn(String),
     TypeParam(String),
     Any,
 }
@@ -65,6 +70,8 @@ impl Ty {
                 let inner: Vec<String> = ps.iter().map(|a| a.label()).collect();
                 format!("fn({})->{}", inner.join(","), r.label())
             }
+            Ty::Ptr(inner) => format!("*mut {}", inner.label()),
+            Ty::Dyn(t) => format!("dyn {}", t),
             Ty::TypeParam(n) => n.clone(),
             Ty::Any => "any".to_string(),
         }
@@ -82,14 +89,22 @@ impl Ty {
             Ty::VecStr => Some("VecStr".to_string()),
             Ty::MapI64 => Some("MapI64".to_string()),
             Ty::Struct(n, _) | Ty::Enum(n, _) => Some(n.clone()),
+            Ty::Dyn(t) => Some(format!("dyn {}", t)),
             _ => None,
         }
     }
 
     pub fn is_non_copy(&self) -> bool {
+        if let Ty::Struct(n, _) = self {
+            if n == "Vec" || n == "HashMap" {
+                return true;
+            }
+        }
         matches!(
             self,
-            Ty::OwnedString
+            Ty::Fn(_, _)
+                | Ty::Dyn(_)
+                | Ty::OwnedString
                 | Ty::VecI64
                 | Ty::VecF64
                 | Ty::VecStr
@@ -101,6 +116,25 @@ impl Ty {
         )
     }
 
+    /// Generic collection views: `Vec<T>` / `HashMap<K, V>` are carried
+    /// as `Struct(name, args)` so substitution/unification/compat work.
+    pub fn vec_elem(&self) -> Option<Ty> {
+        if let Ty::Struct(n, a) = self {
+            if n == "Vec" && a.len() == 1 {
+                return Some(a[0].clone());
+            }
+        }
+        None
+    }
+    pub fn map_kv(&self) -> Option<(Ty, Ty)> {
+        if let Ty::Struct(n, a) = self {
+            if n == "HashMap" && a.len() == 2 {
+                return Some((a[0].clone(), a[1].clone()));
+            }
+        }
+        None
+    }
+
     pub fn substitute(&self, env: &HashMap<String, Ty>) -> Ty {
         match self {
             Ty::TypeParam(name) => env.get(name).cloned().unwrap_or_else(|| self.clone()),
@@ -110,6 +144,7 @@ impl Ty {
                 ps.iter().map(|a| a.substitute(env)).collect(),
                 Box::new(r.substitute(env)),
             ),
+            Ty::Ptr(inner) => Ty::Ptr(Box::new(inner.substitute(env))),
             _ => self.clone(),
         }
     }
@@ -136,6 +171,11 @@ impl Ty {
                 }
                 return a1.iter().zip(a2.iter()).all(|(x, y)| x.compat_with(y, c_like_enums));
             }
+        }
+        if let (Ty::Fn(p1, r1), Ty::Fn(p2, r2)) = (self, other) {
+            return p1.len() == p2.len()
+                && p1.iter().zip(p2.iter()).all(|(x, y)| x.compat_with(y, c_like_enums))
+                && r1.compat_with(r2, c_like_enums);
         }
         if let (Ty::Enum(n1, a1), Ty::Enum(n2, a2)) = (self, other) {
             if n1 == n2 {
@@ -184,12 +224,30 @@ fn parse_ty(
     self_ty: Option<&str>,
 ) -> Ty {
     let mut s = raw.trim();
+    // Raw pointers keep their pointee: `*mut i64` is Ty::Ptr(Int), not Int.
+    if let Some(r) = s.strip_prefix("*mut") {
+        return Ty::Ptr(Box::new(parse_ty(r.trim(), structs, enums, type_params, self_ty)));
+    }
+    if let Some(r) = s.strip_prefix("*const") {
+        return Ty::Ptr(Box::new(parse_ty(r.trim(), structs, enums, type_params, self_ty)));
+    }
     loop {
         if let Some(r) = s.strip_prefix("&mut") { s = r.trim(); }
-        else if let Some(r) = s.strip_prefix('&') { s = r.trim(); }
+        else if let Some(r) = s.strip_prefix('&') {
+            s = r.trim();
+            // Lifetime annotation `&'a T` / `&'a mut T`: erased in Ty,
+            // enforced by the borrow checker.
+            if let Some(lt) = s.strip_prefix('\'') {
+                let end = lt.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(lt.len());
+                s = lt[end..].trim();
+            }
+        }
         else if let Some(r) = s.strip_prefix('*') { s = r.trim(); }
         else if let Some(r) = s.strip_prefix("mut ") { s = r.trim(); }
         else { break; }
+    }
+    if let Some(rest) = s.strip_prefix("dyn ") {
+        return Ty::Dyn(rest.trim().split('<').next().unwrap_or(rest).trim().to_string());
     }
     if s.starts_with("fn(") {
         if let Some(close) = s.find(')') {
@@ -240,6 +298,8 @@ fn parse_ty(
         "str" => Ty::Str,
         "String" => Ty::OwnedString,
         "void" | "()" | "" => Ty::Void,
+        "Vec" => Ty::Struct("Vec".to_string(), generic_args),
+        "HashMap" => Ty::Struct("HashMap".to_string(), generic_args),
         "VecI64" => Ty::VecI64,
         "VecF64" => Ty::VecF64,
         "VecStr" => Ty::VecStr,
@@ -301,17 +361,17 @@ fn unify(pattern: &Ty, actual: &Ty, env: &mut HashMap<String, Ty>, c_like: &Hash
 
 fn builtin_ret_ty(name: &str) -> Ty {
     match name {
-        "str_len" | "str_find" | "str_byte_at" | "str_parse_i64" | "str_hash"
+        "str_len" | "str_find" | "str_byte_at" | "str_char_len" | "str_parse_i64" | "str_hash"
         | "argc" | "now_ns" | "count_lines" | "count_words"
         | "vec_i64_len" | "vec_i64_get" | "vec_i64_pop" | "vec_f64_len"
         | "vec_str_len" | "map_i64_len" | "map_i64_get" | "string_len"
         | "proc_run" | "time_monotonic_ms" | "time_unix_ms" | "json_get_i64"
-        | "net_tcp_listen" | "net_tcp_local_port" | "net_tcp_accept" | "net_tcp_connect" | "net_tcp_send"
+        | "net_tcp_listen" | "net_tcp_local_port" | "net_tcp_accept" | "net_tcp_connect" | "net_tcp_send" | "http_serve"
         | "min" | "max" | "clamp" | "vec_sum" | "vec_min" | "vec_max" => Ty::Int,
         "str_eq" | "str_starts_with" | "str_is_i64" | "fs_write"
         | "map_i64_set" | "map_i64_has" | "map_i64_del"
         | "string_is_empty" | "string_eq" | "fs_write_string" | "fs_exists" | "fs_remove" | "env_has"
-        | "json_is_valid" | "json_has_key" => Ty::Bool,
+        | "json_is_valid" | "json_has_key" | "gguf_save_header" | "gguf_verify_magic" => Ty::Bool,
         "str_concat" | "str_slice" | "argv" | "fs_read" | "vec_str_get" | "vec_str_pop" | "string_as_str" => Ty::Str,
         "sqrt" | "sin" | "cos" | "exp" | "log" | "tanh" | "fabs" | "abs" | "pow"
         | "vec_f64_get" | "ad_scalar" | "now_ms" => Ty::Float,
@@ -325,12 +385,312 @@ fn builtin_ret_ty(name: &str) -> Ty {
         | "tensor_add" | "tensor_sub" | "tensor_mul" | "tensor_matmul" | "tensor_transpose"
         | "tensor_relu" | "tensor_sigmoid" | "tensor_tanh" => Ty::Tensor,
         "arena_new" => Ty::Arena,
+        // Python parity (ailc/hir.py): arena_alloc(&mut Arena, i64) -> *mut i64
+        "arena_alloc" => Ty::Ptr(Box::new(Ty::Int)),
         "mutex_i64_new" => Ty::Mutex,
         "channel_i64_new" => Ty::Channel,
         "print" | "println" | "assert" | "assert_eq" | "assert_near" | "panic"
-        | "string_push_str" | "string_clear" | "string_free" | "proc_exit" | "time_sleep_ms" | "net_tcp_close" => Ty::Void,
+        | "string_push_str" | "string_clear" | "string_free" | "proc_exit" | "time_sleep_ms" | "net_tcp_close"
+        | "arena_reset" | "arena_free" => Ty::Void,
         _ => Ty::Any,
     }
+}
+
+/// Extract value-position identifiers from `{...}` interpolations of an
+/// `f"..."` template. Skips field/method names (after `.`), path segments
+/// (after `::`), struct-literal field names (`name:`), call callees
+/// (`name(` — undefined fns are the symbol checker's E0202), string
+/// literals, and `true`/`false`. `{{`/`}}` are literal braces.
+fn extract_fstring_value_idents(raw: &str) -> Vec<String> {
+    let bytes = raw.as_bytes();
+    let n = bytes.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        if bytes[i] == b'{' && i + 1 < n && bytes[i + 1] == b'{' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] != b'{' {
+            i += 1;
+            continue;
+        }
+        // Scan one interpolation, tracking brace depth and strings.
+        let mut depth = 1usize;
+        let mut j = i + 1;
+        let mut prev_sig = 0u8; // last significant byte before an ident
+        while j < n && depth > 0 {
+            let b = bytes[j];
+            if b == b'"' {
+                j += 1;
+                while j < n && bytes[j] != b'"' {
+                    if bytes[j] == b'\\' {
+                        j += 1;
+                    }
+                    j += 1;
+                }
+                j += 1;
+                prev_sig = b'"';
+                continue;
+            }
+            if b == b'{' {
+                depth += 1;
+                prev_sig = b;
+                j += 1;
+                continue;
+            }
+            if b == b'}' {
+                depth -= 1;
+                prev_sig = b;
+                j += 1;
+                continue;
+            }
+            if b == b'_' || b.is_ascii_alphabetic() {
+                let start = j;
+                while j < n && (bytes[j] == b'_' || bytes[j].is_ascii_alphanumeric()) {
+                    j += 1;
+                }
+                let name = &raw[start..j];
+                // Next significant byte decides call/field-name position.
+                let mut k = j;
+                while k < n && (bytes[k] == b' ' || bytes[k] == b'\t') {
+                    k += 1;
+                }
+                let next_sig = if k < n { bytes[k] } else { 0 };
+                let after_colons = prev_sig == b':';
+                let is_field_name = next_sig == b':' && !(k + 1 < n && bytes[k + 1] == b':');
+                if prev_sig != b'.'
+                    && !after_colons
+                    && next_sig != b'('
+                    && !is_field_name
+                    && name != "true"
+                    && name != "false"
+                {
+                    out.push(name.to_string());
+                }
+                prev_sig = b'a';
+                continue;
+            }
+            if b != b' ' && b != b'\t' {
+                // `::` collapses to prev_sig ':' for the segment after it.
+                prev_sig = b;
+            }
+            j += 1;
+        }
+        i = j;
+    }
+    out
+}
+
+fn split_top_level_commas(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut cur = String::new();
+    for c in s.chars() {
+        match c {
+            '<' | '(' | '[' => { depth += 1; cur.push(c); }
+            '>' | ')' | ']' => { depth -= 1; cur.push(c); }
+            ',' if depth == 0 => { out.push(cur.trim().to_string()); cur = String::new(); }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out.into_iter().filter(|x| !x.is_empty()).collect()
+}
+
+fn collect_stmt_idents(stmts: &[Stmt], out: &mut HashSet<String>) {
+    for st in stmts {
+        match st {
+            Stmt::Let { value, .. } => collect_expr_idents(value, out),
+            Stmt::Assign { target, target_expr, value, .. } => {
+                out.insert(target.clone());
+                collect_expr_idents(target_expr, out);
+                collect_expr_idents(value, out);
+            }
+            Stmt::Return { value, .. } => {
+                if let Some(v) = value { collect_expr_idents(v, out); }
+            }
+            Stmt::If { cond, then_body, else_body } => {
+                collect_expr_idents(cond, out);
+                collect_stmt_idents(then_body, out);
+                collect_stmt_idents(else_body, out);
+            }
+            Stmt::While { cond, body } => {
+                collect_expr_idents(cond, out);
+                collect_stmt_idents(body, out);
+            }
+            Stmt::For { start, end, body, .. } => {
+                collect_expr_idents(start, out);
+                collect_expr_idents(end, out);
+                collect_stmt_idents(body, out);
+            }
+            Stmt::ForEach { iter, body, .. } => {
+                collect_expr_idents(iter, out);
+                collect_stmt_idents(body, out);
+            }
+            Stmt::Loop { body } | Stmt::Spawn { body } => collect_stmt_idents(body, out),
+            Stmt::Expr(e) => collect_expr_idents(e, out),
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+}
+
+fn collect_expr_idents(e: &Expr, out: &mut HashSet<String>) {
+    match e {
+        Expr::Ident(n) => { out.insert(n.clone()); }
+        Expr::Binary { left, right, .. } => { collect_expr_idents(left, out); collect_expr_idents(right, out); }
+        Expr::Unary { operand, .. } => collect_expr_idents(operand, out),
+        Expr::Call { callee, args, .. } => {
+            collect_expr_idents(callee, out);
+            for a in args { collect_expr_idents(a, out); }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_expr_idents(receiver, out);
+            for a in args { collect_expr_idents(a, out); }
+        }
+        Expr::Field { object, .. } => collect_expr_idents(object, out),
+        Expr::Index { object, index } => { collect_expr_idents(object, out); collect_expr_idents(index, out); }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields { collect_expr_idents(v, out); }
+        }
+        Expr::ArrayLit(els) | Expr::TupleLit(els) => {
+            for el in els { collect_expr_idents(el, out); }
+        }
+        Expr::Closure { body, .. } => collect_stmt_idents(body, out),
+        Expr::Match { scrutinee, arm_bodies, .. } => {
+            collect_expr_idents(scrutinee, out);
+            for b in arm_bodies { collect_stmt_idents(b, out); }
+        }
+        Expr::IfExpr { cond, then_e, else_e } => {
+            collect_expr_idents(cond, out);
+            collect_expr_idents(then_e, out);
+            collect_expr_idents(else_e, out);
+        }
+        Expr::Try(inner) => collect_expr_idents(inner, out),
+        Expr::Launch { cfg_args, args, .. } => {
+            for a in cfg_args.iter().chain(args.iter()) { collect_expr_idents(a, out); }
+        }
+        Expr::FString(raw) => {
+            // Interpolated idents: crude scan inside {..}
+            let mut rest = raw.as_str();
+            while let Some(open) = rest.find('{') {
+                if rest[open..].starts_with("{{") { rest = &rest[open + 2..]; continue; }
+                if let Some(close) = rest[open..].find('}') {
+                    let inner = &rest[open + 1..open + close];
+                    let mut cur = String::new();
+                    for c in inner.chars() {
+                        if c.is_ascii_alphanumeric() || c == '_' {
+                            cur.push(c);
+                        } else {
+                            if !cur.is_empty() { out.insert(cur.clone()); cur.clear(); }
+                        }
+                    }
+                    if !cur.is_empty() { out.insert(cur); }
+                    rest = &rest[open + close + 1..];
+                } else { break; }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_local_defs(stmts: &[Stmt], out: &mut HashSet<String>) {
+    for st in stmts {
+        match st {
+            Stmt::Let { name, .. } => {
+                if name.starts_with('(') {
+                    for part in name[1..name.len().saturating_sub(1)].split(',') {
+                        out.insert(part.trim().to_string());
+                    }
+                } else {
+                    out.insert(name.clone());
+                }
+            }
+            Stmt::For { var, body, .. } => {
+                out.insert(var.clone());
+                collect_local_defs(body, out);
+            }
+            Stmt::ForEach { vars, body, .. } => {
+                for v in vars { out.insert(v.clone()); }
+                collect_local_defs(body, out);
+            }
+            Stmt::If { then_body, else_body, .. } => {
+                collect_local_defs(then_body, out);
+                collect_local_defs(else_body, out);
+            }
+            Stmt::While { body, .. } | Stmt::Loop { body } | Stmt::Spawn { body } => {
+                collect_local_defs(body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Elementwise broadcast compatibility: trailing-aligned dims equal or 1.
+fn broadcast_shape(a: &[String], b: &[String]) -> Option<Vec<String>> {
+    let n = a.len().max(b.len());
+    let mut out = Vec::new();
+    for i in 0..n {
+        let da = if i + a.len() >= n { Some(&a[i + a.len() - n]) } else { None };
+        let db = if i + b.len() >= n { Some(&b[i + b.len() - n]) } else { None };
+        match (da, db) {
+            (Some(x), Some(y)) => {
+                if x == y {
+                    out.push(x.clone());
+                } else if x == "1" {
+                    out.push(y.clone());
+                } else if y == "1" {
+                    out.push(x.clone());
+                } else {
+                    return None;
+                }
+            }
+            (Some(x), None) => out.push(x.clone()),
+            (None, Some(y)) => out.push(y.clone()),
+            (None, None) => {}
+        }
+    }
+    Some(out)
+}
+
+fn matmul_result_shape(a: &[String], b: &[String]) -> Option<Vec<String>> {
+    if a.len() < 2 || b.len() < 2 {
+        return None;
+    }
+    // Batch dims (all but last two) must match exactly, symbolic included.
+    if a[..a.len() - 2] != b[..b.len() - 2] {
+        return None;
+    }
+    if a[a.len() - 1] != b[b.len() - 2] {
+        return None;
+    }
+    let mut out: Vec<String> = a[..a.len() - 2].to_vec();
+    out.push(a[a.len() - 2].clone());
+    out.push(b[b.len() - 1].clone());
+    Some(out)
+}
+
+/// Parse `Tensor<f64, [2, 3]>` / `Tensor<f32, [B, M, K]>` shape dims.
+fn parse_tensor_shape(raw: &str) -> Option<Vec<String>> {
+    let t = raw.trim().trim_start_matches('&').trim_start_matches("mut ").trim();
+    let inner = t.strip_prefix("Tensor<")?.strip_suffix('>')?;
+    let lb = inner.find('[')?;
+    let rb = inner.rfind(']')?;
+    if rb <= lb {
+        return None;
+    }
+    let dims: Vec<String> = inner[lb + 1..rb]
+        .split(',')
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty())
+        .collect();
+    if dims.is_empty() { None } else { Some(dims) }
+}
+
+fn shape_label(shape: &[String]) -> String {
+    format!("[{}]", shape.join(", "))
 }
 
 struct FnSig {
@@ -353,10 +713,14 @@ struct TypeChecker<'a> {
     method_sigs: HashMap<(String, String), FnSig>,
     struct_names: HashSet<String>,
     enum_names: HashSet<String>,
+    variant_names: HashSet<String>,
     c_like_enums: HashSet<String>,
     const_tys: HashMap<String, Ty>,
     scopes: Vec<HashMap<String, Ty>>,
+    shape_scopes: Vec<HashMap<String, Vec<String>>>,
+    loop_depth: usize,
     closure_vars: HashSet<String>,
+    closure_capturing: HashSet<String>,
     closure_start_scopes: Vec<usize>,
     cur_ret: Ty,
     cur_self: Option<String>,
@@ -368,9 +732,24 @@ struct TypeChecker<'a> {
 impl<'a> TypeChecker<'a> {
     fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
+        self.shape_scopes.push(HashMap::new());
     }
     fn pop_scope(&mut self) {
         self.scopes.pop();
+        self.shape_scopes.pop();
+    }
+    fn def_shape(&mut self, name: &str, shape: Vec<String>) {
+        if let Some(s) = self.shape_scopes.last_mut() {
+            s.insert(name.to_string(), shape);
+        }
+    }
+    fn lookup_shape(&self, name: &str) -> Option<Vec<String>> {
+        for s in self.shape_scopes.iter().rev() {
+            if let Some(v) = s.get(name) {
+                return Some(v.clone());
+            }
+        }
+        None
     }
     fn def(&mut self, name: &str, ty: Ty) {
         if let Some(s) = self.scopes.last_mut() {
@@ -394,6 +773,29 @@ impl<'a> TypeChecker<'a> {
         }
         Ty::Any
     }
+    /// Is `name` a defined value in scope? Covers locals/params/for-vars/
+    /// closure params/captures/match bindings (scope stack), consts,
+    /// top-level fns used as values, bare enum variants, and type names.
+    /// Field and method names never reach here (they are not `Expr::Ident`).
+    fn is_defined(&self, name: &str) -> bool {
+        self.lookup_with_depth(name).is_some()
+            || self.const_tys.contains_key(name)
+            || self.fn_sigs.contains_key(name)
+            || self.variant_names.contains(name)
+            || self.struct_names.contains(name)
+            || self.enum_names.contains(name)
+    }
+    fn check_defined(&mut self, name: &str, line: usize, col: usize) {
+        if !self.is_defined(name) {
+            self.err(
+                "E0202",
+                line,
+                col,
+                format!("undefined variable {}", name),
+                &format!("define {}", name),
+            );
+        }
+    }
     fn err(&mut self, code: &'static str, line: usize, col: usize, msg: String, fix: &str) {
         self.diags.push(Diag {
             code,
@@ -402,6 +804,303 @@ impl<'a> TypeChecker<'a> {
             msg,
             fix: fix.to_string(),
         });
+    }
+
+    fn shape_of(&self, e: &Expr) -> Option<Vec<String>> {
+        match e {
+            Expr::Ident(name) => self.lookup_shape(name),
+            Expr::Unary { operand, .. } => self.shape_of(operand),
+            Expr::Call { callee, args, .. } => {
+                if let Expr::Ident(fname) = callee.as_ref() {
+                    match fname.as_str() {
+                        "tensor_zeros" | "tensor_ones" | "tensor_fill" | "tensor_randn" => {
+                            let mut dims = Vec::new();
+                            for a in args.iter().take(2) {
+                                if let Expr::Int(v) = a {
+                                    dims.push(v.clone());
+                                } else {
+                                    return None;
+                                }
+                            }
+                            if dims.len() == 2 { Some(dims) } else { None }
+                        }
+                        "tensor_add" | "tensor_sub" | "tensor_mul" => {
+                            let a = self.shape_of(args.first()?)?;
+                            match args.get(1).and_then(|b| self.shape_of(b)) {
+                                Some(b) => broadcast_shape(&a, &b),
+                                None => Some(a),
+                            }
+                        }
+                        "tensor_matmul" => {
+                            let a = self.shape_of(args.first()?)?;
+                            let b = self.shape_of(args.get(1)?)?;
+                            matmul_result_shape(&a, &b)
+                        }
+                        "tensor_transpose" => {
+                            let mut sh = self.shape_of(args.first()?)?;
+                            let n = sh.len();
+                            if n >= 2 {
+                                sh.swap(n - 2, n - 1);
+                            }
+                            Some(sh)
+                        }
+                        "tensor_clone" | "tensor_relu" | "tensor_tanh" | "tensor_sigmoid" => {
+                            self.shape_of(args.first()?)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            Expr::Binary { op, left, right } => {
+                let a = self.shape_of(left)?;
+                let b = self.shape_of(right)?;
+                if op == "@" {
+                    matmul_result_shape(&a, &b)
+                } else if matches!(op.as_str(), "+" | "-" | "*") {
+                    broadcast_shape(&a, &b)
+                } else {
+                    None
+                }
+            }
+            Expr::MethodCall { receiver, method, .. } => match method.as_str() {
+                "clone" | "relu" | "tanh" | "sigmoid" => self.shape_of(receiver),
+                "transpose" => {
+                    let mut sh = self.shape_of(receiver)?;
+                    let n = sh.len();
+                    if n >= 2 {
+                        sh.swap(n - 2, n - 1);
+                    }
+                    Some(sh)
+                }
+                _ => None,
+            },
+            Expr::Field { object, field } => {
+                // Struct field with Tensor<..> annotation
+                if let Expr::Ident(oname) = object.as_ref() {
+                    if let Ty::Struct(sname, _) = self.lookup(oname) {
+                        if let Some(sd) = self.struct_defs.get(&sname) {
+                            for (fnm, fty) in &sd.fields {
+                                if fnm == field {
+                                    return parse_tensor_shape(fty);
+                                }
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn check_tensor_binop(&mut self, op: &str, left: &Expr, right: &Expr, line: usize, col: usize) {
+        let (Some(a), Some(b)) = (self.shape_of(left), self.shape_of(right)) else {
+            return;
+        };
+        if op == "@" {
+            if matmul_result_shape(&a, &b).is_none() {
+                self.err(
+                    "E0301",
+                    line,
+                    col,
+                    format!("tensor matmul shape mismatch {} @ {}", shape_label(&a), shape_label(&b)),
+                    "match inner/batch dims",
+                );
+            }
+        } else if broadcast_shape(&a, &b).is_none() {
+            self.err(
+                "E0301",
+                line,
+                col,
+                format!("tensor shape mismatch {} {} {}", shape_label(&a), op, shape_label(&b)),
+                "match tensor shapes",
+            );
+        }
+    }
+
+    /// Unknown type name rejection (E0202). Known: primitives, builtin
+    /// container/handle types, declared structs/enums/traits, type
+    /// params, Self, Option/Result.
+    fn validate_ty(&mut self, raw: &str, line: usize, col: usize) {
+        let t = raw.trim();
+        if t.is_empty() {
+            return;
+        }
+        if let Some(rest) = t.strip_prefix("dyn ") {
+            let tname = rest.trim().split('<').next().unwrap_or(rest).trim();
+            match self.trait_defs.get(tname).copied() {
+                None => self.err("E0202", line, col,
+                    format!("unknown trait {} in dyn {}", tname, tname),
+                    "declare trait or fix name"),
+                Some(td) => {
+                    if !td.type_params.iter().all(|g| g.name.starts_with('\'')) {
+                        self.err("E0205", line, col,
+                            format!("dyn {} is not object-safe: generic trait", tname),
+                            "use a non-generic trait for dyn");
+                    }
+                    for m in &td.methods {
+                        if !m.type_params.iter().all(|g| g.name.starts_with('\'')) {
+                            self.err("E0205", line, col,
+                                format!("dyn {} is not object-safe: method {} is generic", tname, m.name),
+                                "remove type params from trait method");
+                        }
+                        let ret = m.return_type.trim();
+                        if ret == "Self" || ret.starts_with("Self<") || ret.contains("Self") && !ret.starts_with("dyn") {
+                            self.err("E0205", line, col,
+                                format!("dyn {} is not object-safe: method {} returns Self", tname, m.name),
+                                "return a concrete or dyn type");
+                        }
+                        for (_, pt) in &m.param_types {
+                            let p = pt.trim().trim_start_matches('&').trim();
+                            let p = p.strip_prefix("mut ").unwrap_or(p).trim();
+                            if p == "Self" && pt.trim() != "Self" {
+                                // &Self / &mut Self receivers are fine;
+                                // Self by value as a later param is not.
+                            }
+                        }
+                        // Self in non-receiver params cannot be dispatched.
+                        for (pn, pt) in m.param_types.iter().skip(1) {
+                            if pt.contains("Self") {
+                                self.err("E0205", line, col,
+                                    format!("dyn {} is not object-safe: method {} param {} mentions Self", tname, m.name, pn),
+                                    "use a concrete or dyn param type");
+                            }
+                        }
+                        if m.param_types.first().map_or(true, |(pn, _)| pn != "self") {
+                            self.err("E0205", line, col,
+                                format!("dyn {} is not object-safe: method {} has no self receiver", tname, m.name),
+                                "add &self, &mut self, or self");
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(rest) = t.strip_prefix('*') {
+            let rest = rest.trim();
+            let rest = rest.strip_prefix("mut ").map(|r| r.trim()).unwrap_or(rest);
+            self.validate_ty(rest, line, col);
+            return;
+        }
+        if let Some(rest) = t.strip_prefix('&') {
+            let rest = rest.trim();
+            let rest = if let Some(lt) = rest.strip_prefix('\'') {
+                let end = lt.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(lt.len());
+                lt[end..].trim()
+            } else { rest };
+            let rest = if let Some(r) = rest.strip_prefix("mut ") {
+                r.trim()
+            } else if rest.starts_with("mut")
+                && rest[3..].chars().next().map_or(false, |c| c.is_ascii_uppercase())
+            {
+                &rest[3..]
+            } else {
+                rest
+            };
+            self.validate_ty(rest, line, col);
+            return;
+        }
+        if t.starts_with("fn(") || t.starts_with("fn (") {
+            if let Some(open) = t.find('(') {
+                if let Some(close) = t.rfind(')') {
+                    for part in split_top_level_commas(&t[open + 1..close]) {
+                        self.validate_ty(&part, line, col);
+                    }
+                    let tail = t[close + 1..].trim();
+                    if let Some(ret) = tail.strip_prefix("->") {
+                        self.validate_ty(ret.trim(), line, col);
+                    }
+                    return;
+                }
+            }
+            return;
+        }
+        if t.starts_with('(') && t.ends_with(')') {
+            for part in split_top_level_commas(&t[1..t.len() - 1]) {
+                self.validate_ty(&part, line, col);
+            }
+            return;
+        }
+        // Generic: Base<args> (Tensor shape brackets skipped)
+        let (base, args) = match t.find('<') {
+            Some(lt) if t.ends_with('>') => (t[..lt].trim(), Some(t[lt + 1..t.len() - 1].to_string())),
+            _ => (t, None),
+        };
+        const KNOWN: &[&str] = &[
+            "i64", "i32", "i16", "i8", "u64", "u32", "u16", "u8", "isize", "usize",
+            "f64", "f32", "bool", "str", "String", "char", "void", "Self", "any",
+            "Tensor", "VecI64", "VecF64", "VecStr", "MapI64", "Tape", "MutexI64",
+            "ChannelI64", "Option", "Result", "Vec", "HashMap", "Map", "Box", "Arena",
+            "Counter", "FileHandle", "TcpStream", "TcpListener", "HttpServer",
+            "HttpRequest", "WsServer", "WsConn", "Process", "TaskGroup", "Rng",
+        ];
+        if !KNOWN.contains(&base)
+            && !self.struct_names.contains(base)
+            && !self.enum_names.contains(base)
+            && !self.trait_defs.contains_key(base)
+            && !self.cur_type_params.contains(base)
+        {
+            self.err(
+                "E0202",
+                line,
+                col,
+                format!("unknown type {}", base),
+                "declare type or fix name",
+            );
+            return;
+        }
+        if base == "Vec" || base == "HashMap" {
+            let parts: Vec<String> = match &args {
+                Some(a) => split_top_level_commas(a),
+                None => Vec::new(),
+            };
+            let want = if base == "Vec" { 1 } else { 2 };
+            if parts.len() != want {
+                self.err("E0201", line, col,
+                    format!("{} expects {} type argument(s), got {}", base, want, parts.len()),
+                    if base == "Vec" { "write Vec<T>" } else { "write HashMap<K, V>" });
+            } else {
+                if base == "HashMap" {
+                    let k = parts[0].trim();
+                    if !matches!(k, "str" | "i64" | "i32" | "u64" | "usize" | "isize") {
+                        self.err("E0201", line, col,
+                            format!("HashMap key must be str or i64, got {}", k),
+                            "use HashMap<str, V> or HashMap<i64, V>");
+                    }
+                }
+                for part in &parts {
+                    let pb = part.trim().split('<').next().unwrap_or("").trim();
+                    let pb = pb.trim_start_matches('&').trim();
+                    if matches!(pb, "Tensor" | "Arena" | "Tape" | "MutexI64" | "ChannelI64" | "void") {
+                        self.err("E0201", line, col,
+                            format!("{} element type {} is not supported", base, part.trim()),
+                            "use scalar, String, struct, enum, Vec, HashMap, or fn elements");
+                    }
+                }
+            }
+        }
+        if let Some(args) = args {
+            if base != "Tensor" {
+                for part in split_top_level_commas(&args) {
+                    let part = part.trim();
+                    if !part.starts_with('[') {
+                        self.validate_ty(part, line, col);
+                    }
+                }
+            }
+        }
+    }
+
+    fn closure_captures_outer(&self, params: &[String], body: &[Stmt]) -> bool {
+        let mut idents = HashSet::new();
+        collect_stmt_idents(body, &mut idents);
+        let mut locals: HashSet<String> = params.iter().cloned().collect();
+        collect_local_defs(body, &mut locals);
+        idents.iter().any(|n| {
+            !locals.contains(n) && self.lookup_with_depth(n).is_some()
+        })
     }
 
     fn check_trait_impls(&mut self, prog: &ProgramSummary) {
@@ -447,20 +1146,11 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    fn check_captured_ident(&mut self, name: &str, line: usize, col: usize) {
-        if let Some(&c_start) = self.closure_start_scopes.last() {
-            if let Some((depth, ty)) = self.lookup_with_depth(name) {
-                if depth < c_start && ty.is_non_copy() {
-                    self.err(
-                        "E0603",
-                        line,
-                        col,
-                        format!("closure cannot capture non-Copy {} ({})", name, ty.label()),
-                        "capture Copy or pass ref",
-                    );
-                }
-            }
-        }
+    fn check_captured_ident(&mut self, _name: &str, _line: usize, _col: usize) {
+        // Phase 3 slice 3: captures move (owned) or copy (Copy) into a
+        // heap env, so non-Copy capture is legal. Borrowed captures
+        // (would dangle on escape) and use-after-move are rejected by
+        // ailc-borrow (E0603/E0401), which tracks ref-ness and moves.
     }
 
     fn check_closure_expr(
@@ -492,7 +1182,10 @@ impl<'a> TypeChecker<'a> {
         });
         let prev_ret = self.cur_ret.clone();
         self.cur_ret = ann_ret.clone().unwrap_or(Ty::Any);
+        let saved_loop = self.loop_depth;
+        self.loop_depth = 0;
         let inferred_ret = self.check_stmts(body, true, line, col, true);
+        self.loop_depth = saved_loop;
         self.cur_ret = prev_ret;
         self.pop_scope();
         self.closure_start_scopes.pop();
@@ -500,17 +1193,106 @@ impl<'a> TypeChecker<'a> {
         Ty::Fn(resolved_params, Box::new(final_ret))
     }
 
+    /// Can values of this type be deep-cloned by generated code?
+    /// Scalars/str copy; String and builtin/generic collections clone
+    /// recursively; structs/enums need a `clone` method (@derive(Clone)
+    /// or hand-written), except C-like enums which copy.
+    fn cloneable(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::OwnedString
+            | Ty::VecI64 | Ty::VecF64 | Ty::VecStr | Ty::MapI64 | Ty::Any
+            | Ty::TypeParam(_) => true,
+            Ty::Struct(n, a) if n == "Vec" => a.first().map_or(false, |e| self.cloneable(e)),
+            Ty::Struct(n, a) if n == "HashMap" => {
+                a.get(1).map_or(false, |v| self.cloneable(v))
+            }
+            Ty::Struct(n, _) => self.method_sigs.contains_key(&(n.clone(), "clone".to_string())),
+            Ty::Enum(n, a) => {
+                if self.c_like_enums.contains(n) {
+                    true
+                } else if n == "Option" || n == "Result" {
+                    a.iter().all(|e| self.cloneable(e))
+                } else {
+                    self.method_sigs.contains_key(&(n.clone(), "clone".to_string()))
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Compatibility including `dyn Trait` coercion: a concrete type
+    /// that impls the trait coerces to the trait object; `Option<T>`
+    /// coerces elementwise so `Some(circle)` fits `Option<dyn Shape>`.
+    fn compat2(&self, expected: &Ty, actual: &Ty) -> bool {
+        if expected.compat_with(actual, &self.c_like_enums) {
+            return true;
+        }
+        match (expected, actual) {
+            (Ty::Dyn(t), Ty::Dyn(u)) => t == u,
+            (Ty::Dyn(t), other) => other
+                .base_name()
+                .map_or(false, |b| self.trait_impls.contains(&(t.clone(), b))),
+            (Ty::Enum(n1, a1), Ty::Enum(n2, a2)) if n1 == n2 => {
+                a1.len() == a2.len()
+                    && a1.iter().zip(a2.iter()).all(|(x, y)| {
+                        matches!(x, Ty::Any) || matches!(y, Ty::Any) || self.compat2(x, y)
+                    })
+            }
+            (Ty::Struct(n1, a1), Ty::Struct(n2, a2)) if n1 == n2 => {
+                a1.len() == a2.len()
+                    && a1.iter().zip(a2.iter()).all(|(x, y)| self.compat2(x, y))
+            }
+            _ => false,
+        }
+    }
+
+    fn check_arg_ty(&mut self, expected: &Ty, arg: &Expr, what: &str, line: usize, col: usize) -> Ty {
+        // Contextual inference: closure literal against fn(P) -> R.
+        if let (Ty::Fn(eps, _), Expr::Closure { param_types, return_type, body, line: cl, col: cc, .. }) =
+            (expected, arg)
+        {
+            let eps = eps.clone();
+            let at = self.check_closure_expr(param_types, return_type, body, Some(&eps), *cl, *cc);
+            if !expected.compat_with(&at, &self.c_like_enums) {
+                self.err("E0201", line, col,
+                    format!("{} expected {}, got {}", what, expected.label(), at.label()),
+                    "fix element type");
+            }
+            return at;
+        }
+        let at = self.infer_expr(arg, line, col);
+        // `&T` where T expected (contains(&x)) and String where str
+        // expected are accepted spellings.
+        let ok = self.compat2(expected, &at)
+            || matches!(at, Ty::Any)
+            || (matches!(expected, Ty::Str) && matches!(at, Ty::OwnedString));
+        if !ok {
+            self.err("E0201", line, col,
+                format!("{} expected {}, got {}", what, expected.label(), at.label()),
+                "fix element type");
+        }
+        at
+    }
+
     fn infer_expr(&mut self, e: &Expr, line: usize, col: usize) -> Ty {
         match e {
             Expr::Int(_) => Ty::Int,
             Expr::Float(_) => Ty::Float,
             Expr::Bool(_) => Ty::Bool,
-            Expr::Str(_) | Expr::FString(_) => Ty::Str,
+            Expr::Str(_) => Ty::Str,
+            Expr::FString(raw) => {
+                for name in extract_fstring_value_idents(raw) {
+                    self.check_captured_ident(&name, line, col);
+                    self.check_defined(&name, line, col);
+                }
+                Ty::Str
+            }
             Expr::Ident(name) => {
                 if name == "None" {
                     return Ty::Enum("Option".to_string(), vec![Ty::Any]);
                 }
                 self.check_captured_ident(name, line, col);
+                self.check_defined(name, line, col);
                 self.lookup(name)
             }
             Expr::Path(segs) => {
@@ -526,9 +1308,17 @@ impl<'a> TypeChecker<'a> {
                 let ot = self.infer_expr(operand, line, col);
                 if op == "!" { Ty::Bool } else { ot }
             }
+            Expr::Cast { expr, ty } => {
+                let _ = self.infer_expr(expr, line, col);
+                parse_ty(ty, &self.struct_names, &self.enum_names, &HashSet::new(), None)
+            }
             Expr::Binary { op, left, right } => {
                 let lt = self.infer_expr(left, line, col);
                 let rt = self.infer_expr(right, line, col);
+                if lt == Ty::Tensor && rt == Ty::Tensor && matches!(op.as_str(), "+" | "-" | "*" | "@") {
+                    self.check_tensor_binop(op, left, right, line, col);
+                    return Ty::Tensor;
+                }
                 match op.as_str() {
                     "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||" => Ty::Bool,
                     "+" | "-" | "*" | "/" | "%" => {
@@ -564,6 +1354,14 @@ impl<'a> TypeChecker<'a> {
                     .map(|(fnm, fe)| (fnm.clone(), self.infer_expr(fe, line, col)))
                     .collect();
                 if let Some(sdecl) = self.struct_defs.get(name).copied() {
+                    let mut seen_fields = HashSet::new();
+                    for (fnm, _) in fields {
+                        if !seen_fields.insert(fnm.clone()) {
+                            self.err("E0201", line, col, format!("duplicate field {} in {} literal", fnm, name), "remove duplicate");
+                        } else if !sdecl.fields.iter().any(|(f, _)| f == fnm) {
+                            self.err("E0201", line, col, format!("unknown field {} in {} literal", fnm, name), "fix field name");
+                        }
+                    }
                     if !sdecl.type_params.is_empty() {
                         let stp: HashSet<String> = sdecl.type_params.iter().map(|g| g.name.clone()).collect();
                         let mut env = HashMap::new();
@@ -582,6 +1380,23 @@ impl<'a> TypeChecker<'a> {
                         self.instantiations.insert(inst);
                         return Ty::Struct(name.clone(), concrete);
                     }
+                    // Field types (dyn coercion + plain mismatches the
+                    // Stage-4 checker cannot see through generics).
+                    for (fnm, fty) in &sdecl.fields {
+                        if let Some((_, at)) = fvals.iter().find(|(k, _)| k == fnm) {
+                            let pt = parse_ty(fty, &self.struct_names, &self.enum_names,
+                                &HashSet::new(), Some(name));
+                            if !matches!(at, Ty::Any) && !matches!(pt, Ty::Any)
+                                && !self.compat2(&pt, at)
+                                && (matches!(pt, Ty::Dyn(_))
+                                    || matches!(pt, Ty::Enum(_, ref a) if a.iter().any(|x| matches!(x, Ty::Dyn(_)))))
+                            {
+                                self.err("E0201", line, col,
+                                    format!("{} field {} expected {}, got {}", name, fnm, pt.label(), at.label()),
+                                    "impl the trait or fix field type");
+                            }
+                        }
+                    }
                     return Ty::Struct(name.clone(), Vec::new());
                 }
                 Ty::Any
@@ -595,6 +1410,7 @@ impl<'a> TypeChecker<'a> {
                             Ty::VecI64 => Ty::Int,
                             Ty::VecF64 => Ty::Float,
                             Ty::VecStr => Ty::Str,
+                            ref t if t.vec_elem().is_some() => t.vec_elem().unwrap(),
                             _ => Ty::Any,
                         };
                         if fname == "vec_fold" && args.len() == 3 {
@@ -624,6 +1440,18 @@ impl<'a> TypeChecker<'a> {
                 }
 
                 let arg_tys: Vec<Ty> = args.iter().map(|a| self.infer_expr(a, *cl, *cc)).collect();
+                if let Expr::Ident(fname) = callee.as_ref() {
+                    let binop = match fname.as_str() {
+                        "tensor_add" => Some("+"),
+                        "tensor_sub" => Some("-"),
+                        "tensor_mul" => Some("*"),
+                        "tensor_matmul" => Some("@"),
+                        _ => None,
+                    };
+                    if let (Some(op), Some(a), Some(b)) = (binop, args.first(), args.get(1)) {
+                        self.check_tensor_binop(op, a, b, *cl, *cc);
+                    }
+                }
                 match callee.as_ref() {
                     Expr::Ident(fname) => {
                         // Prelude unqualified constructors
@@ -678,6 +1506,15 @@ impl<'a> TypeChecker<'a> {
                                 self.instantiations.insert(format!("{}<{}>", fname, concrete_labels.join(",")));
                                 return ret.substitute(&env);
                             }
+                            // dyn params: concrete arg must impl trait.
+                            for (idx, (pt, at)) in params.iter().zip(arg_tys.iter()).enumerate() {
+                                if matches!(pt, Ty::Dyn(_)) && !matches!(at, Ty::Any)
+                                    && !self.compat2(pt, at) {
+                                    self.err("E0201", *cl, *cc,
+                                        format!("{} arg {} expected {}, got {}", fname, idx, pt.label(), at.label()),
+                                        "impl the trait or fix arg type");
+                                }
+                            }
                             return ret;
                         }
                         builtin_ret_ty(fname)
@@ -710,6 +1547,157 @@ impl<'a> TypeChecker<'a> {
             }
             Expr::MethodCall { receiver, method, args } => {
                 let rty = self.infer_expr(receiver, line, col);
+                // dyn Trait dispatch (Phase 3 slice 4).
+                if let Ty::Dyn(ref tname) = rty {
+                    let tname = tname.clone();
+                    for a in args { self.infer_expr(a, line, col); }
+                    if let Some(td) = self.trait_defs.get(&tname).copied() {
+                        if let Some(m) = td.methods.iter().find(|m| m.name == *method) {
+                            let tp: HashSet<String> = td.type_params.iter().map(|g| g.name.clone()).collect();
+                            return parse_ty(&m.return_type, &self.struct_names, &self.enum_names, &tp, None);
+                        }
+                    }
+                    self.err("E0202", line, col,
+                        format!("unknown method {} on dyn {}", method, tname),
+                        "declare method in trait or fix name");
+                    return Ty::Any;
+                }
+                // Generic Vec<T> / HashMap<K, V> methods (Phase 3 slice 2).
+                // get yields &T / Option<&V> (ref-erased in Ty, as with
+                // &T params); pop moves out as Option<T>.
+                if let Some(elem) = rty.vec_elem() {
+                    match method.as_str() {
+                        "len" => return Ty::Int,
+                        "is_empty" => return Ty::Bool,
+                        "push" if args.len() == 1 => {
+                            self.check_arg_ty(&elem, &args[0], "Vec push", line, col);
+                            return Ty::Void;
+                        }
+                        "set" if args.len() == 2 => {
+                            self.check_arg_ty(&Ty::Int, &args[0], "Vec set index", line, col);
+                            self.check_arg_ty(&elem, &args[1], "Vec set", line, col);
+                            return Ty::Void;
+                        }
+                        "get" if args.len() == 1 => {
+                            self.check_arg_ty(&Ty::Int, &args[0], "Vec get index", line, col);
+                            return elem;
+                        }
+                        "pop" if args.is_empty() => {
+                            return Ty::Enum("Option".to_string(), vec![elem]);
+                        }
+                        "clear" | "sort" if args.is_empty() => {
+                            if method == "sort"
+                                && !matches!(elem, Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::OwnedString)
+                            {
+                                self.err("E0201", line, col,
+                                    format!("Vec<{}> sort needs scalar/str/String elements", elem.label()),
+                                    "sort by key manually");
+                            }
+                            return Ty::Void;
+                        }
+                        "contains" if args.len() == 1 => {
+                            self.check_arg_ty(&elem, &args[0], "Vec contains", line, col);
+                            return Ty::Bool;
+                        }
+                        "clone" if args.is_empty() => {
+                            if !self.cloneable(&elem) {
+                                self.err("E0205", line, col,
+                                    format!("Vec<{}> clone needs {}: Clone", elem.label(), elem.label()),
+                                    "add @derive(Clone)");
+                            }
+                            return rty;
+                        }
+                        "map" if args.len() == 1 => {
+                            let cty = if let Expr::Closure { param_types, return_type, body, line: cll, col: clc, .. } = &args[0] {
+                                self.check_closure_expr(param_types, return_type, body, Some(&[elem.clone()]), *cll, *clc)
+                            } else {
+                                self.infer_expr(&args[0], line, col)
+                            };
+                            let out_elem = match cty {
+                                Ty::Fn(_, ref r) => (**r).clone(),
+                                _ => Ty::Any,
+                            };
+                            return Ty::Struct("Vec".to_string(), vec![out_elem]);
+                        }
+                        "filter" if args.len() == 1 => {
+                            let cty = if let Expr::Closure { param_types, return_type, body, line: cll, col: clc, .. } = &args[0] {
+                                self.check_closure_expr(param_types, return_type, body, Some(&[elem.clone()]), *cll, *clc)
+                            } else {
+                                self.infer_expr(&args[0], line, col)
+                            };
+                            if let Ty::Fn(_, ref crt) = cty {
+                                if !crt.compat_with(&Ty::Bool, &self.c_like_enums) {
+                                    self.err("E0201", line, col,
+                                        format!("filter closure must return bool, got {}", crt.label()),
+                                        "return bool");
+                                }
+                            }
+                            if !self.cloneable(&elem) {
+                                self.err("E0205", line, col,
+                                    format!("Vec<{}> filter clones kept elements, needs Clone", elem.label()),
+                                    "add @derive(Clone)");
+                            }
+                            return rty;
+                        }
+                        "fold" if args.len() == 2 => {
+                            let acc_ty = self.infer_expr(&args[0], line, col);
+                            if let Expr::Closure { param_types, return_type, body, line: cll, col: clc, .. } = &args[1] {
+                                self.check_closure_expr(param_types, return_type, body, Some(&[acc_ty.clone(), elem.clone()]), *cll, *clc);
+                            } else {
+                                self.infer_expr(&args[1], line, col);
+                            }
+                            return acc_ty;
+                        }
+                        _ => {
+                            for a in args { self.infer_expr(a, line, col); }
+                            self.err("E0202", line, col,
+                                format!("unknown method {} on {}", method, rty.label()),
+                                "use len/push/pop/get/set/clear/clone/contains/sort/map/filter/fold");
+                            return Ty::Any;
+                        }
+                    }
+                }
+                if let Some((kty, vty)) = rty.map_kv() {
+                    match method.as_str() {
+                        "len" => return Ty::Int,
+                        "is_empty" => return Ty::Bool,
+                        "insert" | "set" if args.len() == 2 => {
+                            self.check_arg_ty(&kty, &args[0], "HashMap key", line, col);
+                            self.check_arg_ty(&vty, &args[1], "HashMap value", line, col);
+                            return Ty::Bool;
+                        }
+                        "get" if args.len() == 1 => {
+                            self.check_arg_ty(&kty, &args[0], "HashMap key", line, col);
+                            return Ty::Enum("Option".to_string(), vec![vty]);
+                        }
+                        "has" | "del" if args.len() == 1 => {
+                            self.check_arg_ty(&kty, &args[0], "HashMap key", line, col);
+                            return Ty::Bool;
+                        }
+                        "keys" if args.is_empty() => {
+                            // Owned snapshot: str keys become String so
+                            // they cannot dangle after map mutation.
+                            let kt = if kty == Ty::Str { Ty::OwnedString } else { kty };
+                            return Ty::Struct("Vec".to_string(), vec![kt]);
+                        }
+                        "clear" if args.is_empty() => return Ty::Void,
+                        "clone" if args.is_empty() => {
+                            if !self.cloneable(&vty) {
+                                self.err("E0205", line, col,
+                                    format!("HashMap clone needs {}: Clone", vty.label()),
+                                    "add @derive(Clone)");
+                            }
+                            return rty;
+                        }
+                        _ => {
+                            for a in args { self.infer_expr(a, line, col); }
+                            self.err("E0202", line, col,
+                                format!("unknown method {} on {}", method, rty.label()),
+                                "use len/insert/set/get/has/del/keys/clear/clone");
+                            return Ty::Any;
+                        }
+                    }
+                }
                 // Contextual closure parameter inference for `.map` / `.filter` / `.fold`
                 let elem_ty = match rty {
                     Ty::VecI64 => Some(Ty::Int),
@@ -783,9 +1771,49 @@ impl<'a> TypeChecker<'a> {
                         "push_str" | "clear" | "free" => Ty::Void,
                         _ => Ty::Any,
                     },
-                    Ty::Struct(ref sname, _) | Ty::Enum(ref sname, _) => {
+                    Ty::Struct(ref sname, ref targs) => {
+                        // Field-call: `h.run(x)` where run: fn(P) -> R.
+                        let field_ty = self.struct_defs.get(sname).and_then(|sd| {
+                            sd.fields.iter().find(|(fnm, _)| fnm == method).map(|(_, fty)| {
+                                let stp: HashSet<String> =
+                                    sd.type_params.iter().map(|g| g.name.clone()).collect();
+                                let mut env = HashMap::new();
+                                for (gp, ta) in sd.type_params.iter().zip(targs.iter()) {
+                                    env.insert(gp.name.clone(), ta.clone());
+                                }
+                                parse_ty(fty, &self.struct_names, &self.enum_names, &stp, Some(sname))
+                                    .substitute(&env)
+                            })
+                        });
+                        if let Some(Ty::Fn(_, ref fret)) = field_ty {
+                            (**fret).clone()
+                        } else if let Some(sig) = self.method_sigs.get(&(sname.clone(), method.clone())) {
+                            sig.ret.clone()
+                        } else if self.struct_names.contains(sname) {
+                            self.err(
+                                "E0202",
+                                line,
+                                col,
+                                format!("unknown method {} on {}", method, sname),
+                                "declare method or fix name",
+                            );
+                            Ty::Any
+                        } else {
+                            Ty::Any
+                        }
+                    }
+                    Ty::Enum(ref sname, _) => {
                         if let Some(sig) = self.method_sigs.get(&(sname.clone(), method.clone())) {
                             sig.ret.clone()
+                        } else if self.struct_names.contains(sname) || self.enum_names.contains(sname) {
+                            self.err(
+                                "E0202",
+                                line,
+                                col,
+                                format!("unknown method {} on {}", method, sname),
+                                "declare method or fix name",
+                            );
+                            Ty::Any
                         } else {
                             Ty::Any
                         }
@@ -800,6 +1828,11 @@ impl<'a> TypeChecker<'a> {
                     Ty::VecI64 => Ty::Int,
                     Ty::VecF64 => Ty::Float,
                     Ty::VecStr => Ty::Str,
+                    Ty::Ptr(inner) => *inner,
+                    ref t if t.vec_elem().is_some() => t.vec_elem().unwrap(),
+                    ref t if t.map_kv().is_some() => {
+                        Ty::Enum("Option".to_string(), vec![t.map_kv().unwrap().1])
+                    }
                     _ => Ty::Any,
                 }
             }
@@ -813,7 +1846,8 @@ impl<'a> TypeChecker<'a> {
                     Ty::Int => Ty::VecI64,
                     Ty::Float => Ty::VecF64,
                     Ty::Str => Ty::VecStr,
-                    _ => Ty::Any,
+                    Ty::Any => Ty::Any,
+                    other => Ty::Struct("Vec".to_string(), vec![other]),
                 }
             }
             Expr::TupleLit(els) => {
@@ -997,24 +2031,10 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    fn check_closure_escape(&mut self, expr: &Expr, line: usize, col: usize) {
-        if !self.closure_start_scopes.is_empty() {
-            return; // returning from inside a closure itself is allowed unless outer fn returns closure
-        }
-        let is_escaping = match expr {
-            Expr::Closure { .. } => true,
-            Expr::Ident(n) => self.closure_vars.contains(n),
-            _ => false,
-        };
-        if is_escaping {
-            self.err(
-                "E0603",
-                line,
-                col,
-                "closure cannot escape defining fn".to_string(),
-                "use named fn instead",
-            );
-        }
+    fn check_closure_escape(&mut self, _expr: &Expr, _line: usize, _col: usize) {
+        // Phase 3 slice 3: capturing closures heap-allocate their env
+        // and may escape (return/store/pass). The fn(P) -> R handle is
+        // owned and RAII-dropped exactly once.
     }
 
     fn check_stmts(&mut self, stmts: &[Stmt], is_fn_body: bool, fn_line: usize, fn_col: usize, return_tail: bool) -> Ty {
@@ -1024,15 +2044,33 @@ impl<'a> TypeChecker<'a> {
             let is_tail = idx + 1 == len;
             match st {
                 Stmt::Let { name, ty, value, line, col, .. } => {
+                    if ty.is_none() {
+                        if let Expr::Call { callee, .. } = value {
+                            if let Expr::Path(segs) = callee.as_ref() {
+                                if segs.len() == 2
+                                    && segs[1] == "new"
+                                    && (segs[0] == "Vec" || segs[0] == "HashMap")
+                                {
+                                    self.err("E0201", *line, *col,
+                                        format!("{}::new() needs a type annotation", segs[0]),
+                                        "let mut v: Vec<T> = Vec::new();");
+                                }
+                            }
+                        }
+                    }
                     let is_cl = matches!(value, Expr::Closure { .. });
                     let vt = self.infer_expr(value, *line, *col);
+                    if let Some(ref raw_ty) = ty {
+                        self.validate_ty(raw_ty, *line, *col);
+                    }
                     let final_ty = if let Some(ref raw_ty) = ty {
                         let ann = parse_ty(raw_ty, &self.struct_names, &self.enum_names, &self.cur_type_params, self.cur_self.as_deref());
                         // Catch generic-instantiated return type mismatches that Stage 4 treated as Any
-                        if !ann.compat_with(&vt, &self.c_like_enums) && !matches!(vt, Ty::Any) {
+                        if !self.compat2(&ann, &vt) && !matches!(vt, Ty::Any) {
                             // Only emit when generic/parametrized type adds new info over Stage 4
                             if matches!(vt, Ty::Struct(_, ref a) | Ty::Enum(_, ref a) if !a.is_empty())
                                 || matches!(ann, Ty::Struct(_, ref a) | Ty::Enum(_, ref a) if !a.is_empty())
+                                || matches!(ann, Ty::Dyn(_))
                                 || matches!(value, Expr::Call { .. })
                             {
                                 self.err(
@@ -1048,6 +2086,21 @@ impl<'a> TypeChecker<'a> {
                     } else {
                         vt
                     };
+                    // Tensor shape: annotation vs initializer (E0301),
+                    // then record the known shape for later binops.
+                    let ann_shape = ty.as_ref().and_then(|t| parse_tensor_shape(t));
+                    let init_shape = self.shape_of(value);
+                    if let (Some(a), Some(b)) = (&ann_shape, &init_shape) {
+                        if a != b {
+                            self.err(
+                                "E0301",
+                                *line,
+                                *col,
+                                format!("tensor annotation {} != initializer {}", shape_label(a), shape_label(b)),
+                                "match tensor shape",
+                            );
+                        }
+                    }
                     if name.starts_with('(') && name.ends_with(')') {
                         for part in name[1..name.len() - 1].split(',') {
                             let p = part.trim();
@@ -1055,31 +2108,36 @@ impl<'a> TypeChecker<'a> {
                         }
                     } else {
                         self.def(name, final_ty);
+                        if let Some(sh) = ann_shape.or(init_shape) {
+                            self.def_shape(name, sh);
+                        }
                         if is_cl {
                             self.closure_vars.insert(name.clone());
+                            if let Expr::Closure { params, body, .. } = value {
+                                if self.closure_captures_outer(params, body) {
+                                    self.closure_capturing.insert(name.clone());
+                                }
+                            }
                         }
                     }
                     last_ty = Ty::Void;
                 }
                 Stmt::Assign { target, target_expr, value, line, col, .. } => {
-                    // Reject mutating captured outer variable inside a closure (`E0403`)
-                    if let Some(&c_start) = self.closure_start_scopes.last() {
-                        if let Some((depth, _)) = self.lookup_with_depth(target) {
-                            if depth < c_start {
-                                self.err(
-                                    "E0403",
-                                    *line,
-                                    *col,
-                                    format!("cannot mutate captured var {} in closure", target),
-                                    "closures capture immutable Copy snapshots",
-                                );
-                            }
-                        }
-                    }
+                    // FnMut: mutating a captured var mutates the closure
+                    // env (persisting across calls), never the outer
+                    // binding, which was moved/copied at capture time.
                     let rhs_ty = self.infer_expr(value, *line, *col);
                     if matches!(target_expr, Expr::Ident(_)) {
+                        // Assigning to an undeclared variable is E0202, not
+                        // an implicit declaration.
+                        self.check_defined(target, *line, *col);
+                    } else {
+                        // Field/index targets: check the object/index exprs.
+                        self.infer_expr(target_expr, *line, *col);
+                    }
+                    if matches!(target_expr, Expr::Ident(_)) {
                         let lhs_ty = self.lookup(target);
-                        if lhs_ty != Ty::Any && rhs_ty != Ty::Any && !lhs_ty.compat_with(&rhs_ty, &self.c_like_enums) {
+                        if lhs_ty != Ty::Any && rhs_ty != Ty::Any && !self.compat2(&lhs_ty, &rhs_ty) {
                             self.err(
                                 "E0201",
                                 *line,
@@ -1097,6 +2155,16 @@ impl<'a> TypeChecker<'a> {
                             self.check_closure_escape(v, *line, *col);
                         }
                         last_ty = self.infer_expr(v, *line, *col);
+                        if matches!(self.cur_ret, Ty::Dyn(_))
+                            || matches!(&self.cur_ret, Ty::Enum(_, a) if a.iter().any(|x| matches!(x, Ty::Dyn(_))))
+                        {
+                            let cur = self.cur_ret.clone();
+                            if !matches!(last_ty, Ty::Any) && !self.compat2(&cur, &last_ty) {
+                                self.err("E0201", *line, *col,
+                                    format!("return expected {}, got {}", cur.label(), last_ty.label()),
+                                    "impl the trait or fix return type");
+                            }
+                        }
                     } else {
                         last_ty = Ty::Void;
                     }
@@ -1114,7 +2182,9 @@ impl<'a> TypeChecker<'a> {
                 Stmt::While { cond, body } => {
                     self.infer_expr(cond, fn_line, fn_col);
                     self.push_scope();
+                    self.loop_depth += 1;
                     self.check_stmts(body, false, fn_line, fn_col, false);
+                    self.loop_depth -= 1;
                     self.pop_scope();
                     last_ty = Ty::Void;
                 }
@@ -1123,17 +2193,56 @@ impl<'a> TypeChecker<'a> {
                     self.infer_expr(end, fn_line, fn_col);
                     self.push_scope();
                     self.def(var, Ty::Int);
+                    self.loop_depth += 1;
                     self.check_stmts(body, false, fn_line, fn_col, false);
+                    self.loop_depth -= 1;
                     self.pop_scope();
                     last_ty = Ty::Void;
                 }
-                Stmt::Loop { body } | Stmt::Spawn { body } => {
+                Stmt::ForEach { vars, iter, body, line, col } => {
+                    let item_tys = self.iter_item_types(iter, *line, *col);
+                    if item_tys.len() != vars.len() {
+                        self.err("E0201", *line, *col,
+                            format!("for-each binds {} vars but iterator yields {}", vars.len(), item_tys.len()),
+                            "match binding count to iterator");
+                    }
                     self.push_scope();
+                    for (i, v) in vars.iter().enumerate() {
+                        self.def(v, item_tys.get(i).cloned().unwrap_or(Ty::Any));
+                    }
+                    self.loop_depth += 1;
                     self.check_stmts(body, false, fn_line, fn_col, false);
+                    self.loop_depth -= 1;
                     self.pop_scope();
                     last_ty = Ty::Void;
                 }
-                Stmt::Break | Stmt::Continue => {
+                Stmt::Loop { body } => {
+                    self.push_scope();
+                    self.loop_depth += 1;
+                    self.check_stmts(body, false, fn_line, fn_col, false);
+                    self.loop_depth -= 1;
+                    self.pop_scope();
+                    last_ty = Ty::Void;
+                }
+                Stmt::Spawn { body } => {
+                    self.push_scope();
+                    let saved_loop = self.loop_depth;
+                    self.loop_depth = 0;
+                    self.check_stmts(body, false, fn_line, fn_col, false);
+                    self.loop_depth = saved_loop;
+                    self.pop_scope();
+                    last_ty = Ty::Void;
+                }
+                Stmt::Break => {
+                    if self.loop_depth == 0 {
+                        self.err("E0201", fn_line, fn_col, "break outside loop".to_string(), "move inside loop");
+                    }
+                    last_ty = Ty::Void;
+                }
+                Stmt::Continue => {
+                    if self.loop_depth == 0 {
+                        self.err("E0201", fn_line, fn_col, "continue outside loop".to_string(), "move inside loop");
+                    }
                     last_ty = Ty::Void;
                 }
                 Stmt::Expr(e) => {
@@ -1150,6 +2259,73 @@ impl<'a> TypeChecker<'a> {
             }
         }
         last_ty
+    }
+
+
+    /// Item types yielded by a for-each head, unwrapping the
+    /// enumerate/take/skip/zip combinators. Errors are E0201.
+    fn iter_item_types(&mut self, iter: &Expr, line: usize, col: usize) -> Vec<Ty> {
+        if let Expr::MethodCall { receiver, method, args } = iter {
+            match method.as_str() {
+                "enumerate" if args.is_empty() => {
+                    let mut inner = self.iter_item_types(receiver, line, col);
+                    let mut out = vec![Ty::Int];
+                    out.append(&mut inner);
+                    return out;
+                }
+                "take" | "skip" if args.len() == 1 => {
+                    let at = self.infer_expr(&args[0], line, col);
+                    if at != Ty::Any && !at.compat_with(&Ty::Int, &self.c_like_enums) {
+                        self.err("E0201", line, col,
+                            format!("{} count expected i64, got {}", method, at.label()),
+                            "use i64 count");
+                    }
+                    return self.iter_item_types(receiver, line, col);
+                }
+                "zip" if args.len() == 1 => {
+                    let a = self.iter_item_types(receiver, line, col);
+                    let b = self.iter_item_types(&args[0], line, col);
+                    if a.len() != 1 || b.len() != 1 {
+                        self.err("E0201", line, col,
+                            "zip needs two single-item iterables".to_string(),
+                            "zip vecs or strings");
+                        return vec![Ty::Any, Ty::Any];
+                    }
+                    return vec![a[0].clone(), b[0].clone()];
+                }
+                "enumerate" | "take" | "skip" | "zip" => {
+                    self.err("E0201", line, col,
+                        format!("bad {} arguments in for-each head", method),
+                        "enumerate() take(n) skip(n) zip(other)");
+                    return vec![Ty::Any];
+                }
+                _ => {}
+            }
+        }
+        // `for x in &v` / `&mut v` iterate the pointee.
+        let inner = match iter {
+            Expr::Unary { op, operand } if op == "&" || op == "&mut" => operand.as_ref(),
+            other => other,
+        };
+        match self.infer_expr(inner, line, col) {
+            Ty::VecI64 => vec![Ty::Int],
+            Ty::VecF64 => vec![Ty::Float],
+            Ty::VecStr => vec![Ty::Str],
+            Ty::Str | Ty::OwnedString => vec![Ty::Str],
+            Ty::MapI64 => vec![Ty::Str, Ty::Int],
+            ref t if t.vec_elem().is_some() => vec![t.vec_elem().unwrap()],
+            ref t if t.map_kv().is_some() => {
+                let (k, v) = t.map_kv().unwrap();
+                vec![k, v]
+            }
+            Ty::Any => vec![Ty::Any],
+            other => {
+                self.err("E0201", line, col,
+                    format!("{} is not iterable", other.label()),
+                    "iterate Vec<T>/HashMap<K,V>/VecI64/VecF64/VecStr/String/str/MapI64");
+                vec![Ty::Any]
+            }
+        }
     }
 
     fn check_contracts(&mut self, f: &FnDecl, ret_ty: &Ty) {
@@ -1182,6 +2358,53 @@ impl<'a> TypeChecker<'a> {
             }
             self.pop_scope();
         }
+    }
+}
+
+/// Does this statement list guarantee a return value? A top-level
+/// `return`, a trailing expression statement (AIL trailing-expr return),
+/// or an if/else whose branches both guarantee one. Used for the
+/// missing-return diagnostic (E0201, v2 Phase 2) that the auto-fixer
+/// repairs by inserting `return`.
+fn stmts_guarantee_return(stmts: &[Stmt]) -> bool {
+    match stmts.last() {
+        None => false,
+        Some(Stmt::Return { value: Some(_), .. }) => true,
+        Some(Stmt::Expr(_)) => true,
+        Some(Stmt::If {
+            then_body,
+            else_body,
+            ..
+        }) => {
+            !else_body.is_empty()
+                && stmts_guarantee_return(then_body)
+                && stmts_guarantee_return(else_body)
+        }
+        Some(_) => stmts
+            .iter()
+            .any(|s| matches!(s, Stmt::Return { value: Some(_), .. })),
+    }
+}
+
+fn check_missing_return(tc: &mut TypeChecker, f: &FnDecl, ret_ty: &Ty) {
+    if f.body.is_empty() {
+        return;
+    }
+    if matches!(ret_ty, Ty::Void | Ty::Any) {
+        return;
+    }
+    if !stmts_guarantee_return(&f.body) {
+        tc.err(
+            "E0201",
+            f.line,
+            f.col,
+            format!(
+                "function '{}' may exit without returning {}",
+                f.name,
+                ret_ty.label()
+            ),
+            "add return",
+        );
     }
 }
 
@@ -1263,6 +2486,16 @@ pub fn check_program(prog: &ProgramSummary) -> TypeckResult {
         );
     }
 
+    let mut variant_names: HashSet<String> = ["None", "Some", "Ok", "Err"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    for en in &prog.enums {
+        for v in &en.variants {
+            variant_names.insert(v.name.clone());
+        }
+    }
+
     let mut tc = TypeChecker {
         struct_defs,
         enum_defs,
@@ -1272,10 +2505,14 @@ pub fn check_program(prog: &ProgramSummary) -> TypeckResult {
         method_sigs,
         struct_names,
         enum_names,
+        variant_names,
         c_like_enums,
         const_tys,
         scopes: Vec::new(),
+        shape_scopes: Vec::new(),
+        loop_depth: 0,
         closure_vars: HashSet::new(),
+        closure_capturing: HashSet::new(),
         closure_start_scopes: Vec::new(),
         cur_ret: Ty::Void,
         cur_self: None,
@@ -1284,7 +2521,98 @@ pub fn check_program(prog: &ProgramSummary) -> TypeckResult {
         diags: Vec::new(),
     };
 
+    // Cyclic by-value struct containment (E0201): A { b: B }, B { a: A }
+    // has infinite size. References and heap containers break the cycle.
+    {
+        fn base_of(raw: &str) -> Option<String> {
+            let t = raw.trim();
+            if t.starts_with('&') {
+                return None;
+            }
+            let base = t.split('<').next().unwrap_or(t).trim();
+            Some(base.to_string())
+        }
+        let mut state: HashMap<String, u8> = HashMap::new(); // 1=visiting 2=done
+        fn visit(
+            name: &str,
+            defs: &HashMap<String, &StructDecl>,
+            state: &mut HashMap<String, u8>,
+            stack: &mut Vec<String>,
+        ) -> Option<Vec<String>> {
+            match state.get(name).copied().unwrap_or(0) {
+                2 => return None,
+                1 => {
+                    let mut cyc = stack.clone();
+                    cyc.push(name.to_string());
+                    return Some(cyc);
+                }
+                _ => {}
+            }
+            state.insert(name.to_string(), 1);
+            stack.push(name.to_string());
+            if let Some(sd) = defs.get(name) {
+                for (_, fty) in &sd.fields {
+                    if let Some(b) = base_of(fty) {
+                        if defs.contains_key(&b) {
+                            if let Some(c) = visit(&b, defs, state, stack) {
+                                return Some(c);
+                            }
+                        }
+                    }
+                }
+            }
+            stack.pop();
+            state.insert(name.to_string(), 2);
+            None
+        }
+        let mut reported = HashSet::new();
+        for sd in &prog.structs {
+            let mut stack = Vec::new();
+            if let Some(cyc) = visit(&sd.name, &tc.struct_defs, &mut state, &mut stack) {
+                let key = cyc.join("->");
+                if reported.insert(key.clone()) {
+                    tc.err(
+                        "E0201",
+                        1,
+                        1,
+                        format!("cyclic value struct: {}", key),
+                        "box one field via Vec or reference",
+                    );
+                }
+            }
+        }
+    }
+    // Declared-type validation: struct fields, enum payloads, consts.
+    for sd in &prog.structs {
+        tc.cur_type_params = sd.type_params.iter().map(|g| g.name.clone()).collect();
+        tc.cur_self = Some(sd.name.clone());
+        for (_, fty) in &sd.fields {
+            tc.validate_ty(fty, 1, 1);
+        }
+    }
+    for en in &prog.enums {
+        tc.cur_type_params = en.type_params.iter().map(|g| g.name.clone()).collect();
+        tc.cur_self = Some(en.name.clone());
+        for v in &en.variants {
+            for pt in &v.payload_types {
+                tc.validate_ty(pt, 1, 1);
+            }
+        }
+    }
+    tc.cur_type_params.clear();
+    tc.cur_self = None;
+    for c in &prog.consts {
+        tc.validate_ty(&c.ty, 1, 1);
+    }
+
     tc.check_trait_impls(prog);
+
+    // Const initializers: undefined names are E0202 like anywhere else.
+    tc.push_scope();
+    for c in &prog.consts {
+        tc.infer_expr(&c.value, 1, 1);
+    }
+    tc.pop_scope();
 
     for f in &prog.functions {
         if f.body.is_empty() && f.pre_conds.is_empty() && f.post_conds.is_empty() {
@@ -1295,12 +2623,19 @@ pub fn check_program(prog: &ProgramSummary) -> TypeckResult {
         let ret_ty = parse_ty(&f.return_type, &tc.struct_names, &tc.enum_names, &tc.cur_type_params, None);
         tc.cur_ret = ret_ty.clone();
         tc.closure_vars.clear();
+        tc.closure_capturing.clear();
         tc.push_scope();
         for (pn, pt) in &f.param_types {
             let sty = parse_ty(pt, &tc.struct_names, &tc.enum_names, &tc.cur_type_params, None);
             tc.def(pn, sty);
+            if let Some(sh) = parse_tensor_shape(pt) {
+                tc.def_shape(pn, sh);
+            }
+            tc.validate_ty(pt, f.line, f.col);
         }
+        tc.validate_ty(&f.return_type, f.line, f.col);
         tc.check_contracts(f, &ret_ty);
+        check_missing_return(&mut tc, f, &ret_ty);
         if !f.body.is_empty() {
             tc.check_stmts(&f.body, true, f.line, f.col, true);
         }
@@ -1314,15 +2649,33 @@ pub fn check_program(prog: &ProgramSummary) -> TypeckResult {
             }
             tc.cur_self = Some(imp.target.clone());
             tc.cur_type_params = m.type_params.iter().map(|g| g.name.clone()).collect();
+            // Impl on generic type: its type params (T) are in scope.
+            if let Some(sd) = tc.struct_defs.get(&imp.target).copied() {
+                for g in &sd.type_params {
+                    tc.cur_type_params.insert(g.name.clone());
+                }
+            }
+            if let Some(ed) = tc.enum_defs.get(&imp.target).copied() {
+                for g in &ed.type_params {
+                    tc.cur_type_params.insert(g.name.clone());
+                }
+            }
             let ret_ty = parse_ty(&m.return_type, &tc.struct_names, &tc.enum_names, &tc.cur_type_params, Some(&imp.target));
             tc.cur_ret = ret_ty.clone();
             tc.closure_vars.clear();
+        tc.closure_capturing.clear();
             tc.push_scope();
             for (pn, pt) in &m.param_types {
                 let sty = parse_ty(pt, &tc.struct_names, &tc.enum_names, &tc.cur_type_params, Some(&imp.target));
                 tc.def(pn, sty);
+                if let Some(sh) = parse_tensor_shape(pt) {
+                    tc.def_shape(pn, sh);
+                }
+                tc.validate_ty(pt, m.line, m.col);
             }
+            tc.validate_ty(&m.return_type, m.line, m.col);
             tc.check_contracts(m, &ret_ty);
+            check_missing_return(&mut tc, m, &ret_ty);
             if !m.body.is_empty() {
                 tc.check_stmts(&m.body, true, m.line, m.col, true);
             }

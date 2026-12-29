@@ -1,0 +1,70 @@
+
+fn main() -> i64 {
+    let mut m = map_i64_new();
+    // Phase 1: Insert 300 distinct keys (triggers multiple table doublings)
+    for i in 0..300 {
+        let k = f"key_{i}";
+        m.set(k, i * 10 + 1);
+    }
+    assert_eq(m.len(), 300);
+
+    // Phase 2: Delete 200 keys (heavy tombstone creation)
+    for i in 0..200 {
+        let k = f"key_{i}";
+        assert(m.del(k), "expected delete to succeed");
+    }
+    assert_eq(m.len(), 100);
+    assert(!m.del("key_0"), "double delete must return false");
+    assert(!m.has("key_199"), "deleted key must not exist");
+    assert(m.has("key_200"), "live key must exist");
+    assert_eq(m.get("key_250"), 2501);
+
+    // Phase 3: Re-insert 150 previously deleted keys + 100 brand-new keys (triggers rehash over tombstones)
+    for i in 0..150 {
+        let k = f"key_{i}";
+        m.set(k, i * 100);
+    }
+    for i in 300..400 {
+        let k = f"key_{i}";
+        m.set(k, i + 7);
+    }
+    assert_eq(m.len(), 350);
+
+    // Phase 4: Overwrite existing live keys (must not create duplicates or change len)
+    for i in 200..250 {
+        let k = f"key_{i}";
+        m.set(k, i * 2);
+    }
+    assert_eq(m.len(), 350);
+
+    // Verify exact key equality, no lost keys, no duplicate keys
+    for i in 0..150 {
+        let k = f"key_{i}";
+        assert(m.has(k), "reinserted key missing");
+        assert_eq(m.get(k), i * 100);
+    }
+    for i in 150..200 {
+        let k = f"key_{i}";
+        assert(!m.has(k), "deleted key resurrected");
+        assert_eq(m.get(k), 0);
+    }
+    for i in 200..250 {
+        let k = f"key_{i}";
+        assert(m.has(k), "overwritten key missing");
+        assert_eq(m.get(k), i * 2);
+    }
+    for i in 250..300 {
+        let k = f"key_{i}";
+        assert(m.has(k), "untouched key missing");
+        assert_eq(m.get(k), i * 10 + 1);
+    }
+    for i in 300..400 {
+        let k = f"key_{i}";
+        assert(m.has(k), "new key missing");
+        assert_eq(m.get(k), i + 7);
+    }
+
+    let ks = m.keys();
+    assert_eq(ks.len(), 350);
+    0
+}

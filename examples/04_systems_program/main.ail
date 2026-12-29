@@ -2,7 +2,7 @@ use std::alloc;
 use std::sync;
 use std::io;
 
-fn main() -> i64 {
+@unsafe fn main() -> i64 {
     // Deterministic zero-GC arena allocation
     let mut arena = make_arena(4096);
     let ptr = arena_alloc(&mut arena, 64);

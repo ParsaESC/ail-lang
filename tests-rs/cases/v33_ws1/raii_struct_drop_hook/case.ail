@@ -1,0 +1,33 @@
+
+        struct BufferHolder {
+            id: i64,
+            data: Tensor<f64, [2, 2]>,
+            items: VecI64,
+        }
+
+        impl BufferHolder {
+            fn drop(&mut self) {
+                println(self.id);
+            }
+        }
+
+        fn run_holder() {
+            let mut v = vec_i64_new();
+            vec_i64_push(&mut v, 99);
+            let h = BufferHolder {
+                id: 777,
+                data: tensor_ones(2, 2),
+                items: v,
+            };
+            let _s = h.data.sum();
+        }
+
+        fn main() -> i64 {
+            alloc_live_reset();
+            run_holder();
+            let live = alloc_live_count();
+            println(live);
+            assert_eq(live, 0);
+            return 0;
+        }
+        

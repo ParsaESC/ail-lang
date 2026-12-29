@@ -1,0 +1,5 @@
+# Frozen from tests/test_v32_fixes.py::test_p1_2_loop_carried_use_after_move_rejected
+source=tests/test_v32_fixes.py::test_p1_2_loop_carried_use_after_move_rejected
+mode=check
+expect=error
+code=E0401

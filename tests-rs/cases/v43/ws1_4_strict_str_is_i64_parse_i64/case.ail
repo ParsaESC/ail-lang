@@ -1,0 +1,15 @@
+
+fn main() -> i64 {
+    assert(!str_is_i64("   42"), "leading spaces rejected");
+    assert_eq(str_parse_i64("   42"), 0);
+    assert(!str_is_i64("\t7"), "leading tab rejected");
+    assert(!str_is_i64("999999999999999999999999999"), "positive overflow rejected");
+    assert_eq(str_parse_i64("999999999999999999999999999"), 0);
+    assert(!str_is_i64("-999999999999999999999999999"), "negative overflow rejected");
+    assert_eq(str_parse_i64("-999999999999999999999999999"), 0);
+    assert(str_is_i64("-42"), "valid negative");
+    assert_eq(str_parse_i64("-42"), -42);
+    assert(str_is_i64("9223372036854775807"), "INT64_MAX valid");
+    assert(!str_is_i64("9223372036854775808"), "INT64_MAX+1 rejected");
+    0
+}

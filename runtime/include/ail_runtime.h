@@ -95,6 +95,7 @@ int64_t ail_vec_i64_len(const AilVecI64* v);
 int64_t ail_vec_i64_pop(AilVecI64* v);
 void ail_vec_i64_clear(AilVecI64* v);
 void ail_vec_i64_free(AilVecI64* v);
+AilVecI64 ail_vec_i64_clone(const AilVecI64* v);
 
 typedef struct { double* data; int64_t len; int64_t cap; } AilVecF64;
 AilVecF64 ail_vec_f64_new(void);
@@ -104,6 +105,7 @@ void ail_vec_f64_set(AilVecF64* v, int64_t idx, double val);
 int64_t ail_vec_f64_len(const AilVecF64* v);
 void ail_vec_f64_clear(AilVecF64* v);
 void ail_vec_f64_free(AilVecF64* v);
+AilVecF64 ail_vec_f64_clone(const AilVecF64* v);
 
 /* ── Owned String Vector (VecStr) ──────────────────────────────────── */
 typedef struct { char** data; int64_t len; int64_t cap; } AilVecStr;
@@ -195,6 +197,7 @@ int64_t ail_str_find(const char* s, const char* needle);
 const char* ail_str_slice(const char* s, int64_t start, int64_t end);
 AilVecStr ail_str_split_lines(const char* s);
 int64_t ail_str_byte_at(const char* s, int64_t idx);
+int64_t ail_str_char_len(const char* s, int64_t idx);
 bool ail_str_is_i64(const char* s);
 int64_t ail_str_parse_i64(const char* s);
 int64_t ail_str_hash(const char* s);

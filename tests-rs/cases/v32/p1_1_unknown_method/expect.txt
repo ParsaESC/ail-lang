@@ -1,0 +1,5 @@
+# Frozen from tests/test_v32_fixes.py::test_p1_1_unknown_method_rejected
+source=tests/test_v32_fixes.py::test_p1_1_unknown_method_rejected
+mode=check
+expect=error
+code=E0202

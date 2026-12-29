@@ -1,0 +1,23 @@
+
+@fs fn main() -> i64 {
+    let w = safetensors_load_named("multi.safetensors", "weights.f64");
+    assert_near(w.sum(), 7.0, 1e-12);
+
+    let b = safetensors_load_named("multi.safetensors", "bias_f32");
+    assert_near(b.sum(), 4.5, 1e-6);
+
+    // Default loader skips __metadata__ and loads first tensor
+    let first = safetensors_load("multi.safetensors");
+    assert_near(first.sum(), 7.0, 1e-12);
+
+    // Missing name, malformed JSON, and OOB offsets must safely return empty tensor
+    let missing = safetensors_load_named("multi.safetensors", "does_not_exist");
+    assert_near(missing.sum(), 0.0, 1e-12);
+
+    let bad = safetensors_load("bad_json.safetensors");
+    assert_near(bad.sum(), 0.0, 1e-12);
+
+    let oob = safetensors_load("oob.safetensors");
+    assert_near(oob.sum(), 0.0, 1e-12);
+    return 0;
+}

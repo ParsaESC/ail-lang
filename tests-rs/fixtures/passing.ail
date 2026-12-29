@@ -1,0 +1,24 @@
+fn add(a: i64, b: i64) -> i64 {
+    return a + b;
+}
+
+@test
+fn test_add() {
+    assert_eq(add(2, 3), 5);
+    assert(add(-1, 1) == 0, "additive inverse");
+}
+
+@prop(50)
+fn prop_add_commutes(a: i64, b: i64) -> bool {
+    return add(a, b) == add(b, a);
+}
+
+@prop
+fn prop_bool_and_float(x: bool, y: f64) -> bool {
+    return y == y;
+}
+
+fn main() -> i64 {
+    println("passing fixture main");
+    return 0;
+}

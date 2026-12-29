@@ -1,0 +1,46 @@
+
+fn main() -> i64 {
+    let mut s = string_new("START:");
+    assert(!s.is_empty(), "non-empty after init");
+    assert_eq(s.len(), 6);
+
+    // Build > 64 KB (70,000+ bytes) with zero 4095-byte ring-buffer truncation
+    for _i in 0..1094 {
+        s.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    }
+    assert(s.len() > 65536, "String must exceed 64 KB");
+    assert_eq(s.len(), 6 + 1094 * 64);
+    assert(str_starts_with(s.as_str(), "START:0123456789"), "prefix preserved");
+
+    // Clone independence + inner-scope RAII drop order
+    if true {
+        let mut c = s.clone();
+        assert(c.eq(s), "clone equals original");
+        c.push_str(":CLONE_TAIL");
+        assert(!c.eq(s), "mutated clone differs from original");
+        assert_eq(c.len(), s.len() + 11);
+        c.clear();
+        assert(c.is_empty(), "cleared clone is empty");
+        assert_eq(c.len(), 0);
+        // Original must be completely unaffected
+        assert_eq(s.len(), 6 + 1094 * 64);
+    }
+    // Original still valid after inner clone dropped
+    assert_eq(s.len(), 6 + 1094 * 64);
+
+    // Self-aliasing push_str(as_str()) across realloc
+    let mut alias = string_from("abc123");
+    for _i in 0..6 {
+        alias.push_str(alias.as_str());
+    }
+    assert_eq(alias.len(), 6 * 64);
+    assert(str_starts_with(alias.as_str(), "abc123abc123"), "self-alias preserved");
+
+    // .eq with both String and str
+    let a = string_from("hello");
+    let b = string_new("hello");
+    assert(a.eq(b), "String.eq(String)");
+    assert(a.eq("hello"), "String.eq(str)");
+    assert(!a.eq("world"), "String.eq mismatch");
+    0
+}

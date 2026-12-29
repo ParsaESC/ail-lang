@@ -1,0 +1,2 @@
+enum Color { Red, Blue }
+fn f() -> Color { return Color::Purple; }

@@ -1,0 +1,6 @@
+# Frozen from tests/test_v32_fixes.py::test_p0_1_tensor_fusion_preserves_negative_fma
+source=tests/test_v32_fixes.py::test_p0_1_tensor_fusion_preserves_negative_fma
+mode=run
+expect=ok
+stdout_contains=fma_ok
+note=generated-C substring asserts (ail_tensor_fma/ail_tensor_fma_relu) not extracted; run behavior only

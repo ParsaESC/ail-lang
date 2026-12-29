@@ -1,0 +1,9 @@
+// Broken on purpose: typoed function name (E0202). Fix renames it.
+fn compute_total() -> i64 {
+    return 42;
+}
+
+fn main() -> i64 {
+    println(compute_totl());
+    return 0;
+}

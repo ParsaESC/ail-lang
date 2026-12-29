@@ -1,0 +1,22 @@
+
+fn sum_even_up_to(n: i64) -> i64 {
+    if n <= 0 {
+        return 0;
+    }
+    let mut acc = 0;
+    let mut i = 0;
+    while i < n {
+        i += 1;
+        if i % 2 != 0 {
+            continue;
+        }
+        acc += i;
+        if acc > 100 {
+            break;
+        }
+    }
+    return acc;
+}
+fn main() -> i64 {
+    return sum_even_up_to(10);
+}

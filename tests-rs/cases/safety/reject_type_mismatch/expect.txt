@@ -1,0 +1,5 @@
+# Frozen from tests/test_safety_and_conformance.py::test_reject_type_mismatch
+source=tests/test_safety_and_conformance.py::test_reject_type_mismatch
+mode=check
+expect=error
+code=E0201

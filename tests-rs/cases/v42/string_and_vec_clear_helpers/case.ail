@@ -1,0 +1,23 @@
+
+fn main() -> i64 {
+    assert(str_starts_with("SET k 42", "SET "), "starts_with");
+    assert_eq(str_find("hello world", "world"), 6);
+    assert_eq(str_find("hello", "xyz"), -1);
+    assert(str_eq(str_slice("abcdef", 1, 4), "bcd"), "slice");
+    assert_eq(str_byte_at("A", 0), 65);
+    assert_eq(str_byte_at("A", 5), -1);
+    assert(str_is_i64("-1234"), "is_i64");
+    assert(!str_is_i64("12ab"), "not_i64");
+    assert_eq(str_parse_i64("-1234"), -1234);
+    assert_eq(str_hash("same"), str_hash("same"));
+    assert(str_hash("a") != str_hash("b"), "hash diff");
+
+    let mut v = vec_i64_new();
+    v.push(10);
+    v.push(20);
+    assert_eq(v.len(), 2);
+    v.clear();
+    assert_eq(v.len(), 0);
+    println("WS1_HELPERS_OK");
+    0
+}

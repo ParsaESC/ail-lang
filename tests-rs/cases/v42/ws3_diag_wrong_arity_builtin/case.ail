@@ -1,0 +1,1 @@
+fn main() -> i64 { let v = vec_i64_new(); vec_i64_push(&mut v); return 0; }

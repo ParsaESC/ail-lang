@@ -5,5 +5,5 @@ lock_version = 1
 name = "log_analyzer"
 version = "0.1.0"
 path = "."
-sha256 = "46fa0bf4757516d2871a0b7a66d5a5cd7ba53abe4dc670645822cb26f4e1d25b"
+sha256 = "7871754e9fe91b9f9b935bcf25a53fe4954e9b6ee33e239a1f05f38e8dd4905e"
 files = 3

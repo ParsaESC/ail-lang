@@ -1,5 +1,10 @@
 # AIL Public Compiler Developer API Reference (`API_VERSION = "1.0.0"`)
 
+> **Historical (pre-v2):** this document describes the retired Python
+> compiler era. Python was deleted in v2 Phase 2; see GAPS.md and
+> PLAN_V2.md for current truth. Kept as record, not current claims.
+
+
 All public plugin contracts live in `ailc.api`:
 
 ## `CompilerPass` & `PassRegistry`

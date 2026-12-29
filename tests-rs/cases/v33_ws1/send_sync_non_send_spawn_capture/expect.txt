@@ -1,0 +1,5 @@
+# Frozen from tests/test_v33_ws1_raii.py::test_send_sync_rejects_non_send_capture_in_spawn
+source=tests/test_v33_ws1_raii.py::test_send_sync_rejects_non_send_capture_in_spawn
+mode=check
+expect=error
+code=E0501

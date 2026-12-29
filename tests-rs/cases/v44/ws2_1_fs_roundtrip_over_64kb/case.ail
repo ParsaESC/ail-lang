@@ -1,0 +1,41 @@
+
+@fs fn main() -> i64 {
+    let p1 = "alpha.txt";
+    let p2 = "big.txt";
+    let pm = "does_not_exist.txt";
+    let dir = ".";
+
+    assert(!fs_exists(p1), "file should not exist initially");
+    assert(fs_write_string(p1, "hello from ail v4.4.0"), "write alpha.txt");
+    assert(fs_exists(p1), "alpha.txt must exist");
+
+    let content = fs_read_to_string(p1);
+    assert(content.eq("hello from ail v4.4.0"), "read alpha.txt matches");
+
+    // Write & read > 64 KB file with owned String
+    let mut big = string_new("");
+    for _i in 0..1100 {
+        big.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    }
+    assert(big.len() > 65536, "big payload > 64KB");
+    assert(fs_write_string(p2, big.as_str()), "write big.txt");
+    let big_back = fs_read_to_string(p2);
+    assert_eq(big_back.len(), big.len());
+    assert(big_back.eq(big), "big.txt >64KB round-trip exact match");
+
+    // List directory: expect 2 files (alpha.txt, big.txt)
+    let entries = fs_list_dir(dir);
+    assert_eq(entries.len(), 2);
+
+    // Missing file: fs_exists is false and fs_read_to_string returns empty String without leaking
+    assert(!fs_exists(pm), "missing file does not exist");
+    let empty_missing = fs_read_to_string(pm);
+    assert(empty_missing.is_empty(), "missing file yields empty String");
+
+    // Remove both files
+    assert(fs_remove(p1), "remove alpha.txt");
+    assert(fs_remove(p2), "remove big.txt");
+    assert(!fs_exists(p1), "alpha.txt removed");
+    assert(!fs_remove(pm), "removing missing file returns false");
+    0
+}

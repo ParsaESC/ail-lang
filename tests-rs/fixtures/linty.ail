@@ -1,0 +1,14 @@
+struct bad_name {
+    x: i64
+}
+
+fn BadFunction() -> i64 {
+    let mut never_mutated = 1;
+    let unused_value = 2;
+    let _ignored = 3;
+    return never_mutated;
+}
+
+fn main() -> i64 {
+    return BadFunction();
+}

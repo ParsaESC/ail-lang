@@ -1,0 +1,5 @@
+# Frozen from tests/test_safety_and_conformance.py::test_reject_tensor_matmul_shape_mismatch
+source=tests/test_safety_and_conformance.py::test_reject_tensor_matmul_shape_mismatch
+mode=check
+expect=error
+code=E0301

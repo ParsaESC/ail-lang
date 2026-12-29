@@ -1,0 +1,27 @@
+// Phase 3 slice 4: lifetimes-lite fixture (run, compare stdout).
+// Borrowed-view struct fields and reference returns tied to an input
+// with explicit 'a annotations; dangling returns are E0402 (see
+// toolchain negatives).
+
+struct View<'a> { data: &'a VecI64 }
+
+fn view_of<'a>(v: &'a VecI64) -> View<'a> {
+    return View { data: v };
+}
+
+fn pick<'a>(a: &'a i64, b: &'a i64) -> &'a i64 {
+    return a;
+}
+
+fn main() {
+    let mut v = vec_i64_new();
+    vec_i64_push(&mut v, 7);
+    vec_i64_push(&mut v, 8);
+    let view = view_of(&v);
+    println(view.data[1]);
+    let direct = View { data: &v };
+    println(direct.data[0]);
+    let x = 3;
+    let y = 4;
+    println(*pick(&x, &y));
+}

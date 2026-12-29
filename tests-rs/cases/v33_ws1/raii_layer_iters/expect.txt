@@ -1,0 +1,5 @@
+# Frozen from tests/test_v33_ws1_raii.py::test_asan_ubsan_zero_leaks_and_zero_double_frees
+source=tests/test_v33_ws1_raii.py::test_asan_ubsan_zero_leaks_and_zero_double_frees
+mode=run
+expect=ok
+note=ASan/UBSan stderr asserts not extracted; run behavior only

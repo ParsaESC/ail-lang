@@ -1,0 +1,5 @@
+# Frozen from tests/test_v32_fixes.py::test_p0_5_llvm_control_flow_verified_with_opt
+source=tests/test_v32_fixes.py::test_p0_5_llvm_control_flow_verified_with_opt
+mode=check
+expect=ok
+note=Python asserted LLVM target compiles + opt -passes=verify; frozen as check-ok (no LLVM mode in runner)

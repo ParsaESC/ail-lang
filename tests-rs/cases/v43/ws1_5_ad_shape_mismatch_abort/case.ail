@@ -1,0 +1,9 @@
+
+fn main() -> i64 {
+    let t = tape_new();
+    let a = ad_var(t, tensor_zeros(2, 2), true);
+    let b = ad_var(t, tensor_zeros(2, 3), true);
+    let c = ad_add(t, a, b);
+    ad_backward(t, c);
+    0
+}

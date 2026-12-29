@@ -1,0 +1,42 @@
+// Effects fixture (v2 Phase 3 slice 5): capability annotations are
+// checked transitively. Pure fns cannot touch fs/net/proc/env/unsafe;
+// main declares the entry grant.
+@fs fn write_note(path: str, body: str) -> bool {
+    return fs_write_string(path, body);
+}
+
+@fs fn read_note(path: str) -> String {
+    return fs_read_to_string(path);
+}
+
+@fs @env fn note_roundtrip(path: str) -> i64 {
+    let who = env_get("AIL_EFFECTS_FIXTURE");
+    let ok = write_note(path, "hello effects");
+    if !ok {
+        return -1;
+    }
+    let text = read_note(path);
+    println(text.as_str());
+    println(who.len());
+    return text.len();
+}
+
+fn pure_double(x: i64) -> i64 {
+    return x * 2;
+}
+
+@fs fn with_closure(path: str) -> i64 {
+    // Closure bodies inherit the enclosing fn's declared effects.
+    let load = || read_note(path).len();
+    return load();
+}
+
+@fs @env fn main() {
+    let path = "/tmp/ail_effects_fixture.txt";
+    println(note_roundtrip(path));
+    println(with_closure(path));
+    println(pure_double(21));
+    spawn {
+        println(pure_double(1));
+    }
+}

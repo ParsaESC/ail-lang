@@ -1,0 +1,22 @@
+fn double(x: i64) -> i64 {
+    return x * 2;
+}
+
+@test
+fn test_intentionally_fails() {
+    assert_eq(double(21), 43);
+}
+
+@test
+fn test_still_runs_after_failure() {
+    assert_eq(double(2), 4);
+}
+
+@prop(50)
+fn prop_always_positive(x: i64) -> bool {
+    return x > 0;
+}
+
+fn main() -> i64 {
+    return 0;
+}

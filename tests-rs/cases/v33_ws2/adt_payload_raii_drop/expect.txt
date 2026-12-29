@@ -1,0 +1,5 @@
+# Frozen from tests/test_v33_ws2_language.py::test_adt_payload_raii_drop_zero_leaks
+source=tests/test_v33_ws2_language.py::test_adt_payload_raii_drop_zero_leaks
+mode=run
+expect=ok
+stdout_exact=0

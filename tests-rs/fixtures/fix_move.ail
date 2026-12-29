@@ -1,0 +1,8 @@
+// Broken on purpose: use of moved value (E0401). Fix inserts .clone().
+fn main() -> i64 {
+    let a = string_new("x");
+    let b = a;
+    println(a.as_str());
+    println(b.as_str());
+    return 0;
+}

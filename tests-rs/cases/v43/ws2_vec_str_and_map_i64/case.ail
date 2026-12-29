@@ -1,0 +1,49 @@
+
+fn main() -> i64 {
+    // 1. VecStr owned heap strings + array literal + clone + pop + clear
+    let mut vs = ["alpha", "beta"];
+    vs.push(f"gamma:{1 + 2}");
+    assert_eq(vs.len(), 3);
+    assert(str_eq(vs[0], "alpha"), "idx 0");
+    assert(str_eq(vs.get(2), "gamma:3"), "get 2");
+    vs.set(1, "BETA");
+    assert(str_eq(vs.get(1), "BETA"), "set 1");
+    let popped = vs.pop();
+    assert(str_eq(popped, "gamma:3"), "pop");
+    assert_eq(vs.len(), 2);
+    let vs2 = vs.clone();
+    assert_eq(vs2.len(), 2);
+    assert(str_eq(vs2.get(1), "BETA"), "clone");
+    vs.clear();
+    assert_eq(vs.len(), 0);
+
+    // 2. MapI64 owned hash map with rehash (> 40 keys), overwrite, delete, tombstones, keys(), clone()
+    let mut m = map_i64_new();
+    for i in 0..50 {
+        let k = f"key_{i}";
+        m.set(k, i * 10);
+    }
+    assert_eq(m.len(), 50);
+    assert(m.has("key_0"), "has key_0");
+    assert(m.has("key_49"), "has key_49");
+    assert(!m.has("key_99"), "not has key_99");
+    assert_eq(m.get("key_25"), 250);
+    // Overwrite existing key
+    let inserted = m.set("key_25", 999);
+    assert(!inserted, "overwrite returns false");
+    assert_eq(m.get("key_25"), 999);
+    assert_eq(m.len(), 50);
+    // Delete & tombstone reuse
+    assert(m.del("key_25"), "del existing");
+    assert(!m.del("key_25"), "del missing");
+    assert(!m.has("key_25"), "gone after del");
+    assert_eq(m.len(), 49);
+    let keys = m.keys();
+    assert_eq(keys.len(), 49);
+    let m2 = m.clone();
+    assert_eq(m2.len(), 49);
+    assert_eq(m2.get("key_49"), 490);
+    m.clear();
+    assert_eq(m.len(), 0);
+    0
+}

@@ -1,0 +1,4 @@
+# Frozen from tests/test_v33_ws1_raii.py::test_nll_borrow_expires_after_last_use
+source=tests/test_v33_ws1_raii.py::test_nll_borrow_expires_after_last_use
+mode=run
+expect=ok

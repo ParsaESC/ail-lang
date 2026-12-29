@@ -83,7 +83,7 @@ All owned heap types automatically invoke their C11 destructor on scope exit (LI
 | `E0501` | Concurrency | Unsynchronized mutable capture inside `spawn` |
 | `E0603` | Backend | Unsupported backend feature, invalid compile mode, or non-`Copy`/escaping closure capture |
 
-### 4.2 Compact JSON Schema (`ail check --json --compact`)
+### 4.2 Compact JSON Schema (`ailc-rs check --compact-json`)
 Exit code is `0` when `"ok": true` and `1` whenever `"ok": false` (including lexer errors).
 ```json
 {

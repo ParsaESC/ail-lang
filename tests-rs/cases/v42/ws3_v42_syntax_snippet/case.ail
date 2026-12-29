@@ -1,0 +1,12 @@
+
+struct Pt { x: i64, y: i64 }
+fn double(n: i64) -> i64 = n * 2;
+fn main() -> i64 {
+    let x: i64 = 7;
+    let y: i64 = double(x);
+    let p = Pt { x, y };
+    let msg = f"pt=({p.x},{p.y})";
+    println(msg);
+    let f: fn(i64) -> i64 = |z| z + x;
+    return f(p.y);
+}

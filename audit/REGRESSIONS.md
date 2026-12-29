@@ -1,5 +1,10 @@
 # AIL v3.1.0 Performance Regression Audit (`audit/REGRESSIONS.md`)
 
+> **Historical (pre-v2):** this document describes the retired Python
+> compiler era. Python was deleted in v2 Phase 2; see GAPS.md and
+> PLAN_V2.md for current truth. Kept as record, not current claims.
+
+
 ## Summary of v2.0.0 -> v3.0.0 Regressions & v3.1.0 Fixes
 
 In v3.0.0, four workloads regressed or underperformed relative to v2.0.0 while being mislabeled in the v3.0.0 summary table. All four were root-caused, fixed in `runtime/src/ail_runtime.c` and `ailc/linker.py`, and re-measured live on this host (Intel Xeon Platinum 8481C, 2 vCPUs, AVX-512F/FMA, 5 runs each).

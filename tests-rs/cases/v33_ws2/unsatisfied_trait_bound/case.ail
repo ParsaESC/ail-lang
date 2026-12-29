@@ -1,0 +1,8 @@
+
+        trait Measurable {
+            fn measure(&self) -> i64;
+        }
+        struct Plain { x: i64 }
+        fn call_m<T: Measurable>(p: T) -> i64 { return p.measure(); }
+        fn main() -> i64 { return call_m(Plain { x: 1 }); }
+        

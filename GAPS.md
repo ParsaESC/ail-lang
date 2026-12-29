@@ -109,9 +109,9 @@ This document separates what is **implemented & verified by execution**, **emitt
 - **Remaining Phase 2+ Roadmap Items**: Full native codegen / MIR ownership checking in `ailc-rs` (currently Stage 4 static type + arity checking with 100% parity across all `.ail` sources) and live MinGW cross-compilation on Windows runners remain slated for Phase 2.
 
 ## v4.5.0 Honest Status & Remaining Gaps
-- **Windows Runtime Header Guards (`runtime/src/ail_runtime.c`)**: All POSIX-only headers (`unistd.h`, `fcntl.h`, `sys/resource.h`, `sys/socket.h`, `sys/select.h`, `sys/epoll.h`, `netinet/*`, `arpa/inet.h`, `dirent.h`, `sys/wait.h`) are guarded under `#ifdef _WIN32` / `#else`, and `<immintrin.h>` is guarded under `#if defined(__x86_64__) || defined(_M_X64)`. `ail_fs_read_string` checks `ferror(f)` and resets the buffer on read error (callers should check `fs_exists(path)` to distinguish missing/unreadable files from 0-byte files). Note: `x86_64-w64-mingw32-gcc` is not installed on the Linux release-verification host, so MinGW cross-compilation was not executed live here; Windows `#ifdef _WIN32` paths were audited statically.
+- **Windows Runtime Header Guards (`runtime/src/ail_runtime.c`)**: All POSIX-only headers (`unistd.h`, `fcntl.h`, `sys/resource.h`, `sys/socket.h`, `sys/select.h`, `netinet/*`, `arpa/inet.h`, `dirent.h`, `sys/wait.h`) are guarded under `#ifdef _WIN32` / `#else`, and `<immintrin.h>` is guarded under `#if defined(__x86_64__) || defined(_M_X64)`. `ail_fs_read_string` checks `ferror(f)` and resets the buffer on read error (callers should check `fs_exists(path)` to distinguish missing/unreadable files from 0-byte files). Note: `x86_64-w64-mingw32-gcc` is not installed on the Linux release-verification host, so MinGW cross-compilation was not executed live here; Windows `#ifdef _WIN32` paths were audited statically.
 - **Bounded, Allocation-Safe `std::json` (`stdlib/json.ail`)**: Strict RFC 8259 validator (`json_is_valid`), escaper (`json_escape`), and top-level object lookup (`json_has_key`, `json_get_str`, `json_get_i64`) with `AIL_MAX_JSON_DEPTH = 64` cap so deeply nested hostile inputs return `false`/empty with zero stack overflow, zero UB, and zero leaks.
-- **Cross-Platform TCP (`std::net`, `stdlib/net.ail`)**: Blocking + timeout TCP sockets (`net_tcp_listen`, `net_tcp_accept`, `net_tcp_connect`, `net_tcp_send`, `net_tcp_recv`, `net_tcp_close`) with POSIX sockets and `#ifdef _WIN32` Winsock2 (`WSAStartup`). Legacy `ail_http_serve` remains Linux `epoll`-only (`-1` on `_WIN32`).
+- **Cross-Platform TCP (`std::net`, `stdlib/net.ail`)**: Blocking + timeout TCP sockets (`net_tcp_listen`, `net_tcp_accept`, `net_tcp_connect`, `net_tcp_send`, `net_tcp_recv`, `net_tcp_close`) with POSIX sockets and `#ifdef _WIN32` Winsock2 (`WSAStartup`). Legacy `ail_http_serve` is a portable POSIX `poll()` server (`-1` on `_WIN32`).
 
 ## v4.4.0 Honest Status & Remaining Gaps
 - **Owned RAII `String` (`AilString`)**: Implemented across runtime, HIR, MIR (non-`Copy` move/borrow/immutability/closure-capture checks), LIR, C11 backend, and `ailc-rs` Stage 4. Supports arbitrary lengths (> 64 KB, no 4095-byte ring-buffer truncation) and arbitrary simultaneous live values (no 32-slot ring-buffer overwrite), with automatic `ail_string_free` on scope exit.
@@ -236,3 +236,538 @@ This document separates what is **implemented & verified by execution**, **emitt
   - Cross-platform zero-cargo installers (`scripts/install.sh` for Linux/macOS, `scripts/install.ps1` for Windows PowerShell) with `--from-source` and `--verify-sha256` support, plus zero-cargo Homebrew formula template (`packaging/homebrew/ail.rb`).
   - Public launch documentation: rewritten `README.md` (5-minute quickstart + honest 20-task benchmark table), `docs/INTEROP.md` (C ABI & Python `ctypes`), and `CHANGELOG.md` (`v3.1.0` -> `v1.0.0-rc1`).
   - Native `ailc-rs --version` / `-V` flag and synchronized `1.0.0-rc1` version across Python `ailc`, `ailc-rs`, `AIL_SPEC_MINI.md`, and `GAPS.md`.
+
+## v2 Phase 1 — Honesty Fixes (branch `feat/v2-python-free-selfhost`, 2026-12-29)
+
+- **Unknown attributes no longer silently pass**: ailc-rs previously skipped
+  every attribute except `@pre`/`@post`/`@diff`. Now unknown attributes are a
+  hard `E0002` error (exit 1, compact-JSON shape unchanged), and
+  known-but-unimplemented `@derive`/`@test`/`@prop`/`@bench`/`@kernel` error
+  as "not yet supported in ailc-rs (planned for v2 Phase 2)". `@pre`/`@post`
+  require a parenthesized condition, `@diff` takes no arguments,
+  `@pre`/`@post`/`@diff` are fn-only, and attributes on impl methods error
+  (contracts/diff are not carried on methods yet). By design this makes
+  `examples/05_generic_library` (`@derive`), `examples/07_gpu_kernel`
+  (`@kernel`), and `tools/ail_kv` (`@prop`/`@test`) fail `ailc-rs check`
+  until Phase 2 implements those attributes; the other 58 repo `.ail` files
+  under `examples/ apps/ stdlib/ tools/ frameworks/` still pass. Regression
+  coverage: `tests-rs/check_honesty.sh` (12 cases).
+- **`spawn`/`async` are sequential, and now say so**: `spawn` bodies execute
+  inline in the C11 backend (not on a thread) and `async fn`/`.await` are
+  parsed but never lowered. Because `examples/03_async_web_server` and
+  `examples/04_systems_program` rely on the current sequential behavior,
+  Phase 1 keeps the behavior and emits loud stderr warnings from
+  `check`/`build`/`run`/`emit-c` (`W0601` spawn, `W0602` async/await; exit
+  code unchanged, `--compact-json` stdout unaffected). Real threads/async
+  are not implemented. MCP/LSP do not surface these warnings yet.
+- **Auto-fix scope correction**: the native Rust auto-fixer covers 3 fix
+  classes (missing semicolon, missing `mut`, redundant `mut`), not 10. The
+  10-class figure belongs to the Python compiler being retired in Phase 2.
+- **Spec-mini advertises commands ailc-rs does not have yet**:
+  `AIL_SPEC_MINI.md` lists `ail test`, `ail fmt --check`, and `ail query SYM`;
+  none exist in the Rust CLI today (they are Python-compiler commands).
+  Treat spec-mini's command list as aspirational until Phase 2 ports or
+  removes them.
+
+## v2 Phase 2 slice 1 — native `test`/`fmt`/`lint` (2026-12-29)
+
+- **`ailc-rs test [file-or-dir] [--json] [--repro SEED]` is native now**:
+  `@test`/`@prop(n)` parse with signature validation (test fns take no
+  args; prop fns return `bool` with scalar params), compile through the
+  C11 backend in test mode, and run with per-case process isolation.
+  Prop generation matches the Python compiler (splitmix64, seed env
+  `AIL_TEST_SEED`, default 20261220, edge values first, then -1000..=1000,
+  state = seed XOR crc32(fn name)); failures report the counterexample as
+  `{"prop_failure":{...}}` JSON. Test/prop fns are emitted as ordinary
+  functions in normal builds and simply never called by the entrypoint
+  (Python exe-mode parity). Verified: `tools/ail_kv/main.ail` 4/4 pass;
+  fixtures in `tests-rs/fixtures/` cover passing, failing, isolation, and
+  counterexample reporting via `tests-rs/check_toolchain.sh`.
+- **`ailc-rs fmt [file-or-dir|-] [--check] [--json]` is native now**
+  (new `ailc-tools` crate): canonical 4-space brace-depth formatting,
+  idempotent across the whole repo corpus, comments/strings preserved,
+  stdin mode via `-`. The repo itself was not reformatted in this slice.
+- **`ailc-rs lint [file-or-dir] [--json] [--deny-warnings]` is native
+  now**: W0001 snake_case fns, W0002 PascalCase structs, W0003
+  never-mutated `mut`, W0004 unused locals, same codes/messages as
+  Python `ailc/lint.py`.
+- **Still pending**: `@derive`, `@bench`, `@kernel` remain hard `E0002`
+  errors ("not yet supported"); `examples/05_generic_library` and
+  `examples/07_gpu_kernel` are the only corpus files failing `check`
+  (59/61 pass). `ail query` remains MCP-only, so spec-mini no longer
+  advertises it as a CLI command.
+
+## v2 Phase 2 slice 2 — native `@derive`/`@bench`, widened auto-fix (2026-12-29)
+
+- **`@derive(Debug, Clone, Eq, Serialize)` is native now** (struct-only;
+  unknown derive names and `@derive` on non-structs are hard `E0002`).
+  Expansion mirrors Python `ailc/macros.py`: `debug_print()` prints
+  `Name { f: v, ... }` (collection fields as `[len=N]`), `clone()` deep-
+  clones owned fields (new runtime `ail_vec_i64_clone`/`ail_vec_f64_clone`
+  plus existing String/VecStr/Map clones), `eq(other)` compares field-wise
+  (String by content, Vec by length + elements; `other` is borrowed
+  `&Name`, unlike Python's by-value param, so owned structs are neither
+  moved nor double-dropped — call sites identical), and `schema_json()`
+  returns exactly `{"struct":"Name","fields":"a,b"}`. A user-written impl
+  method wins over a generated one with the same name.
+  `examples/05_generic_library` now checks/builds/runs in ailc-rs with
+  byte-identical output to the Python compiler.
+- **`@bench` + `ailc-rs bench [file-or-dir] [iters] [--json]` are native
+  now**: bench fns take no arguments (validated like `@test`), compile in
+  release bench mode, and run per-bench isolated with warmup
+  (iters/10, clamped 1..=1000) plus timed iterations reporting ns/iter.
+  The pre-v2 check-timing behavior moved to `ailc-rs bench --check
+  <file> [iters]` (`{"mode":"check",...,"median_ms":...}`).
+- **Auto-fix widened from 3 to 10 classes** (Python `fix_source` parity):
+  missing `;`, missing `mut`, redundant `mut`, use-after-move ->
+  `.clone()` at the move site, missing return (new typeck `E0201`
+  "may exit without returning" diagnostic; fix inserts `return <var>;`
+  or a typed default), non-exhaustive match stub arms (enum payload
+  bindings and bool), missing struct field with typed default, typo
+  rename via Levenshtein <= 2 (function and field names), and missing
+  stdlib import (`use std::<module>;` from the Python symbol index).
+  Each fix is idempotent and preserves comments/CRLF; `--json` reports
+  `fixes_applied` actions. Fixtures: `tests-rs/fixtures/fix_*.ail`.
+- **Still pending**: `@kernel` remains a hard `E0002` error
+  ("not yet supported"; CUDA/ROCm backends are retiring, not porting).
+  `examples/07_gpu_kernel` is now the only corpus file failing `check`
+  (60/61 pass).
+
+## v2 Phase 2 slice 3 — agent-core commands native (2026-12-29)
+
+- **`explain`/`index`/`context`/`query`/`refactor rename`/`verify`/`repl`
+  are native in ailc-rs now** (core in `ailc-tools`, ported from Python
+  `ailc/agent_tools.py` + `ailc/repl.py`): `explain <CODE> [--json]` covers
+  E0001-E0603 plus W0001-W0004/W0403/W0601/W0602 (Python catalog lacked the
+  W codes; E0501 corrected to the ailc-rs package-manifest meaning), with
+  edit-distance suggestion on unknown codes. `index [dir] [--json]` emits
+  compact symbol + call-graph JSON (signatures, spans, imports) plus the
+  HIR module graph/fingerprint when an entry file resolves; human summary
+  without `--json`. `context [dir] [--out FILE]` generates deterministic
+  `AIL.agent.md` content (stable ordering, no timestamps; stdout by
+  default). `query <symbol> [dir] [--json]` is CLI parity for the former
+  MCP-only query (exact symbol, def/sig/callers/callees). `verify
+  [file-or-dir] [--json]` is the fmt-check + lint + check gate with
+  per-stage JSON. `repl` persists `let` bindings and fn/struct/enum/
+  trait/const/use declarations, supports `:help`/`:reset`/`:quit`, and
+  scripted stdin (prompt only on a terminal).
+- **`refactor rename <file> <old> <new> [--dry-run] [--json]` is
+  scope-aware** (token-based): strings/comments untouched, field/method
+  positions (`.old`, `old:`) skipped, shadowed locals/params/for-vars/
+  closure params skipped to the end of their brace block, f-string
+  `{old}` interpolations renamed, collisions with existing top-level
+  names refused, result re-parsed before writing. Single-file only;
+  cross-file rename is not implemented. **`refactor extract` remains
+  pending**: Python never shipped it (docstring only in
+  `ailc/agent_tools.py`), so there is no semantics to port faithfully yet.
+- **MCP gained `ail_explain`, `ail_index`, `ail_verify`, `ail_context`**
+  (13 tools total) returning the same compact JSON/markdown; stdout
+  hygiene unchanged. `ailc-mcp` now depends on `ailc-tools`
+  (build.sh/build.ps1 updated in parity).
+- **Known checker hole found via REPL**: the frontend rejects undefined
+  functions but not undefined *variables* (`println(y)` checks ok, then
+  fails in C compilation). The REPL guards this locally (clean E0202);
+  a proper frontend fix is still pending and was out of this slice.
+- Spec-mini CLI section now lists only real ailc-rs commands
+  (2,590 chars, ~648 BPE-proxy tokens, under the 650 budget).
+- **Still pending**: `@kernel` hard `E0002` (retiring, not porting);
+  `examples/07_gpu_kernel` remains the only corpus file failing `check`.
+
+## v2 Phase 2 slice 4 — undefined vars, frozen cases, native fuzz (2026-12-29)
+
+- **Undefined variables are `E0202` now** (typeck, scope-correct):
+  locals/params/for-vars/closure params+captures/match bindings, consts
+  (incl. const initializers), fns-as-values, bare enum variants, and type
+  names resolve; field/method names never false-positive. F-string
+  interpolations and assign targets (incl. field/index objects) are
+  checked too. Corpus sweep unchanged: 60/61 pass, only
+  `examples/07_gpu_kernel` (`@kernel`) fails. Fixture
+  `tests-rs/fixtures/scope_ok.ail` + assertions in `check_toolchain.sh`.
+  Still accepted (recorded as xfails below): unknown type names and
+  unknown method names.
+- **Python B-group behavior frozen as data**: `tests-rs/cases/` holds 120
+  cases (73 check / 46 run / 1 test) extracted from 12 Python test files
+  (104 methods: 51 fully, 34 partial, 19 not extracted — itemized in
+  `tests-rs/cases/README.md`), executed by Python-free
+  `tests-rs/run_cases.sh`. Current result: 82 pass, 38 xfail, 0 fail,
+  0 xpass. Xfails keep Python expectations and name real ailc-rs gaps:
+  tensor shape checking (E0301), scalar borrow conflicts (E0402),
+  spawn race/visibility and several not-rejected constructs, lexer
+  diagnostic-code mismatches, codegen emitting invalid C for some
+  tensor/generic/fn-typed programs, and short-circuit/while lowering
+  bugs. XPASS fails the run so fixed gaps cannot stay hidden.
+- **`ailc-rs fuzz-gen --seed N --count M` is native** (splitmix64,
+  deterministic per seed, same fixed boundary cases + hostile classes +
+  corpus-mutation modes as `tools/fuzz_ailc_rs.py`), emitting the existing
+  `fuzz-batch` record protocol; CI fuzz step no longer needs Python
+  (`fuzz-gen --seed 4180 --count 15000 | fuzz-batch`). Not ported: the
+  Python driver's fix-on-mutated, MCP/LSP framing, and C11 `std::json`
+  ASan stages — CI pipeline coverage rose (15,000 pipeline cases vs
+  ~12,750), those three stages are dropped until a follow-up slice.
+
+## v2 Phase 2 slice 5 — xfail burn-down (2026-12-29)
+
+- **Frozen cases: 38 xfail -> 0 xfail, 1 retired-expectation.**
+  `tests-rs/run_cases.sh` now reports 119 pass, 0 fail, 0 xfail,
+  0 xpass, 1 retired-expectation out of 120. The retired case is
+  `v32/p3_4_kernel_source_compiles`: Python's ROCm target compiled the
+  `@kernel` source, but CUDA/ROCm are retired in v2 (not ported), so
+  ailc-rs keeps the hard `E0002` honesty error by design. It is marked
+  `retired=` (runner status RETIRED, counted separately; XPASS still
+  fails the suite). No other expectation was weakened; the other 37
+  xfails were fixed in the compiler and their markers removed.
+- **Correctness/codegen fixes**: tensor binary ops and methods lower to
+  runtime calls (previously silent `0`/invalid C); missing runtime
+  builtins wired (`alloc_live_*`, `arena_*`, `channel_i64_*`,
+  `safetensors_*`); `addr_of` discipline for ref/value args; RAII
+  enum-payload ownership, user `drop` hook, Mutex/Channel owned drops,
+  explicit-free clearing live flags (no double-free); fat closure
+  handles `fn(P) -> R` (env pointer + fn pointer), named-fn trampolines,
+  tuple types/literals/destructuring, generic struct inference +
+  monomorphized generic methods, short-circuit `&&`/`||` RHS lowering
+  with guarded drops, `vec_map`/`vec_filter`/`vec_fold` free forms,
+  C-like enum explicit discriminants with auto-increment, empty struct
+  literal `Empty {}`.
+- **`spawn` runs on a real thread now** (task group; consecutive spawns
+  concurrent, joined before the next non-spawn statement, at return,
+  and at fn/helper end; spawn-in-loop joins per iteration). Known
+  limitation: a spawn followed by a loop that consumes from its channel
+  joins before the loop, which can deadlock that pattern. The W0601
+  sequential-spawn warning is retired (explain catalog updated);
+  `async`/`await` still warn W0602 and run synchronously.
+- **Checker parity**: tensor shape checking `E0301` (annotation,
+  elementwise broadcast, matmul inner/batch dims, symbolic dims);
+  scalar borrow conflicts `E0402` incl. unused-borrow NLL (unused
+  borrows never expire, Python parity) and closure capture while
+  mut-borrowed; spawn data race `E0501` (assign outer var in spawn;
+  Tape capture `E0501`, other non-Send capture stays `E0603`);
+  unknown type/method `E0202`; cyclic value struct, duplicate/unknown
+  struct-literal field, break/continue outside loop `E0201`;
+  cross-module private fn `E0202`; `pub impl` `E0002`; lexer bad
+  escape/exponent `E0001`; f-string single-brace JSON rejected with
+  `{{ }}` repair hint; non-capturing closures may escape (fat handle),
+  capturing closures still `E0603`.
+- **Remaining xfails: none.** Remaining known gaps from earlier slices
+  are unchanged (`@kernel` hard error by design, `async` not lowered,
+  `refactor extract` pending, fuzz fix-on-mutated/MCP-LSP framing/ASan
+  stages not ported, spawn-then-consumer-loop join limitation above).
+- **Arena pointer wiring (post-slice-5 bugfix)**: `arena_alloc` had no
+  codegen arm, so `examples/04_systems_program` passed `check` but failed
+  C compilation (implicit `arena_alloc`, scalar `ptr.data[i]`/`ptr[i]`).
+  Now typed `*mut i64` end to end (typeck `Ty::Ptr`, borrow, codegen
+  `c_type`, index read/write) and lowered to
+  `(int64_t*)ail_arena_alloc(...)`. Same missing-arm class fixed for
+  `vec_f64_*` procedural aliases, `gguf_save_header`/`gguf_verify_magic`,
+  and `http_serve` (named handler passed as raw `__ail_fn_<name>`), which
+  unblocked examples 12, 21, and 03 (build). `tests-rs/check_toolchain.sh`
+  now runs every runnable `examples/*/main.ail` with an explicit skip
+  table (03 blocking server build-only, 07 `@kernel` retired, 08/10/11 no
+  `main.ail`, 09 needs `helper.c` linking the Rust CLI cannot do yet), so
+  check-pass-but-run-fail cannot regress silently.
+
+## v2 Phase 2 slice 6 — Python deleted (Phase 2 complete, 2026-12-29)
+
+- **Python is gone from the toolchain**: `ailc/` (13,071 lines), `bin/ail`,
+  `tests/*.py`, `scripts/*.py`, `tools/fuzz_ailc_rs.py`, benchmark runners,
+  and the Python plugin examples were deleted. Remaining `.py` files are
+  only the 20 benchmark task subjects under
+  `benchmarks/agent_efficiency/` (comparison data, not tooling). The repo
+  builds, tests, and runs with no Python installed (gate verified with a
+  Python-free PATH; see slice report). `numpy_eval`/`py_eval_f64` remain
+  as *optional runtime interop* only: calling them shells out to a
+  user-installed python3+NumPy and must never receive untrusted input;
+  nothing in build/test/run needs them.
+- **Last deletion blockers ported**: `build --shared` (`.so`/`.dylib`/
+  `.dll`, `-fPIC`), `build --debug` (`-g -O0`), `build/run --link-c f.c`
+  (repeatable; `examples/09_c_libc_interop` now runs in the toolchain
+  suite), and `ailc-rs doc [file-or-dir] [-o out.md] [--title T] [--json]`
+  (Markdown from `///` comments; the Python docgen HTML half retired,
+  `docs/stdlib/index.html` deleted, `api.md` regenerated natively).
+- **WASM retired, not ported** (decision): the Python emitter was a
+  345-line scalar subset (no memory/strings/runtime), so a faithful port
+  would ship a toy. Examples 07 (`@kernel`), 08 (Python/NumPy interop),
+  and 10 (WASM) moved to `archive/retired-examples/` with a README;
+  corpus sweep is now 57/57 `check` pass under
+  `examples/ apps/ stdlib/ tools/ frameworks/`.
+- **CI/release Python-free**: legacy `linux.yml`/`macos.yml`/`windows.yml`
+  deleted; `ci.yml` runs build + honesty + toolchain + frozen cases +
+  ASan apps + fuzz on Linux/macOS and build + native smoke + Winsock
+  smoke on Windows, with no `setup-python` anywhere. `release.yml`
+  builds per-OS `ailc-rs` archives (binary + `share/ail` runtime/stdlib/
+  spec) with `SHA256SUMS` and creates a GitHub Release; no `|| true`
+  masking. Windows/macOS CI steps are symmetric and simple but were
+  **not executed here** (Linux-only sandbox) — first real run is the
+  verification. Homebrew formula remains a template (placeholder
+  sha256, v1.0.0 URL) until the v2 tag exists.
+- **Makefile rewritten** around `ailc-rs` (build/test/verify/bench/doc);
+  root `install.sh` delegates to `scripts/install.sh`, whose Python
+  checksum branch was removed (`sha256sum`/`shasum` only);
+  `scripts/install.ps1` was already Python-free. Dockerfile rewritten
+  (rustc build stage, no Python/Node).
+- **Docs honesty pass**: README/README.fa (v2.0.0-dev, Python-free,
+  benchmark table labeled historical v1.0.0 measurement), ROADMAP,
+  CHANGELOG v2 entry, CONTRIBUTING, SECURITY, STYLE_GUIDE,
+  COMPATIBILITY, VERSIONING, INTEROP, book, tutorials, playground
+  (WASM example relabeled as JS simulation), `AIL.agent.md` regenerated
+  via `ailc-rs context`, historical banners on `docs/api/`,
+  `docs/architecture/`, `migration/`, and pre-v2 `audit/` ledgers.
+  `AIL_SPEC_MINI.md` lists `doc` + build flags, 2,581 chars (~645
+  BPE-proxy tokens, under the 650 budget).
+- **Known remaining gaps** (unchanged): `async`/`await` synchronous with
+  `W0602`; `@kernel` hard `E0002` by design; `refactor extract` pending;
+  fuzz fix-on-mutated/MCP-LSP framing/ASan stages not ported;
+  spawn-then-consumer-loop join limitation; LSP completion/incremental
+  sync and MCP HTTP are Phase 3; unknown CLI flags are still swallowed
+  as positionals (e.g. `--target cuda` builds native) — Phase 3 fix.
+
+## v2 Phase 3 Slice 1 — Collection Iteration
+
+- **Shipped**: `for x in vec` (VecI64/VecF64/VecStr, item i64/f64/str),
+  `for (k, v) in map` (MapI64, k:str v:i64, key snapshot + live value
+  reads, hash order unspecified), `for ch in s` over `str`/`String`
+  yielding one **Unicode scalar** per item as `str` (new runtime
+  `ail_str_char_len`; invalid UTF-8 bytes yield 1-byte items, iteration
+  always progresses). Iterating borrows: mutating/reassigning the
+  iterated collection inside the loop is `E0402`; item bindings are
+  immutable (`E0403` on assign) and typed (checked in both typeck and
+  the parser lightweight pass). break/continue/nesting work; temporary
+  collections (`for x in make()`) are materialized once and dropped
+  after the loop.
+- **Combinators** (for-head only, no iterator values yet):
+  `.enumerate()` (index counts yielded items), `.zip(other)` (vec/vec,
+  stops at shorter), `.take(n)` / `.skip(n)` (clamped at 0, chainable,
+  also on strings/maps). Existing `.map/.filter/.fold` and
+  sum/min/max unchanged. Deferred: first-class iterator values,
+  `chunks/windows/step_by`, zip over strings/maps, `for x in &mut vec`
+  yielding mutable items.
+- **Dogfood**: `stdlib/collections.ail` loops migrated (incl. `zip` dot
+  product, `skip(1)` min/max); `apps/kv_server` snapshot/reload and
+  `apps/log_analyzer` line loop migrated; behavior identical.
+- `AIL_SPEC_MINI.md` documents iteration at 2,589 chars (~647
+  BPE-proxy tokens, under the 650 budget).
+
+## v2 Phase 3 Slice 2 — Generic Collections
+
+- **Shipped**: monomorphized `Vec<T>` and `HashMap<K, V>` (generated C11
+  structs + ops per instantiation, no runtime changes). `Vec<T>` for
+  scalars, `str`, `String`, user structs/enums (owned elements RAII-drop
+  on clear/pop/set/index-assign/scope exit), nested `Vec<Vec<T>>`, and
+  struct fields. Methods: `new/push/get/set/pop/len/is_empty/clear/
+  clone/contains/sort`, for-in iteration (Copy items by value, owned
+  items as `&T`), `.enumerate/.zip/.take/.skip`, `.map/.filter/.fold`
+  (closure gets `T` for Copy, `&T` for owned; filter clones kept
+  elements). `get(i)`/`v[i]` return `&T` and panic out of bounds;
+  `pop()` returns `Option<T>`; `contains(&x)` also accepts `x`.
+  `sort()` is scalar/`str`/`String` only (E0201 otherwise); `clone()`/
+  `filter()` need `T: Clone` (`@derive(Clone)` or hand-written, E0205
+  otherwise). `Vec<str>` elements are borrowed pointers, not owned.
+- **HashMap**: `K` is `str` (keys strdup-owned by the map) or i64-family;
+  `V` scalars/`String`/structs/enums/collections. Open addressing,
+  linear probing, tombstones, rehash at 0.7 load (MapI64 parity).
+  `insert`/`set` return bool is-new and drop replaced values;
+  `get(k)`/`m[k]` return `Option<&V>`; `has`/`del` bool (`del` drops
+  value + key); `keys()` is an owned snapshot (`Vec<String>` for str
+  keys, `Vec<i64>` for i64 keys); `clone()` needs `V: Clone`; for
+  `(k, v)` iteration snapshots keys, reads values live, hash order
+  unspecified. Structural `==`/`!=` now works on collections, structs,
+  enums, `Option`/`Result`, tuples (generated eq helpers; derive-Eq
+  `Vec<T>`/`HashMap` fields included). Match bindings now own and drop
+  payloads; unbound owned payloads drop in the arm.
+- **Annotation required**: `Vec::new()`/`HashMap::new()` need an expected
+  type (`let mut v: Vec<Pt> = Vec::new();`, field/return/argument type);
+  inference from later `push` is not implemented. Unannotated `let` is
+  E0201 at `check`; other unannotated positions error at codegen.
+  Array literals infer `Vec<T>` for non-scalar elements.
+- **Borrow/move**: push/set/insert move owned arguments (use-after-move
+  E0401); mutating the iterated collection is E0402; same rules as
+  VecI64/MapI64, which keep working unchanged.
+- **Deferred/limits**: no `HashMap<String, V>` or struct keys; element
+  types Tensor/Arena/Tape/MutexI64/ChannelI64/void/fn rejected (E0201);
+  no `get_mut`/entry API; `get` references have no lifetime tracking
+  beyond existing borrow rules; first-class iterators and escaping
+  closures remain Phase 3 slices 3+. Map `keys()` snapshot + live value
+  reads mean deleting during iteration is E0402-banned for ident roots
+  (field-root mutation during iteration is a pre-existing limitation).
+- **Dogfood**: `apps/log_analyzer` level counts migrated from `MapI64`
+  to `HashMap<str, LevelStat>` (count + total_ms), output identical;
+  fixture `tests-rs/fixtures/generics.ail` covers the symbol-table shape
+  `HashMap<str, Vec<Token>>`, nested vecs, clone independence, rehash
+  churn (100 inserts, delete evens), ASan/LSan/UBSan clean.
+- `AIL_SPEC_MINI.md` documents generics at 2,568 chars (~642 BPE-proxy
+  tokens, under the 650 budget).
+
+## v2 Phase 3 Slice 3 — Escaping Closures
+
+- `AIL_SPEC_MINI.md` documents closures at 2,596 chars (~649 BPE-proxy
+  tokens, under the 650 budget).
+
+- **Shipped**: heap-allocated escaping closures. A closure value is an
+  owned fat handle `{fn, env, drop}` spelled `fn(P) -> R` in signatures,
+  struct fields, `Vec<fn(P) -> R>`, `Option<fn(P) -> R>`, tuples, and
+  return position. Named functions coerce to handles with `drop = NULL`.
+  Handles are non-Copy, non-Clone (E0205), non-Send; moving a handle
+  moves the env, and RAII drop frees the env plus owned captures
+  exactly once (locals, params, fields, collection elements, match
+  bindings).
+- **Captures**: default capture modes only, no new syntax. Owned
+  non-Copy captures (String, Vec<T>, structs, handles) MOVE into the
+  heap env at creation; later outer use is E0401. Copy captures copy
+  (snapshot). Capturing a borrowed value (`&T` param, `let r = &s`)
+  is rejected E0603 (would dangle on escape); clone or move owned.
+  Capturing while `&mut`-borrowed stays E0402.
+- **FnMut**: captured vars alias env fields, so mutation persists
+  across calls (counter pattern); reassigning an owned capture drops
+  the old value. No `mut` needed on the handle binding.
+- **FnOnce**: a closure whose body moves a captured owned value out
+  (return/let/assign/call-arg/push/field position, syntactic scan) is
+  once-only. A second statically-known direct call (or a call inside
+  a loop) is E0401 at check. Aliased calls hit a runtime guard:
+  consumed-capture flags in the env make the second call panic
+  `FnOnce closure called twice` instead of double-freeing; env drop
+  skips consumed captures. The syntactic scan can false-positive on
+  branch-only moves (documented conservatism).
+- **Escape positions**: return, struct field (called as `h.run(x)`),
+  `Vec<fn(..)>` push/get/pop/match dispatch, argument to a
+  `fn(P) -> R` parameter, nested closure capturing through an outer
+  env. Combinators `map/filter/fold` accept closure literals (stack
+  env, owned captures moved in and dropped after the loop), borrowed
+  escaping handles (state persists, handle not consumed), and named
+  fns. For-head iterators unchanged.
+- **Limits**: no explicit capture-mode syntax (`move`/by-ref lists);
+  no borrowed captures at all (even non-escaping); closure param/return
+  inference still needs annotation or context in ambiguous positions;
+  `str` captures are borrowed pointers (existing str semantics);
+  recursive closure self-reference not supported; spawning a handle
+  is E0603 (non-Send).
+- **Dogfood**: fixture `tests-rs/fixtures/closures.ail` is a compiler
+  pass-registry shape (`Vec<Pass>` of named FnMut closures dispatched
+  in order, event-handler struct field, `Vec<fn(i64) -> i64>` table,
+  returned counter/greeter capturing owned Strings, FnOnce payload,
+  combinators with owned captures and a borrowed escaping handle),
+  ASan/LSan/UBSan clean. Five frozen negative cases flipped to ok
+  (escaping/mutating/owned captures now legal, sources unchanged).
+
+## v2 Phase 3 Slice 4 — dyn Trait + Lifetimes-Lite
+
+- `AIL_SPEC_MINI.md` documents dyn/lifetimes at 2577 chars (~644 BPE-proxy
+  tokens, under the 650 budget).
+
+- **dyn Trait shipped**: trait objects with vtables. `dyn Trait` is an
+  owned handle `{data, vt}` usable in struct fields, `Vec<dyn Trait>`,
+  fn params/returns, and `Option<dyn Trait>`. A concrete impl value
+  coerces at expected-type positions (let annotation, field, push/
+  insert, argument, return, `Some(..)`) by moving into a heap box;
+  scope-exit/field/element/match-binding drop runs the concrete drop
+  through the vtable then frees the box. Method dispatch goes through
+  the vtable for `&self`, `&mut self` (mut binding required, E0403),
+  and value `self` (consumes the box, E0401 on reuse). Handles are
+  non-Copy, non-Clone (E0205), non-Send; `==` is box identity.
+- **Object safety** (E0205 at check, in dyn position only): generic
+  trait, generic methods, `Self`-returning methods, `Self` in
+  non-receiver params, and receiver-less methods are rejected.
+  Default trait methods are not dyn-dispatched yet: boxing a type
+  whose impl omits a method is a codegen E0205, not silent.
+- **Lifetimes-lite shipped**: explicit `'a` where inference cannot
+  finish. Borrowed-view struct fields (`struct View<'a> { data:
+  &'a VecI64 }`, used as `View<'a>`/`View { data: &v }`) and
+  reference returns tied to an input (`fn pick<'a>(a: &'a i64, b:
+  &'a i64) -> &'a i64`, `fn view_of<'a>(v: &'a VecI64) -> View<'a>`).
+  Dangling returns are E0402: `&local`, a local bound to `&local`, an
+  untied param, and struct-literal views of locals/by-value params.
+  Mutating a value while a borrowed view of it is live is E0402.
+  Lifetimes are erased in C; no variance, bounds, or elision beyond
+  this subset, and `&v[i]` returns through runtime getters are not
+  lvalues yet (return `&self.field`-style places or views instead).
+- **Fixtures**: `tests-rs/fixtures/dyn_trait.ail` (heterogeneous
+  `Vec<dyn Shape>` area sum, plugin registry `Vec<dyn Plugin>`
+  ticked through vtables, struct-field plugin, `Option<dyn Shape>`,
+  value-self `finish`) and `tests-rs/fixtures/lifetimes.ail`
+  (borrowed view + tied return), asserted in
+  `tests-rs/check_toolchain.sh` with object-safety and dangling
+  negatives and ASan/LSan/UBSan on the dyn fixture.
+
+## v2 Phase 3 Slice 5 — Effects/Capabilities + LSP/MCP Completion
+
+- `AIL_SPEC_MINI.md` documents effects at 2568 chars (~642 BPE-proxy
+  tokens, under the 650 budget).
+- **Effects shipped**: `@fs @net @proc @env @unsafe` on fn/impl/trait
+  methods declare capabilities; no annotation = pure. Calling a
+  capability builtin (`fs_*`/`safetensors_*`/`gguf_*` = fs,
+  `net_*`/`http_serve` = net, `proc_*`/`py_*`/`numpy_eval` = proc,
+  `env_*`/`argv` = env, `arena_*` = unsafe) or an effectful fn/method
+  requires the caller to declare a superset, checked transitively
+  (E0701, fix hint names the missing annotation, `explain E0701`
+  catalogued). Unannotated `extern "C"` fns are `@unsafe` by default;
+  annotated externs declare their real capability. Closure and `spawn`
+  bodies inherit the enclosing fn's declared set (checked at creation);
+  f-string interpolations are scanned for capability calls. `main`,
+  `@test`, `@prop`, `@bench` follow the same rule: the annotation is
+  the entry grant, undeclared entry points are E0701. `print`/`println`
+  and time reads are ambient (no capability in the set). Const
+  initializers are pure. Method effects resolve by name union across
+  impls/traits (conservative). Stdlib wrappers annotated; corpus +
+  fixtures + frozen cases annotated mechanically (52 annotations:
+  21 stdlib, 31 corpus/cases/benchmarks), sweep stays 57/57.
+- **Effect limits (honest)**: closure handle values (`fn(T)->R`) carry
+  no effect row yet, so calling a handle in a pure fn is not checked;
+  named-fn values passed as handles lose their effects the same way.
+  No effect polymorphism on generics/traits beyond annotation union.
+  `dyn Trait` dispatch checks the trait/impl method annotation union.
+- **Surfaced**: `index --json` per-symbol `eff` + effect-prefixed sig,
+  `context` Capabilities section, `query` `eff`, MCP `ail_index`/
+  `ail_context` (same data), LSP hover sigs, completion details
+  (`builtin @fs`).
+- **LSP shipped**: completion (keywords/types/decls/params/locals/
+  builtins; methods+fields after `.`; attributes after `@`),
+  incremental sync (`change: 2`, range edits applied in order),
+  references (token-based, strings/comments excluded), rename (scope-
+  aware `ailc_tools::rename_symbol`, same engine as CLI refactor),
+  semantic tokens full (keyword/function/variable/type/string/number/
+  comment legend). Positions are char-indexed (exact for ASCII;
+  UTF-16 surrogate pairs beyond BMP are a known edge).
+- **MCP HTTP shipped**: `ailc-rs mcp --http [port]` streamable HTTP,
+  POST JSON-RPC -> JSON response, notifications 202, 1 MiB body cap,
+  one request per connection. Binds 127.0.0.1 only, NO authentication:
+  local-only by design, never expose the port. Stdio remains primary;
+  tools/list still 13 tools.
+
+## v2 Phase 3 Slice 6 — Registry/Git Deps + Agent Benchmark v2
+
+- **Git deps shipped**: `{ git = "url", rev|tag = "..." }` via system
+  `git` (bare clone into `~/.cache/ail/git/`, `AIL_CACHE_DIR` override),
+  rev resolved to commit, tree exported with `git archive`. `ail.lock`
+  records `source = "git+<url>#<commit> tree:<tree-sha>"` + content
+  SHA-256; moved tags and tampered cache copies fail `--locked`.
+  Fetch happens on first clone or unknown rev only.
+- **Registry deps shipped (protocol, no hosted registry)**:
+  `[registry] index = "..."` plus `{ registry = "name", version = "x" }`
+  (shorthand `name = "x"` works). Static JSON index maps
+  name+version to tarball URL/path + SHA-256; https via `curl` (clear
+  error if missing), local dir/`file://` read directly. Tarball SHA-256
+  verified before unpacking; absolute/`..`/link tar entries rejected;
+  unpacked cache under `~/.cache/ail/registry/`. Lock source records
+  index, name@version, and tarball SHA-256. No authentication, no
+  central registry, no version-range solver (exact versions only).
+- **`ailc-rs publish --dry-run`** validates the manifest and builds
+  `target/<name>-<version>.tar.gz` + SHA-256 JSON locally. Without
+  `--dry-run` it errors honestly: nothing to upload to yet.
+- **Benchmark-found compiler bugs fixed**: trailing `if/else` in tail
+  position now returns (was silently fallthrough-zero); `as` casts are
+  real AST nodes with target typing (were discarded by the parser, so
+  `51.25 as i64` printed as float); `json_count_objects` codegen arm
+  added (was implicit-declaration C). Regression fixture
+  `tests-rs/fixtures/tail_cast.ail`; registry suite
+  `tests-rs/check_registry.sh` (local fake registry + `file://` git,
+  tamper/sha/traversal negatives) wired into `check_toolchain.sh`.
+  Stale `15_rle_checksum/expected.txt` corrected (all four languages
+  produce 1832519941).
+- **Agent benchmark v2** (`benchmarks/agent_v2/run.sh`, shell, no
+  Python): 20 tasks, 20/20 correct in AIL/Rust/Python/C. Headline
+  (chars/4 proxy, medians, Linux x86_64, 2026-12-29): source tokens
+  AIL 1258 / Rust 1330 / Python 834 / C 1769; check latency AIL 5 ms /
+  rustc 40 ms / py_compile 54 ms; diagnostic tokens AIL 25 / rustc
+  JSON 587 / Python traceback 51; runtime AIL/Rust/C 4 ms, Python
+  29 ms; binary AIL 112 KB / Rust 4.6 MB / C 16 KB. AIL loses on
+  Python conciseness, C binary size, spec-injection cost (~642 proxy
+  tokens once per session), and ecosystem size. Full caveats in
+  `benchmarks/agent_v2/RESULTS.md`; README updated to v2 numbers.

@@ -1,5 +1,9 @@
 # AIL v3.1.0 Benchmark Results (`benchmarks/RESULTS.md`)
 
+> **Historical (pre-v2):** measurements/record from the Python-compiler
+> era; runners deleted in v2 Phase 2, task subjects kept as data.
+
+
 **Host**: Linux 6.12.105+ x86_64 (Debian 12), Intel Xeon Platinum 8481C (2 vCPUs, AVX-512F/FMA/VNNI/BF16/FP16).
 **Toolchains**: AIL v3.1.0 (`libailrt.a` + selective `libailrt_noblas.a`, LLVM 14 / GCC 12.2), GCC/G++ 12.2.0, Clang 14.0.6, Rust 1.63.0, Go 1.19.8, Python 3.11.2, NumPy 2.1.3 (OpenBLAS 0.3.27), PyTorch 2.16.0+cpu, Node.js v18.20.4, OpenBLAS 0.3.21, FFTW3 3.3.10 (`libfftw3_omp`).
 

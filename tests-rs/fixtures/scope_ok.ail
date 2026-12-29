@@ -1,0 +1,42 @@
+// Scope-correct defined-variable checks (v2 Phase 2 slice 4):
+// shadowing, match bindings, closure params/captures, for-vars,
+// struct shorthand/fields, method names, f-string interpolations.
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+enum Shape {
+    Circle(i64),
+    Unit,
+}
+
+impl Point {
+    pub fn sum(self) -> i64 {
+        return self.x + self.y;
+    }
+}
+
+fn classify(s: Shape) -> i64 {
+    match s {
+        Shape::Circle(r) => { return r; }
+        Shape::Unit => { return 0; }
+    }
+    return -1;
+}
+
+fn main() -> i64 {
+    let x = 1;
+    let x = x + 1;
+    let y = 3;
+    let p = Point { x, y };
+    let total = p.sum() + p.x;
+    let add = |n: i64| n + total;
+    let mut acc = 0;
+    for i in 0..3 {
+        acc = acc + add(i);
+    }
+    let c = Shape::Circle(acc);
+    println(f"total={total} acc={acc} r={classify(c)} px={p.x}");
+    return 0;
+}

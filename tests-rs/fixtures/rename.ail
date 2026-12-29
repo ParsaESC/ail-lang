@@ -1,0 +1,23 @@
+// helper mentioned in a comment stays
+pub fn helper(x: i64) -> i64 {
+    return x + 1;
+}
+
+struct Box {
+    helper: i64,
+}
+
+fn shadowed() -> i64 {
+    let helper = 41;
+    return helper + 1;
+}
+
+fn main() -> i64 {
+    let b = Box { helper: 7 };
+    let s = "helper in a string stays";
+    println(helper(b.helper));
+    println(f"value={helper(1)}");
+    println(s);
+    println(shadowed());
+    return 0;
+}

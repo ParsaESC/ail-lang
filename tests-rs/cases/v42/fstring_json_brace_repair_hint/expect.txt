@@ -1,0 +1,6 @@
+# Frozen from tests/test_v42_hardening.py::test_fstring_json_brace_repair_hint_and_pipeline_mode_validation
+source=tests/test_v42_hardening.py::test_fstring_json_brace_repair_hint_and_pipeline_mode_validation
+mode=check
+expect=error
+stdout_contains={{
+note=Python asserted check fails and diagnostic hint contains '{{'; invalid-mode E0603 is Python-API-only, not extracted
