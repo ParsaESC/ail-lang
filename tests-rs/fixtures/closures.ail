@@ -1,0 +1,139 @@
+// Phase 3 slice 3: escaping closures fixture (run, compare stdout).
+// Captures move by default (owned) / copy (Copy); fn(P) -> R is an
+// owned heap handle. Dogfood shape: compiler pass registry.
+
+struct Pass {
+    name: String,
+    run: fn(i64) -> i64,
+}
+
+struct Handler {
+    label: String,
+    on_event: fn(i64) -> i64,
+}
+
+fn make_counter(start: i64) -> fn() -> i64 {
+    let mut n = start;
+    return || {
+        n += 1;
+        return n;
+    };
+}
+
+fn make_greeter(name: String) -> fn(i64) -> String {
+    let prefix = string_new("hi ");
+    return |k| {
+        let mut out = prefix.clone();
+        out.push_str(name.as_str());
+        out.push_str("!");
+        if k > 1 { out.push_str("!"); }
+        return out;
+    };
+}
+
+fn apply(f: fn(i64) -> i64, x: i64) -> i64 = f(x);
+
+fn main() {
+    // FnMut counter: captured state persists across calls, escapes.
+    let mut counter = make_counter(10);
+    println(counter());
+    println(counter());
+    println(counter());
+
+    // Owned String captures move into the env; returned closure owns them.
+    let greet = make_greeter(string_new("ail"));
+    let g1 = greet(1);
+    println(g1.as_str());
+    let g2 = greet(2);
+    println(g2.as_str());
+
+    // Struct field closure (FnMut through the field).
+    let mut base = 100;
+    let mut h = Handler {
+        label: string_new("evt"),
+        on_event: |x| {
+            base += x;
+            return base;
+        },
+    };
+    println(h.label.as_str());
+    println(h.on_event(1));
+    println(h.on_event(2));
+
+    // Pass registry: Vec of named escaping closures, dispatched in order.
+    let mut passes: Vec<Pass> = Vec::new();
+    let mut factor = 3;
+    passes.push(Pass {
+        name: string_new("scale"),
+        run: |x| {
+            factor += 1;
+            return x * factor;
+        },
+    });
+    let bias = string_new("bb");
+    passes.push(Pass {
+        name: string_new("bias"),
+        run: |x| x + bias.len(),
+    });
+    passes.push(Pass { name: string_new("inc"), run: |x| x + 1 });
+    let mut val = 5;
+    for p in passes {
+        println(p.name.as_str());
+        val = p.run(val);
+        println(val);
+    }
+
+    // Vec<fn(..) -> ..> directly.
+    let mut fns: Vec<fn(i64) -> i64> = Vec::new();
+    let seed = 7;
+    fns.push(|x| x + seed);
+    fns.push(|x| x * 2);
+    println(fns.get(0)(1));
+    println(fns.get(1)(21));
+    match fns.pop() {
+        Some(f) => println(f(100)),
+        None => println(-1),
+    }
+    println(fns.len());
+
+    // FnOnce: closure moves its captured String out on the (only) call.
+    let payload = string_new("once-payload");
+    let take = || payload;
+    let taken = take();
+    println(taken.as_str());
+
+    // Combinators with owned captures (moved in, dropped after) and
+    // with an escaping handle passed by value-name (borrowed for the
+    // combinator, state persists).
+    let mut xs = vec_i64_new();
+    xs.push(1); xs.push(2); xs.push(3); xs.push(4);
+    let tag = string_new("abcd");
+    let scaled = xs.map(|x| x * tag.len());
+    println(scaled.sum());
+    let mut add_state = 0;
+    let mut adder = |x: i64| {
+        add_state += x;
+        return add_state;
+    };
+    let running = xs.map(adder);
+    println(running.get(3));
+    println(adder(100));
+
+    // Generic Vec<T> combinator with owned capture + handle.
+    let mut words: Vec<String> = Vec::new();
+    words.push(string_new("a"));
+    words.push(string_new("bb"));
+    let suffix = string_new("xyz");
+    let lens = words.map(|w| w.len() + suffix.len());
+    println(*lens.get(0));
+    println(*lens.get(1));
+
+    // Nested closure capturing an owned value through the outer env.
+    let outer_word = string_new("nest");
+    let outer = |x: i64| {
+        let inner = |y: i64| x + y + outer_word.len();
+        return inner(1);
+    };
+    println(outer(10));
+    println(apply(|x| x + 40, 2));
+}

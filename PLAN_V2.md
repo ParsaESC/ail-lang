@@ -75,7 +75,7 @@ Order by agent pain, each with spec-mini budget check and benchmark delta:
 
 1. `for item in vec` iterators + iterator combinators without closure pain.
 2. Generic `HashMap<K,V>` and generic collections beyond `MapI64`. (slice 2 done: Vec<T>/HashMap<K,V> monomorphized, see GAPS.md)
-3. Escaping closures (`FnMut`/`FnOnce`) with owned captures.
+3. Escaping closures (`FnMut`/`FnOnce`) with owned captures. (slice 3 done: heap env handles, see GAPS.md)
 4. `dyn Trait` trait objects with vtables.
 5. Explicit lifetimes only where inference cannot finish.
 6. Effect/capability annotations (`@fs`, `@net`, `@proc`, `@unsafe`) checked

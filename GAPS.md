@@ -595,3 +595,54 @@ This document separates what is **implemented & verified by execution**, **emitt
   churn (100 inserts, delete evens), ASan/LSan/UBSan clean.
 - `AIL_SPEC_MINI.md` documents generics at 2,568 chars (~642 BPE-proxy
   tokens, under the 650 budget).
+
+## v2 Phase 3 Slice 3 — Escaping Closures
+
+- `AIL_SPEC_MINI.md` documents closures at 2,596 chars (~649 BPE-proxy
+  tokens, under the 650 budget).
+
+- **Shipped**: heap-allocated escaping closures. A closure value is an
+  owned fat handle `{fn, env, drop}` spelled `fn(P) -> R` in signatures,
+  struct fields, `Vec<fn(P) -> R>`, `Option<fn(P) -> R>`, tuples, and
+  return position. Named functions coerce to handles with `drop = NULL`.
+  Handles are non-Copy, non-Clone (E0205), non-Send; moving a handle
+  moves the env, and RAII drop frees the env plus owned captures
+  exactly once (locals, params, fields, collection elements, match
+  bindings).
+- **Captures**: default capture modes only, no new syntax. Owned
+  non-Copy captures (String, Vec<T>, structs, handles) MOVE into the
+  heap env at creation; later outer use is E0401. Copy captures copy
+  (snapshot). Capturing a borrowed value (`&T` param, `let r = &s`)
+  is rejected E0603 (would dangle on escape); clone or move owned.
+  Capturing while `&mut`-borrowed stays E0402.
+- **FnMut**: captured vars alias env fields, so mutation persists
+  across calls (counter pattern); reassigning an owned capture drops
+  the old value. No `mut` needed on the handle binding.
+- **FnOnce**: a closure whose body moves a captured owned value out
+  (return/let/assign/call-arg/push/field position, syntactic scan) is
+  once-only. A second statically-known direct call (or a call inside
+  a loop) is E0401 at check. Aliased calls hit a runtime guard:
+  consumed-capture flags in the env make the second call panic
+  `FnOnce closure called twice` instead of double-freeing; env drop
+  skips consumed captures. The syntactic scan can false-positive on
+  branch-only moves (documented conservatism).
+- **Escape positions**: return, struct field (called as `h.run(x)`),
+  `Vec<fn(..)>` push/get/pop/match dispatch, argument to a
+  `fn(P) -> R` parameter, nested closure capturing through an outer
+  env. Combinators `map/filter/fold` accept closure literals (stack
+  env, owned captures moved in and dropped after the loop), borrowed
+  escaping handles (state persists, handle not consumed), and named
+  fns. For-head iterators unchanged.
+- **Limits**: no explicit capture-mode syntax (`move`/by-ref lists);
+  no borrowed captures at all (even non-escaping); closure param/return
+  inference still needs annotation or context in ambiguous positions;
+  `str` captures are borrowed pointers (existing str semantics);
+  recursive closure self-reference not supported; spawning a handle
+  is E0603 (non-Send).
+- **Dogfood**: fixture `tests-rs/fixtures/closures.ail` is a compiler
+  pass-registry shape (`Vec<Pass>` of named FnMut closures dispatched
+  in order, event-handler struct field, `Vec<fn(i64) -> i64>` table,
+  returned counter/greeter capturing owned Strings, FnOnce payload,
+  combinators with owned captures and a borrowed escaping handle),
+  ASan/LSan/UBSan clean. Five frozen negative cases flipped to ok
+  (escaping/mutating/owned captures now legal, sources unchanged).

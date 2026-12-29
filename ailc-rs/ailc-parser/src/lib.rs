@@ -2534,10 +2534,15 @@ impl<'a> SymbolChecker<'a> {
                 self.check_expr(then_e);
                 self.check_expr(else_e);
             }
-            Expr::Match { scrutinee, arm_bodies, .. } => {
+            Expr::Match { scrutinee, arm_patterns, arm_bodies, .. } => {
                 self.check_expr(scrutinee);
-                for body in arm_bodies {
+                for (i, body) in arm_bodies.iter().enumerate() {
                     self.push_scope();
+                    if let Some(pat) = arm_patterns.get(i) {
+                        for b in &pat.bindings {
+                            self.define_local(b);
+                        }
+                    }
                     self.check_stmts(body);
                     self.pop_scope();
                 }

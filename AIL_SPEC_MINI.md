@@ -1,18 +1,18 @@
 # AIL Spec Mini (v2)
-Typed zero-GC RAII systems/AI language (C11).
+Zero-GC RAII systems/AI language (C11).
 
 ## Types
 - Prim: i64 i32 u64 usize f64 f32 bool str void
 - Owned: String VecI64 VecF64 VecStr MapI64 Vec<T> HashMap<K,V> Tensor Arena &T &mut T Option<T> Result<T,E> fn(T)->R
 - Bindings: `let x = 1;` `let mut y = 2;` `const N: i64 = 8;` `struct Pt { x: i64 }` `enum E { A, B(i64) }`
-- Ownership: owned types move on assign/push/insert; `.clone()` (T: Clone), `&x`/`&mut x` (NLL).
+- Ownership: owned move on assign/push/insert; `.clone()` (T: Clone); `&x`/`&mut x` (NLL).
 
 ## Syntax
-- Fn: `fn sq(x: i64) -> i64 = x * x;` | trailing expr returns | exhaustive `match`, `?`
+- Fn: `fn sq(x: i64) -> i64 = x * x;` trailing expr returns; exhaustive `match`, `?`
 - Loops: `for i in 0..n`/`0..=n` `while c` `loop { break; }`
-- Iter: `for x in vec` `for (k,v) in map` `for ch in s` (scalar) `.enumerate()/.zip(w)/.take(n)/.skip(n)` for-head; mutate iterated = E0402
-- Strings: `string_new(s)` (push_str/as_str/len/clone) `f"x={x}"` (`{{ }}` braces)
-- Closures: `|x| x + k` (Copy captures) `.map(f)` `.filter(p)` `.fold(init,f)`
+- Iter: `for x in vec` `for (k,v) in map` `for ch in s` `.enumerate()/.zip(w)/.take(n)/.skip(n)`; mutate iterated E0402
+- Strings: `string_new(s)` push_str/as_str/len/clone; `f"x={x}"`
+- Closures: `|x| x+k` owned captures move, Copy copy; FnMut/FnOnce; escape `fn(T)->R` (return/field/Vec); borrowed capture E0603; `.map(f).filter(p).fold(i,f)`
 
 ## Attributes
 - `@pre(c)` `@post(result >= 0)` (contract_failure JSON; stripped `--release`)

@@ -512,5 +512,60 @@ if command -v gcc >/dev/null 2>&1; then
     fi
 fi
 
+
+# Phase 3 slice 3: escaping closures (pass-registry fixture, negatives, ASan)
+out=$("$BIN" run tests-rs/fixtures/closures.ail 2>&1); code=$?
+expected='11
+12
+13
+hi ail!
+hi ail!!
+evt
+101
+103
+scale
+20
+bias
+22
+inc
+23
+8
+42
+200
+1
+once-payload
+40
+10
+110
+4
+5
+15
+42'
+[ "$code" -eq 0 ] && [ "$out" = "$expected" ] && ok closures_fixture_output || bad closures_fixture_output "exit=$code got: $out"
+printf 'fn main() { let s = string_new("hi"); let r = &s; let f = |x: i64| x + r.len(); println(f(1)); }\n' > "$TMP/cl_borrowed.ail"
+out=$("$BIN" check --compact-json "$TMP/cl_borrowed.ail" 2>&1); code=$?
+[ "$code" -eq 1 ] && contains closures_borrowed_capture_rejected "$out" '"c":"E0603"' || bad closures_borrowed_capture_rejected "exit=$code: $out"
+printf 'fn main() { let s = string_new("hi"); let f = |x: i64| x + s.len(); println(s.len()); println(f(1)); }\n' > "$TMP/cl_after_capture.ail"
+out=$("$BIN" check --compact-json "$TMP/cl_after_capture.ail" 2>&1); code=$?
+[ "$code" -eq 1 ] && contains closures_use_after_capture_rejected "$out" '"c":"E0401"' || bad closures_use_after_capture_rejected "exit=$code: $out"
+printf 'fn main() { let p = string_new("p"); let take = || p; let a = take(); let b = take(); println(a); println(b); }\n' > "$TMP/cl_once_double.ail"
+out=$("$BIN" check --compact-json "$TMP/cl_once_double.ail" 2>&1); code=$?
+[ "$code" -eq 1 ] && contains closures_once_double_rejected "$out" '"c":"E0401"' || bad closures_once_double_rejected "exit=$code: $out"
+printf 'fn apply(f: fn(i64) -> i64, x: i64) -> i64 = f(x);\nfn main() { let k: i64 = 5; let f = |x: i64| x + k; println(apply(f, 1)); println(f(2)); }\n' > "$TMP/cl_handle_move.ail"
+out=$("$BIN" check --compact-json "$TMP/cl_handle_move.ail" 2>&1); code=$?
+[ "$code" -eq 1 ] && contains closures_handle_use_after_move_rejected "$out" '"c":"E0401"' || bad closures_handle_use_after_move_rejected "exit=$code: $out"
+if command -v gcc >/dev/null 2>&1; then
+    "$BIN" emit-c tests-rs/fixtures/closures.ail -o "$TMP/closures.c" >/dev/null 2>&1
+    if gcc -std=c11 -Wall -Wextra -Werror -Wno-unknown-pragmas -O1 -g \
+        -fsanitize=address,undefined -Iruntime/include \
+        "$TMP/closures.c" runtime/src/ail_runtime.c \
+        -o "$TMP/closures_asan" -lm -lpthread 2>"$TMP/closures_cc.log"; then
+        out=$(ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 "$TMP/closures_asan" 2>&1); code=$?
+        [ "$code" -eq 0 ] && ok closures_asan_clean || bad closures_asan_clean "exit=$code: $out"
+    else
+        bad closures_asan_build "$(cat "$TMP/closures_cc.log")"
+    fi
+fi
+
 if [ "$fail" -ne 0 ]; then echo "TOOLCHAIN TESTS FAILED"; exit 1; fi
 echo "ALL TOOLCHAIN TESTS PASSED"

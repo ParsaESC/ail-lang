@@ -5,7 +5,7 @@
 //! 1. Generics & demand-driven monomorphization (`Option<T>`, `Result<T, E>`, user `<T>`).
 //! 2. Traits & bounds (`E0205` on missing trait impl methods, arity mismatches, unsatisfied `<T: Trait>` bounds).
 //! 3. ADTs & exhaustive `match` (`E0204` across user enums & prelude `Option`/`Result`, plus payload bindings).
-//! 4. Closures & `?` propagation (contextual param inference, `E0403` outer mutation, `E0603` non-Copy/escape, `?` validation).
+//! 4. Closures & `?` propagation (contextual param inference, FnMut/FnOnce owned captures, escaping heap handles, `?` validation).
 //! 5. Contracts (`@pre` / `@post` typed as `bool`, with `result` bound to function return type in `@post`).
 //! 6. Undefined variables (`E0202`, scope-correct incl. f-string interpolations and assign targets).
 
@@ -98,7 +98,8 @@ impl Ty {
         }
         matches!(
             self,
-            Ty::OwnedString
+            Ty::Fn(_, _)
+                | Ty::OwnedString
                 | Ty::VecI64
                 | Ty::VecF64
                 | Ty::VecStr
@@ -165,6 +166,11 @@ impl Ty {
                 }
                 return a1.iter().zip(a2.iter()).all(|(x, y)| x.compat_with(y, c_like_enums));
             }
+        }
+        if let (Ty::Fn(p1, r1), Ty::Fn(p2, r2)) = (self, other) {
+            return p1.len() == p2.len()
+                && p1.iter().zip(p2.iter()).all(|(x, y)| x.compat_with(y, c_like_enums))
+                && r1.compat_with(r2, c_like_enums);
         }
         if let (Ty::Enum(n1, a1), Ty::Enum(n2, a2)) = (self, other) {
             if n1 == n2 {
@@ -997,10 +1003,10 @@ impl<'a> TypeChecker<'a> {
                 for part in &parts {
                     let pb = part.trim().split('<').next().unwrap_or("").trim();
                     let pb = pb.trim_start_matches('&').trim();
-                    if matches!(pb, "Tensor" | "Arena" | "Tape" | "MutexI64" | "ChannelI64" | "void" | "fn") {
+                    if matches!(pb, "Tensor" | "Arena" | "Tape" | "MutexI64" | "ChannelI64" | "void") {
                         self.err("E0201", line, col,
                             format!("{} element type {} is not supported", base, part.trim()),
-                            "use scalar, String, struct, enum, Vec, or HashMap elements");
+                            "use scalar, String, struct, enum, Vec, HashMap, or fn elements");
                     }
                 }
             }
@@ -1070,20 +1076,11 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    fn check_captured_ident(&mut self, name: &str, line: usize, col: usize) {
-        if let Some(&c_start) = self.closure_start_scopes.last() {
-            if let Some((depth, ty)) = self.lookup_with_depth(name) {
-                if depth < c_start && ty.is_non_copy() {
-                    self.err(
-                        "E0603",
-                        line,
-                        col,
-                        format!("closure cannot capture non-Copy {} ({})", name, ty.label()),
-                        "capture Copy or pass ref",
-                    );
-                }
-            }
-        }
+    fn check_captured_ident(&mut self, _name: &str, _line: usize, _col: usize) {
+        // Phase 3 slice 3: captures move (owned) or copy (Copy) into a
+        // heap env, so non-Copy capture is legal. Borrowed captures
+        // (would dangle on escape) and use-after-move are rejected by
+        // ailc-borrow (E0603/E0401), which tracks ref-ness and moves.
     }
 
     fn check_closure_expr(
@@ -1154,6 +1151,19 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn check_arg_ty(&mut self, expected: &Ty, arg: &Expr, what: &str, line: usize, col: usize) -> Ty {
+        // Contextual inference: closure literal against fn(P) -> R.
+        if let (Ty::Fn(eps, _), Expr::Closure { param_types, return_type, body, line: cl, col: cc, .. }) =
+            (expected, arg)
+        {
+            let eps = eps.clone();
+            let at = self.check_closure_expr(param_types, return_type, body, Some(&eps), *cl, *cc);
+            if !expected.compat_with(&at, &self.c_like_enums) {
+                self.err("E0201", line, col,
+                    format!("{} expected {}, got {}", what, expected.label(), at.label()),
+                    "fix element type");
+            }
+            return at;
+        }
         let at = self.infer_expr(arg, line, col);
         // `&T` where T expected (contains(&x)) and String where str
         // expected are accepted spellings.
@@ -1620,7 +1630,38 @@ impl<'a> TypeChecker<'a> {
                         "push_str" | "clear" | "free" => Ty::Void,
                         _ => Ty::Any,
                     },
-                    Ty::Struct(ref sname, _) | Ty::Enum(ref sname, _) => {
+                    Ty::Struct(ref sname, ref targs) => {
+                        // Field-call: `h.run(x)` where run: fn(P) -> R.
+                        let field_ty = self.struct_defs.get(sname).and_then(|sd| {
+                            sd.fields.iter().find(|(fnm, _)| fnm == method).map(|(_, fty)| {
+                                let stp: HashSet<String> =
+                                    sd.type_params.iter().map(|g| g.name.clone()).collect();
+                                let mut env = HashMap::new();
+                                for (gp, ta) in sd.type_params.iter().zip(targs.iter()) {
+                                    env.insert(gp.name.clone(), ta.clone());
+                                }
+                                parse_ty(fty, &self.struct_names, &self.enum_names, &stp, Some(sname))
+                                    .substitute(&env)
+                            })
+                        });
+                        if let Some(Ty::Fn(_, ref fret)) = field_ty {
+                            (**fret).clone()
+                        } else if let Some(sig) = self.method_sigs.get(&(sname.clone(), method.clone())) {
+                            sig.ret.clone()
+                        } else if self.struct_names.contains(sname) {
+                            self.err(
+                                "E0202",
+                                line,
+                                col,
+                                format!("unknown method {} on {}", method, sname),
+                                "declare method or fix name",
+                            );
+                            Ty::Any
+                        } else {
+                            Ty::Any
+                        }
+                    }
+                    Ty::Enum(ref sname, _) => {
                         if let Some(sig) = self.method_sigs.get(&(sname.clone(), method.clone())) {
                             sig.ret.clone()
                         } else if self.struct_names.contains(sname) || self.enum_names.contains(sname) {
@@ -1849,26 +1890,10 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    fn check_closure_escape(&mut self, expr: &Expr, line: usize, col: usize) {
-        if !self.closure_start_scopes.is_empty() {
-            return; // returning from inside a closure itself is allowed unless outer fn returns closure
-        }
-        // Non-capturing closures are plain fn handles (fat handle, empty
-        // env) and may escape; capturing closures may not (E0603).
-        let is_escaping = match expr {
-            Expr::Closure { params, body, .. } => self.closure_captures_outer(params, body),
-            Expr::Ident(n) => self.closure_capturing.contains(n),
-            _ => false,
-        };
-        if is_escaping {
-            self.err(
-                "E0603",
-                line,
-                col,
-                "closure cannot escape defining fn".to_string(),
-                "use named fn instead",
-            );
-        }
+    fn check_closure_escape(&mut self, _expr: &Expr, _line: usize, _col: usize) {
+        // Phase 3 slice 3: capturing closures heap-allocate their env
+        // and may escape (return/store/pass). The fn(P) -> R handle is
+        // owned and RAII-dropped exactly once.
     }
 
     fn check_stmts(&mut self, stmts: &[Stmt], is_fn_body: bool, fn_line: usize, fn_col: usize, return_tail: bool) -> Ty {
@@ -1956,20 +1981,9 @@ impl<'a> TypeChecker<'a> {
                     last_ty = Ty::Void;
                 }
                 Stmt::Assign { target, target_expr, value, line, col, .. } => {
-                    // Reject mutating captured outer variable inside a closure (`E0403`)
-                    if let Some(&c_start) = self.closure_start_scopes.last() {
-                        if let Some((depth, _)) = self.lookup_with_depth(target) {
-                            if depth < c_start {
-                                self.err(
-                                    "E0403",
-                                    *line,
-                                    *col,
-                                    format!("cannot mutate captured var {} in closure", target),
-                                    "closures capture immutable Copy snapshots",
-                                );
-                            }
-                        }
-                    }
+                    // FnMut: mutating a captured var mutates the closure
+                    // env (persisting across calls), never the outer
+                    // binding, which was moved/copied at capture time.
                     let rhs_ty = self.infer_expr(value, *line, *col);
                     if matches!(target_expr, Expr::Ident(_)) {
                         // Assigning to an undeclared variable is E0202, not
