@@ -4,3 +4,11 @@
 *.png binary
 *.jpg binary
 *.ico binary
+
+# Language stats: benchmark subjects are comparison data in other
+# languages, not the AIL toolchain (Python-free since v2).
+benchmarks/** linguist-vendored
+archive/** linguist-vendored
+# AIL sources: Rust-family syntax; count them as the project language
+# instead of letting Linguist guess from content.
+*.ail linguist-detectable=true linguist-language=Rust
