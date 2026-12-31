@@ -4,6 +4,7 @@
   "description": "Syntax highlighting and native LSP 3.17 language server (`ailc-rs lsp`) for AIL (.ail) files in VS Code and Cursor.",
   "version": "2.0.1",
   "publisher": "ail-lang",
+  "icon": "icon.png",
   "license": "MIT OR Apache-2.0",
   "engines": {
     "vscode": "^1.85.0"
@@ -11,6 +12,13 @@
   "categories": [
     "Programming Languages",
     "Linters"
+  ],
+  "keywords": [
+    "ail",
+    "ailc-rs",
+    "lsp",
+    "agent",
+    "programming language"
   ],
   "activationEvents": [
     "onLanguage:ail"
@@ -69,5 +77,9 @@
   },
   "dependencies": {
     "vscode-languageclient": "^9.0.1"
+  },
+  "scripts": {
+    "test": "node test/launch-smoke.js",
+    "package": "npx --yes @vscode/vsce package"
   }
 }

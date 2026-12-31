@@ -1,2 +1,7 @@
 .vscode/**
+.vscodeignore
+.gitignore
 *.vsix
+package-lock.json
+test/**
+**/*.map

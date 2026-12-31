@@ -1,18 +1,66 @@
-# AIL VS Code / Cursor Extension (`extensions/vscode-ail`)
+# AIL Language Support for VS Code / Cursor
 
-Lightweight editor extension providing AIL syntax highlighting (`.ail` TextMate grammar), bracket/comment configuration, and native LSP 3.17 integration via `ailc-rs lsp` over stdio.
+Syntax highlighting and language-server support for [AIL](https://github.com/ParsaESC/ail-lang)
+(`.ail`) files: a TextMate grammar, bracket/comment configuration, and LSP 3.17
+integration with the native `ailc-rs lsp` server over stdio.
+
+## ⚠️ The compiler is a separate install
+
+**This extension does not bundle the AIL compiler.** Syntax highlighting works
+on its own, but every language-server feature (diagnostics, hover, go to
+definition, quick fixes, document symbols) needs the `ailc-rs` binary installed
+separately:
+
+```sh
+# Linux / macOS — build ailc-rs from source (rustc only, zero external crates)
+git clone https://github.com/ParsaESC/ail-lang.git
+cd ail-lang
+./scripts/install.sh --from-source
+```
+
+On Windows PowerShell: `pwsh -File scripts/install.ps1 -FromSource`.
+(Or build just the binary with `./ailc-rs/build.sh`, producing
+`ailc-rs/target/ailc-rs`.)
+
+Then either put `ailc-rs` on your `PATH` (the default), or point the extension
+at it in settings:
+
+```jsonc
+// settings.json
+"ail.server.path": "/absolute/path/to/ailc-rs"
+```
+
+If the binary is missing, the extension shows a warning naming the command it
+tried to run, and highlighting keeps working.
 
 ## Features
-- **Live Diagnostics**: Real-time HIR + typeck + ownership/borrow diagnostics (`E0001`–`E0603`).
-- **Go to Definition**: Jump to local and imported `fn`, `struct`, `enum`, `trait`, and `const` definitions.
-- **Hover**: View formatted AIL signatures and inferred/declared parameter or `let` types.
-- **Quick-Fix Code Actions**: Deterministic one-click fixes powered by `ailc-borrow` (e.g., missing `mut`, syntax repairs).
-- **Document Symbols**: Full file outline (`Ctrl+Shift+O` / `Cmd+Shift+O`).
 
-## Setup
-1. Build the native compiler binary once (zero external crates):
-   ```sh
-   ./ailc-rs/build.sh
-   ```
-2. Point `ail.server.path` in VS Code / Cursor settings to `/ABS/PATH/TO/ail-lang/ailc-rs/target/ailc-rs` (or place `ailc-rs` on `PATH`).
-3. Install `vscode-languageclient` locally if packaging as a `.vsix` (no `node_modules/` are bundled in the source repository).
+- **Syntax highlighting** for `.ail` files (keywords, types, `@pre`/`@post`/`@prop`
+  and other attributes, interpolated `f"..."` strings, comments) — no binary needed.
+- **Live diagnostics** from `ailc-rs lsp`: HIR, type checking, and
+  ownership/borrow errors (`E0001`–`E0603`).
+- **Go to definition** for local and imported `fn`, `struct`, `enum`, `trait`,
+  and `const` definitions.
+- **Hover** with formatted AIL signatures and declared/inferred types.
+- **Quick-fix code actions** (e.g. missing `mut`, syntax repairs).
+- **Document symbols** — full file outline (`Ctrl+Shift+O` / `Cmd+Shift+O`).
+
+## Settings
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `ail.server.path` | `ailc-rs` | Path to the native `ailc-rs` binary, invoked as `<path> lsp`. |
+| `ail.server.args` | `["lsp"]` | Arguments passed to `ailc-rs` when starting the stdio language server. |
+
+## Development
+
+```sh
+cd extensions/vscode-ail
+npm install        # bundles vscode-languageclient for packaging
+npm test           # launch-logic smoke test (no VS Code required)
+npm run package    # builds ail-lang-<version>.vsix via @vscode/vsce
+```
+
+## License
+
+MIT OR Apache-2.0. AIL itself: <https://github.com/ParsaESC/ail-lang>

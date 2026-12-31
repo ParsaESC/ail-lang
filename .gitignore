@@ -23,6 +23,7 @@ ailc-rs/Cargo.lock
 
 # Node / editor / OS noise
 node_modules/
+*.vsix
 .DS_Store
 Thumbs.db
 *.swp
