@@ -23,7 +23,7 @@ use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SERVER_NAME: &str = "ailc-rs";
-const SERVER_VERSION: &str = "2.0.0";
+const SERVER_VERSION: &str = "2.0.1";
 
 // ── URI <-> Path Conversion ─────────────────────────────────────────────
 
@@ -1098,7 +1098,7 @@ fn apply_content_change(text: &str, change: &HashMap<String, JsonVal>) -> Option
 
 // ── Main LSP Server Loop ────────────────────────────────────────────────
 
-const INITIALIZE_RESULT_JSON: &str = r#"{"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":true}},"definitionProvider":true,"hoverProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"documentSymbolProvider":true,"completionProvider":{"triggerCharacters":[".","@"]},"referencesProvider":true,"renameProvider":true,"semanticTokensProvider":{"legend":{"tokenTypes":["keyword","function","variable","type","string","number","comment","parameter","property","enumMember"],"tokenModifiers":[]},"full":true}},"serverInfo":{"name":"ailc-rs","version":"2.0.0"}}"#;
+const INITIALIZE_RESULT_JSON: &str = r#"{"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":true}},"definitionProvider":true,"hoverProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"documentSymbolProvider":true,"completionProvider":{"triggerCharacters":[".","@"]},"referencesProvider":true,"renameProvider":true,"semanticTokensProvider":{"legend":{"tokenTypes":["keyword","function","variable","type","string","number","comment","parameter","property","enumMember"],"tokenModifiers":[]},"full":true}},"serverInfo":{"name":"ailc-rs","version":"2.0.1"}}"#;
 
 pub fn run_lsp_stdio() {
     let stdin = io::stdin();

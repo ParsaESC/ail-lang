@@ -2200,7 +2200,7 @@ fn repl_eval(src: &str) -> Result<String, String> {
     }
 }
 
-pub const AIL_VERSION: &str = "2.0.0";
+pub const AIL_VERSION: &str = "2.0.1";
 
 fn main() {
     let args: Vec<String> = env::args().collect();

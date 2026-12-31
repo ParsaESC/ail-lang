@@ -3,6 +3,16 @@
 All notable releases of AIL are documented here. Entries below v2 are
 historical record from the Python-compiler era and are kept verbatim.
 
+## [2.0.1] — 2026-12-31 — Docs Honesty Fix
+- Corrected stale v1 figures above the v2 benchmark table in README,
+  README.fa, and ROADMAP: diagnostic cost is 25 proxy tokens and check
+  latency is 5 ms median per agent benchmark v2 (the 34-token /
+  sub-millisecond figures were v1 measurements). Flagged by Al Allan
+  when merging AIL into the agentlanguages.dev catalog (PR #169).
+- README now states the effects limitation plainly (not yet checked
+  through function values) and mentions `@pre`/`@post`/`@prop`.
+- Version bumped to 2.0.1 in CLI/LSP/MCP; no language changes.
+
 ## [2.0.0] — 2026-12-30 — Python-Free, Agent-First, Every-OS Verified
 - Language strength (Phase 3): iterators over `Vec`/`HashMap`/`str` with
   `enumerate`/`zip`/`take`/`skip`; generic `Vec<T>`/`HashMap<K,V>`

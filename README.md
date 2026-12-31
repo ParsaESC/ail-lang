@@ -1,12 +1,12 @@
 <div align="center">
 
-# AIL (`ail-lang`) — v2.0.0 (Python-free)
+# AIL (`ail-lang`) — v2.0.1 (Python-free)
 
 **Agent-Native Compiled Systems & AI Programming Language**
 
 **English** | [فارسی](README.fa.md)
 
-[![Version](https://img.shields.io/badge/version-2.0.0-2563eb.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.0.1-2563eb.svg)](CHANGELOG.md)
 [![CI](https://github.com/ParsaESC/ail-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/ParsaESC/ail-lang/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](LICENSE)
 [![Compiler](https://img.shields.io/badge/ailc--rs-zero--dep%20Rust-orange.svg)](ailc-rs/build.sh)
@@ -14,12 +14,12 @@
 
 </div>
 
-> **خلاصه فارسی:** زبان **AIL** یک زبان برنامه‌نویسی کامپایل‌شده و بومی ایجنت‌های هوش مصنوعی است که با کامپایلر مستقل راست (`ailc-rs` بدون وابستگی خارجی)، بازخورد زیر یک میلی‌ثانیه، پیام‌های خطای ۳۴ توکنی، سرور داخلی `MCP` و `LSP 3.17` و خروجی ایمن `ISO C11` طراحی شده است. برای مطالعه مستندات کامل فارسی به [README.fa.md](README.fa.md) مراجعه کنید.
+> **خلاصه فارسی:** زبان **AIL** یک زبان برنامه‌نویسی کامپایل‌شده و بومی ایجنت‌های هوش مصنوعی است که با کامپایلر مستقل راست (`ailc-rs` بدون وابستگی خارجی)، بازخورد سریع (بررسی ۵ میلی‌ثانیه‌ای در بنچمارک v2)، پیام‌های خطای ۲۵ توکنی، سرور داخلی `MCP` و `LSP 3.17` و خروجی ایمن `ISO C11` طراحی شده است. برای مطالعه مستندات کامل فارسی به [README.fa.md](README.fa.md) مراجعه کنید.
 
-**AIL** is an **Agent-Native compiled systems & AI programming language** engineered for sub-millisecond feedback loops, compact machine-readable diagnostics, and safe native ISO C11 binaries.
+**AIL** is an **Agent-Native compiled systems & AI programming language** engineered for fast feedback loops, compact machine-readable diagnostics, and safe native ISO C11 binaries.
 
 - **Single zero-dependency native compiler (`ailc-rs`)**: ~2.5 MB stripped binary built directly with `rustc` (zero external crates, zero `cargo`), shipping the full frontend, borrow checker, ISO C11 backend, package manager (`ail.toml` / `ail.lock`), stdio MCP server (`ailc-rs mcp`), LSP 3.17 server (`ailc-rs lsp`), and native `test`/`fmt`/`lint`/`verify`/`explain`/`index`/`context`/`query`/`refactor`/`repl`/`doc` commands. **No Python anywhere in the toolchain** (the Python compiler was deleted in v2 Phase 2; LLVM/CUDA/ROCm/WASM backends retired — see [GAPS.md](GAPS.md)). `spawn` runs on real threads; `async`/`await` still run synchronously with a `W0602` warning.
-- **Sub-millisecond checks & `34`-token diagnostics**: `< 1 ms` cold check latency (`~0.09 ms` over persistent MCP), `34`-token compact JSON errors (`21.9x` smaller than `rustc`), and `10/10` idempotent zero-token auto-fixes (`ailc-rs fix`).
+- **Fast checks & `25`-token diagnostics** (agent benchmark v2, see table below): `5 ms` median check latency, `25`-token compact JSON errors (`587` for `rustc` on the same seeded type error), and `10/10` idempotent zero-token auto-fixes (`ailc-rs fix`). Checked effect annotations (`@fs`/`@net`/`@proc`/`@env`/`@unsafe`) are enforced transitively for named functions; effects are not yet checked through function values (closure handles carry no effect row — see [GAPS.md](GAPS.md)). Contracts `@pre`/`@post` and property tests `@prop` are built in.
 - **Memory-safe native output**: Strict ISO C11 (`0` warnings under `gcc -std=c11 -Wall -Wextra -Werror`) with RAII ownership, NLL borrow checking, `Send`/`Sync` concurrency checks, and `0` leaks / `0` UB under ASan/LSan/UBSan.
 
 ---

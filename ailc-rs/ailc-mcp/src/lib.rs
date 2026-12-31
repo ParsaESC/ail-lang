@@ -24,7 +24,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_JSON_DEPTH: usize = 64;
 const SERVER_NAME: &str = "ailc-rs";
-const SERVER_VERSION: &str = "2.0.0";
+const SERVER_VERSION: &str = "2.0.1";
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 const EMBEDDED_SPEC_MINI: &str = include_str!("../../../AIL_SPEC_MINI.md");
 
