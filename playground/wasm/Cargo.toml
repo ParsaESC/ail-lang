@@ -1,0 +1,23 @@
+[package]
+name = "ailc-playground"
+version = "2.0.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "AIL check/diagnostics compiled to WebAssembly for the online playground (zero external crates)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ailc-lexer = { path = "../../ailc-rs/ailc-lexer" }
+ailc-parser = { path = "../../ailc-rs/ailc-parser" }
+ailc-typeck = { path = "../../ailc-rs/ailc-typeck" }
+ailc-borrow = { path = "../../ailc-rs/ailc-borrow" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true
+
+[workspace]
