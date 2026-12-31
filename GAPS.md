@@ -838,7 +838,7 @@ This document separates what is **implemented & verified by execution**, **emitt
   calls, and `as` casts with the same checked semantics (out-of-range
   const shift counts and const reference cycles are compile errors);
   unused consts no longer trip `-Werror=unused-const-variable`.
-  Regression cases: `tests-rs/cases/checked_arith/` grows 17 → 45
+  Regression cases: `tests-rs/cases/checked_arith/` grows 17 → 46
   cases (the 18 red cases from the autonomous-week Day 1 slice plus
   10 new ones; all `xfail` markers removed).
 - **Remaining numeric gaps**: `usize`/`isize` still share the signed

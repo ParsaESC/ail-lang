@@ -98,7 +98,7 @@ is implemented and covered by tests; known gaps are stated as gaps.
   that do not fit their type (`let x: u8 = 300;`) are compile errors,
   not truncations. Inclusive `for` loops ending at `INT64_MAX`
   terminate instead of overflowing the loop counter. Regression
-  cases: `tests-rs/cases/checked_arith/` (45 cases).
+  cases: `tests-rs/cases/checked_arith/` (46 cases).
 - `ail.toml` validation: package-name charset, no NUL/absolute/`..`
   traversal in entry and dependency paths; `--locked` enforces
   SHA-256 lockfile verification.

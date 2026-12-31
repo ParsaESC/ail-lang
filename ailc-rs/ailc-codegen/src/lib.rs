@@ -184,6 +184,18 @@ fn checked_binop_helper(ty: &str, op: &str) -> Option<String> {
     Some(format!("ail_{}_{}", ty, name))
 }
 
+/// Dereference a borrowed integer operand for arithmetic: `v[0] + 1`
+/// where index yields `&i64` must pass the value, not the pointer, to
+/// the checked helpers. Non-ref and non-integer operands pass through.
+fn deref_int_operand(c: String, ty: &str) -> String {
+    let (is_ref, _, inner) = strip_ref(ty);
+    if is_ref && checked_int_ty(inner).is_some() {
+        format!("(*({}))", c)
+    } else {
+        c
+    }
+}
+
 /// Parse an integer literal token (decimal/hex/octal/binary, `_` separators)
 /// as u128 magnitude. Returns None for non-literal text.
 fn parse_int_literal_mag(s: &str) -> Option<u128> {
@@ -4966,24 +4978,27 @@ impl<'a> Codegen<'a> {
                             }
                         }
                     }
-                    let (is_ref, _, inner) = strip_ref(&oty);
-                    if !is_ref {
-                        if let Some(hty) = checked_int_ty(inner) {
-                            return Ok((format!("ail_{}_neg({})", hty, oc), oty));
-                        }
+                    let (_, _, inner) = strip_ref(&oty);
+                    if let Some(hty) = checked_int_ty(inner) {
+                        return Ok((
+                            format!("ail_{}_neg({})", hty, deref_int_operand(oc, &oty)),
+                            inner.to_string(),
+                        ));
                     }
                 }
                 // Bitwise not on a narrow integer must stay narrow:
                 // ~(255u8) is 0, not C's promoted -256.
                 if op == "~" {
-                    let (is_ref, _, inner) = strip_ref(&oty);
-                    if !is_ref {
-                        if let Some(hty) = checked_int_ty(inner) {
-                            return Ok((
-                                format!("(({})~({}))", checked_int_c_ty(hty), oc),
-                                oty,
-                            ));
-                        }
+                    let (_, _, inner) = strip_ref(&oty);
+                    if let Some(hty) = checked_int_ty(inner) {
+                        return Ok((
+                            format!(
+                                "(({})~({}))",
+                                checked_int_c_ty(hty),
+                                deref_int_operand(oc, &oty)
+                            ),
+                            inner.to_string(),
+                        ));
                     }
                 }
                 let cop = match op.as_str() {
@@ -5073,8 +5088,13 @@ impl<'a> Codegen<'a> {
                     {
                         let helper = checked_binop_helper(hty, op).unwrap();
                         return Ok((
-                            format!("{}({}, (int64_t)({}))", helper, lc, rc),
-                            lty,
+                            format!(
+                                "{}({}, (int64_t)({}))",
+                                helper,
+                                deref_int_operand(lc, &lty),
+                                deref_int_operand(rc, &rty)
+                            ),
+                            strip_ref(&lty).2.to_string(),
                         ));
                     }
                     (lc, lty, rc, rty)
@@ -5089,6 +5109,18 @@ impl<'a> Codegen<'a> {
                     let (lc, lty) = self.emit_expr(left, left_expected)?;
                     let (rc, rty) = self.emit_expr(right, Some(&lty))?;
                     (lc, lty, rc, rty)
+                };
+                // Borrowed integer operands (`v[0] + 1`, `&x < y`) deref
+                // to values for numeric ops; structural equality and
+                // owned types keep the reference for addr_of below.
+                let (lc, rc) = if matches!(
+                    op.as_str(),
+                    "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "==" | "!=" | "<"
+                        | "<=" | ">" | ">="
+                ) {
+                    (deref_int_operand(lc, &lty), deref_int_operand(rc, &rty))
+                } else {
+                    (lc, rc)
                 };
                 if (op == "==" || op == "!=") && (lty == "str" || rty == "str") {
                     let eq = format!("ail_str_eq({}, {})", lc, rc);
@@ -6232,7 +6264,7 @@ impl<'a> Codegen<'a> {
             let bi = strip_ref(&bty).2;
             let (res_ty, helper_ty) = if is_shift {
                 match checked_int_ty(ai) {
-                    Some(h) => (aty.clone(), h),
+                    Some(h) => (ai.to_string(), h),
                     None => {
                         return Err(format!(
                             "E0201: {} requires an integer left operand, got {}",
@@ -6255,6 +6287,8 @@ impl<'a> Codegen<'a> {
                 }
             };
             let ct = checked_int_c_ty(helper_ty);
+            let ac = deref_int_operand(ac, &aty);
+            let bc = deref_int_operand(bc, &bty);
             let ac = if checked_int_ty(ai) == Some(helper_ty) {
                 ac
             } else {

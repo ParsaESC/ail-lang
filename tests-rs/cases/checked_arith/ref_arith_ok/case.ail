@@ -1,0 +1,17 @@
+fn main() -> i64 {
+    let mut v: Vec<i64> = Vec::new();
+    v.push(7);
+    v.push(9);
+    assert_eq(v[0] + v[1], 16);
+    assert_eq(v[0] << 2, 28);
+    assert_eq(wrapping_add(v[0], 1), 8);
+    let x = 5;
+    let r = &x;
+    assert_eq(r + 1, 6);
+    assert_eq(-r, -5);
+    let mut w: Vec<u8> = Vec::new();
+    w.push(200);
+    assert_eq(w[0] + 55, 255);
+    println("ref_arith_ok");
+    return 0;
+}
