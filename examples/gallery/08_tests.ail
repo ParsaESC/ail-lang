@@ -1,0 +1,20 @@
+use std::io;
+
+fn add(a: i64, b: i64) -> i64 {
+    return a + b;
+}
+
+@test
+fn test_add() {
+    assert_eq(add(2, 3), 5);
+}
+
+@prop(50)
+fn prop_add_commutes(a: i64, b: i64) -> bool {
+    return add(a, b) == add(b, a);
+}
+
+fn main() -> i64 {
+    print_metric_i64("sum", add(20, 22));
+    return 0;
+}

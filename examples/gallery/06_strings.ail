@@ -1,0 +1,8 @@
+use std::io;
+
+fn main() -> i64 {
+    let text = "token budget diagnostics";
+    print_metric_i64("bytes", str_len(text));
+    print_metric_i64("words", count_words(text));
+    return 0;
+}

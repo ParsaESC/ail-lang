@@ -1,0 +1,12 @@
+use std::io;
+
+fn main() -> i64 {
+    let mut total: i64 = 0;
+    let mut i: i64 = 1;
+    while i <= 100 {
+        total = total + i;
+        i = i + 1;
+    }
+    print_metric_i64("sum_1_to_100", total);
+    return 0;
+}

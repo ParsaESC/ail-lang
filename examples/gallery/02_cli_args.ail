@@ -1,0 +1,11 @@
+use std::io;
+
+@env fn main() -> i64 {
+    if argc() < 2 {
+        println("usage: greet <name>");
+        return 1;
+    }
+    println(argv(1));
+    print_metric_i64("args", argc());
+    return 0;
+}

@@ -1,0 +1,12 @@
+use std::fs;
+use std::io;
+
+@fs fn count_note(path: str) -> i64 {
+    let content = fs_read(path);
+    return count_words(content);
+}
+
+@fs fn main() -> i64 {
+    print_metric_i64("words", count_note("examples/gallery/note.txt"));
+    return 0;
+}

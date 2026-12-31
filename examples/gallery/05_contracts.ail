@@ -1,0 +1,20 @@
+use std::io;
+
+@pre(n >= 0)
+@post(result >= n)
+fn double_nonnegative(n: i64) -> i64 {
+    return n * 2;
+}
+
+@prop(50)
+fn prop_double_grows(n: i64) -> bool {
+    if n < 0 {
+        return true;
+    }
+    return double_nonnegative(n) >= n;
+}
+
+fn main() -> i64 {
+    print_metric_i64("doubled", double_nonnegative(21));
+    return 0;
+}

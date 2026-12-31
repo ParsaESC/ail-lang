@@ -1,0 +1,1 @@
+AIL checks effects at compile time

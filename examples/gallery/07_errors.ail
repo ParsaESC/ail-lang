@@ -1,0 +1,14 @@
+use std::io;
+
+fn divide(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        return 0;
+    }
+    return a / b;
+}
+
+fn main() -> i64 {
+    print_metric_i64("safe_div", divide(10, 0));
+    print_metric_i64("div", divide(10, 2));
+    return 0;
+}

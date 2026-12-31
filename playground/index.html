@@ -11,7 +11,7 @@ h1{margin:0;font-size:1.1rem;color:var(--accent)}header p{margin:.2rem 0 0;font-
 select,button{background:#0f172a;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:.45rem .8rem;font-size:.9rem;cursor:pointer}
 button.primary{background:#0284c7;border-color:#0284c7;font-weight:600}
 main{flex:1;display:grid;grid-template-columns:1.15fr .85fr;gap:1px;background:var(--border)}
-@media(max-width:820px){main{grid-template-columns:1fr}}
+@media(max-width:820px){main{grid-template-columns:1fr}textarea{min-height:300px}header{padding:.6rem .8rem}.controls{width:100%}select,button{flex:1}}
 .pane{background:var(--bg);display:flex;flex-direction:column}
 .pane-title{padding:.5rem 1rem;font-size:.8rem;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);background:var(--panel);border-bottom:1px solid var(--border)}
 textarea{flex:1;min-height:420px;background:var(--bg);color:#f8fafc;border:none;padding:1rem;font-family:ui-monospace,Menlo,monospace;font-size:.92rem;line-height:1.55;resize:none;outline:none}
@@ -26,7 +26,11 @@ footer{padding:.6rem 1.25rem;font-size:.8rem;color:var(--muted);background:var(-
 <option value="type_err">Type error — compact diagnostic</option>
 <option value="effects">Missing @fs effect (E0701)</option>
 <option value="contracts">Contracts (@pre/@post)</option>
-<option value="borrow">Use after move</option></select>
+<option value="borrow">Use after move</option>
+<option value="data">Data processing loop</option>
+<option value="strings">String helpers</option>
+<option value="prop">Property test (@prop)</option></select>
+<button id="share">Copy share link</button>
 <button class="primary" id="run">Check (Ctrl+Enter)</button></div></header>
 <main>
 <section class="pane"><div class="pane-title">main.ail</div><textarea id="editor" spellcheck="false"></textarea></section>
@@ -39,12 +43,16 @@ hello:`use std::io;\n\nfn main() -> i64 {\n    println("Hello, AIL!");\n    prin
 type_err:`fn main() -> i64 {\n    let x: i64 = "hello";\n    return x;\n}`,
 effects:`@fs fn read_note(path: str) -> String {\n    return fs_read_to_string(path);\n}\n\nfn main() -> i64 {\n    let body = read_note("note.txt");\n    return 0;\n}`,
 contracts:`@pre(n >= 0)\n@post(result >= 0)\nfn abs_i64(n: i64) -> i64 {\n    if n < 0 {\n        return 0 - n;\n    }\n    return n;\n}\n\nfn main() -> i64 {\n    return abs_i64(0 - 7);\n}`,
-borrow:`fn main() -> i64 {\n    let t = tensor_zeros(2, 2);\n    let moved = t;\n    let again = t;\n    return 0;\n}`};
+borrow:`fn main() -> i64 {\n    let t = tensor_zeros(2, 2);\n    let moved = t;\n    let again = t;\n    return 0;\n}`,
+data:`fn main() -> i64 {\n    let mut total: i64 = 0;\n    let mut i: i64 = 1;\n    while i <= 100 {\n        total = total + i;\n        i = i + 1;\n    }\n    return total;\n}`,
+strings:`fn main() -> i64 {\n    let text = "token budget diagnostics";\n    return count_words(text);\n}`,
+prop:`fn add(a: i64, b: i64) -> i64 {\n    return a + b;\n}\n\n@prop(50)\nfn prop_add_commutes(a: i64, b: i64) -> bool {\n    return add(a, b) == add(b, a);\n}\n\nfn main() -> i64 {\n    return add(20, 22);\n}`};
 const editor=document.getElementById('editor'),out=document.getElementById('out');
-editor.value=EXAMPLES.hello;let wasm=null;
+editor.value=location.hash.length>1?decodeURIComponent(escape(atob(location.hash.slice(1)))):EXAMPLES.hello;let wasm=null;
 async function load(){const r=await fetch('ailc_playground.wasm');const{instance}=await WebAssembly.instantiate(await r.arrayBuffer(),{});wasm=instance.exports;check();}
 function check(){if(!wasm)return;const enc=new TextEncoder().encode(editor.value);const ptr=wasm.ail_alloc(enc.length);new Uint8Array(wasm.memory.buffer,ptr,enc.length).set(enc);const t0=performance.now();const packed=wasm.ail_check(ptr,enc.length);const ms=(performance.now()-t0).toFixed(1);wasm.ail_free(ptr,enc.length);const o=Number(packed>>32n),l=Number(packed&0xffffffffn);const json=new TextDecoder().decode(new Uint8Array(wasm.memory.buffer,o,l));wasm.ail_free(o,l);const r=JSON.parse(json);const lines=[r.ok?'✓ check passed':'✗ check failed',r.tokens+' tokens · '+ms+' ms in-browser · diagnostic JSON '+json.length+' chars (~'+Math.round(json.length/4)+' proxy tokens)',''];for(const d of r.diagnostics)lines.push(d.code+' '+d.line+':'+d.col+' '+d.msg+'  (fix: '+d.fix+')');for(const d of r.warnings)lines.push('warning '+d.code+' '+d.line+':'+d.col+' '+d.msg);lines.push('',json);out.textContent=lines.join('\n');out.className=r.ok?'ok':'err';}
 document.getElementById('run').onclick=check;
+document.getElementById('share').onclick=async()=>{location.hash=btoa(unescape(encodeURIComponent(editor.value)));try{await navigator.clipboard.writeText(location.href);}catch(e){}};
 document.getElementById('examples').onchange=e=>{editor.value=EXAMPLES[e.target.value];check();};
 editor.addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey))check();});
 load().catch(e=>{out.textContent='Failed to load ailc_playground.wasm: '+e;out.className='err';});
