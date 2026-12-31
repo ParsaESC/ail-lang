@@ -98,6 +98,8 @@ Python, and C11.
 
 ## Documentation & Policies
 
+- [docs/QUICKSTART.md](docs/QUICKSTART.md) — Install, hello-world, diagnostics, MCP/LSP, honest limits
+- [docs/VERIFY.md](docs/VERIFY.md) — Reproduce the benchmark, release checksums, and test suites yourself
 - [AIL_SPEC_MINI.md](AIL_SPEC_MINI.md) — `< 650`-token LLM system-prompt specification
 - [docs/SPEC_1_0.md](docs/SPEC_1_0.md) — Frozen AIL 1.0 language specification
 - [docs/PROJECTS.md](docs/PROJECTS.md) — Project scaffolding, `ail.toml`, and reproducible `ail.lock`
