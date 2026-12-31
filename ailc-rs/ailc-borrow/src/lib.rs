@@ -72,7 +72,25 @@ fn strip_ref_prefix(raw: &str) -> (&str, bool, bool) {
             break;
         }
     }
-    if s.starts_with("fn(") || s.starts_with("fn (") {
+    // Effect-row fn types `@fs fn(T) -> R` are handles like `fn(T) -> R`.
+    let mut row_stripped = s;
+    loop {
+        let t = row_stripped.trim_start();
+        match t.strip_prefix('@') {
+            Some(rest) => {
+                let end = rest
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(rest.len());
+                if matches!(&rest[..end], "fs" | "net" | "proc" | "env" | "unsafe") {
+                    row_stripped = rest[end..].trim_start();
+                    continue;
+                }
+                break;
+            }
+            None => break,
+        }
+    }
+    if row_stripped.starts_with("fn(") || row_stripped.starts_with("fn (") {
         return ("fn", is_ref, is_mut_ref);
     }
     if s.starts_with("dyn ") {

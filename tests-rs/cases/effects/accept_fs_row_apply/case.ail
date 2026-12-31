@@ -1,0 +1,3 @@
+@fs fn load(x: i64) -> i64 { if fs_exists("x") { return x; } return 0; }
+@fs fn apply(f: @fs fn(i64) -> i64) -> i64 = f(1);
+@fs fn main() { println(apply(load)); println(apply(|x| { if fs_exists("x") { return x + 1; } return 0; })); }

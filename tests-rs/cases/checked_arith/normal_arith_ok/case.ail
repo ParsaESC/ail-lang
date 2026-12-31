@@ -1,0 +1,33 @@
+const K: i64 = 40 + 2;
+fn main() -> i64 {
+    let mx = 9223372036854775807;
+    let mn = -9223372036854775808;
+    assert_eq(mx + 0, mx);
+    assert_eq(mn + 0, mn);
+    assert_eq(mn / 1, mn);
+    assert_eq(mn % 2, 0);
+    assert_eq(-mx, -9223372036854775807);
+    assert_eq(-7 / 2, -3);
+    assert_eq(-7 % 2, -1);
+    assert_eq(7 % -2, 1);
+    assert_eq(K, 42);
+    let a32: i32 = 2147483647;
+    let b32: i32 = a32 - 1;
+    assert_eq(b32 + 1, a32);
+    let au: u64 = 9223372036854775807;
+    let bu: u64 = au + au + 1;
+    let cu: u64 = bu - 1;
+    assert_eq(cu + 1, bu);
+    let mut acc = 0;
+    for i in 9223372036854775807..=9223372036854775807 {
+        acc += 1;
+    }
+    assert_eq(acc, 1);
+    let mut total = 0;
+    for i in 1..=100 {
+        total += i;
+    }
+    assert_eq(total, 5050);
+    println("checked_arith_ok");
+    return 0;
+}

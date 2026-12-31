@@ -1,0 +1,4 @@
+source=effects-through-function-values regression
+mode=run
+expect=ok
+stdout_exact=42

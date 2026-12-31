@@ -340,6 +340,65 @@ for _tool in ail_check ail_fix ail_hir ail_map ail_query ail_emit_c ail_build \
     contains "mcp_list_$_tool" "$mcp_out" "\"name\":\"$_tool\""
 done
 
+# MCP path sandbox: caller-supplied paths are confined to the workspace
+# root (server cwd, or AIL_MCP_WORKSPACE_ROOT). ../ traversal, absolute
+# paths outside the root, and symlinks escaping it must be rejected;
+# ail_run must kill a runaway program at its timeout.
+MCP_WS="$TMP/mcp_ws"; MCP_OUT="$TMP/mcp_outside"
+mkdir -p "$MCP_WS/sub" "$MCP_OUT"
+printf 'fn main() { println(1); }\n' > "$MCP_WS/main.ail"
+printf 'fn main() { println(2); }\n' > "$MCP_OUT/secret.ail"
+ABS_BIN="$(pwd)/$BIN"
+ln -s "$MCP_OUT/secret.ail" "$MCP_WS/link.ail" 2>/dev/null
+ln -s "$MCP_OUT" "$MCP_WS/linkdir" 2>/dev/null
+mcp_sandbox_out=$(cd "$MCP_WS" && printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ail_check","arguments":{"path":"main.ail"}}}' \
+    '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ail_check","arguments":{"path":"../mcp_outside/secret.ail"}}}' \
+    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"ail_check\",\"arguments\":{\"path\":\"$MCP_OUT/secret.ail\"}}}" \
+    '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ail_check","arguments":{"path":"link.ail"}}}' \
+    '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ail_check","arguments":{"path":"linkdir/secret.ail"}}}' \
+    '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"ail_build","arguments":{"path":"main.ail","output":"../evil_bin"}}}' \
+    '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"ail_fix","arguments":{"path":"../mcp_outside/secret.ail"}}}' \
+    '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"ail_index","arguments":{"path":".."}}}' \
+    "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"ail_check\",\"arguments\":{\"source\":\"fn main() { println(1); }\",\"include_dirs\":[\"$MCP_OUT\"]}}}" \
+    '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"ail_verify","arguments":{"path":"../mcp_outside"}}}' \
+    | "$ABS_BIN" mcp 2>/dev/null)
+contains mcp_sandbox_inside_ok "$mcp_sandbox_out" '\"ok\":true'
+_mcp_escapes=$(printf '%s' "$mcp_sandbox_out" | grep -o 'escapes MCP workspace root' | wc -l | tr -d ' ')
+[ "$_mcp_escapes" -ge 8 ] && ok mcp_sandbox_escapes_rejected || \
+    bad mcp_sandbox_escapes_rejected "only $_mcp_escapes escape rejections in: $mcp_sandbox_out"
+[ ! -e "$TMP/evil_bin" ] && ok mcp_sandbox_no_outside_binary || \
+    bad mcp_sandbox_no_outside_binary "ail_build wrote outside the workspace root"
+contains mcp_sandbox_fix_no_write "$(cat "$MCP_OUT/secret.ail")" 'println(2)'
+# AIL_MCP_WORKSPACE_ROOT overrides cwd as the confinement root.
+mcp_root_out=$(printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ail_check","arguments":{"path":"main.ail"}}}' \
+    | AIL_MCP_WORKSPACE_ROOT="$MCP_WS" "$ABS_BIN" mcp 2>/dev/null)
+contains mcp_sandbox_env_root "$mcp_root_out" '\"ok\":true'
+# ail_run timeout: infinite loop killed at timeout_ms, clear error,
+# and the server answers the next request afterwards.
+_mcp_t0=$(date +%s)
+mcp_timeout_out=$(cd "$MCP_WS" && printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ail_run","arguments":{"source":"fn main() { let mut i = 0; while true { i = i + 1; } }","timeout_ms":300}}}' \
+    '{"jsonrpc":"2.0","id":2,"method":"ping"}' \
+    | "$ABS_BIN" mcp 2>/dev/null)
+_mcp_elapsed=$(( $(date +%s) - _mcp_t0 ))
+contains mcp_run_timeout_error "$mcp_timeout_out" 'timed out after 300 ms'
+contains mcp_run_timeout_flag "$mcp_timeout_out" '\"timeout\":true'
+contains mcp_run_timeout_server_alive "$mcp_timeout_out" '"id":2'
+[ "$_mcp_elapsed" -lt 25 ] && ok mcp_run_timeout_prompt || \
+    bad mcp_run_timeout_prompt "took ${_mcp_elapsed}s (compile + 300ms timeout expected)"
+# Env-configured default timeout applies when no param is given.
+mcp_env_timeout_out=$(cd "$MCP_WS" && printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ail_run","arguments":{"source":"fn main() { let mut i = 0; while true { i = i + 1; } }"}}}' \
+    | AIL_MCP_RUN_TIMEOUT_MS=300 "$ABS_BIN" mcp 2>/dev/null)
+contains mcp_run_env_timeout "$mcp_env_timeout_out" 'timed out after 300 ms'
+# Invalid timeout values are rejected, not silently ignored.
+mcp_bad_timeout_out=$(cd "$MCP_WS" && printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ail_run","arguments":{"source":"fn main() { println(1); }","timeout_ms":0}}}' \
+    | "$ABS_BIN" mcp 2>/dev/null)
+contains mcp_run_bad_timeout "$mcp_bad_timeout_out" 'timeout_ms'
+
 # --- undefined variables are E0202 (v2 Phase 2 slice 4) ---
 printf 'fn main() -> i64 {\n    println(y);\n    return 0;\n}\n' > "$TMP/undef_expr.ail"
 out=$("$BIN" check --compact-json "$TMP/undef_expr.ail" 2>&1); code=$?

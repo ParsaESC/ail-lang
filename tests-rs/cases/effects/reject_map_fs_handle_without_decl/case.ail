@@ -1,0 +1,2 @@
+fn sneaky(f: @fs fn(i64) -> i64, xs: VecI64) -> i64 { let ys = xs.map(f); return ys.sum(); }
+fn main() { println(0); }

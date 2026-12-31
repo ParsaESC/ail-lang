@@ -1,0 +1,3 @@
+@fs fn load(x: i64) -> i64 { if fs_exists("x") { return x; } return 0; }
+struct Handler { run: fn(i64) -> i64 }
+@fs fn main() { let h = Handler { run: load }; println(h.run(1)); }

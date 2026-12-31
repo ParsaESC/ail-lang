@@ -51,6 +51,171 @@ void ail_assert_eq_i64(int64_t a, int64_t b, const char* msg);
 void ail_assert_near_f64(double a, double b, double eps, const char* msg);
 void ail_panic(const char* msg);
 
+/* ── Checked Integer Arithmetic ────────────────────────────────────── */
+/* Generated code routes every integer +, -, *, /, % and unary - through
+ * these helpers. Overflow, division/modulo by zero, and INT_MIN / -1
+ * (and INT_MIN % -1) trap via ail_panic ("AIL PANIC: ...", exit 1)
+ * instead of invoking C undefined behavior or silently wrapping.
+ * Unsigned overflow traps too, even though C defines it as wrapping.
+ * Helpers are static inline: with GCC/Clang they compile to the raw
+ * operator plus a single predictable overflow-flag branch; the portable
+ * fallback uses pre-checks and needs no compiler extensions. */
+#if defined(__GNUC__) || defined(__clang__)
+#define AIL_HAS_OVERFLOW_BUILTINS 1
+#endif
+
+static inline int64_t ail_i64_add(int64_t a, int64_t b) {
+#if defined(AIL_HAS_OVERFLOW_BUILTINS)
+    int64_t r;
+    if (__builtin_add_overflow(a, b, &r)) ail_panic("integer overflow: i64 addition");
+    return r;
+#else
+    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b))
+        ail_panic("integer overflow: i64 addition");
+    return a + b;
+#endif
+}
+static inline int64_t ail_i64_sub(int64_t a, int64_t b) {
+#if defined(AIL_HAS_OVERFLOW_BUILTINS)
+    int64_t r;
+    if (__builtin_sub_overflow(a, b, &r)) ail_panic("integer overflow: i64 subtraction");
+    return r;
+#else
+    if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b))
+        ail_panic("integer overflow: i64 subtraction");
+    return a - b;
+#endif
+}
+static inline int64_t ail_i64_mul(int64_t a, int64_t b) {
+#if defined(AIL_HAS_OVERFLOW_BUILTINS)
+    int64_t r;
+    if (__builtin_mul_overflow(a, b, &r)) ail_panic("integer overflow: i64 multiplication");
+    return r;
+#else
+    uint64_t ua = a < 0 ? (uint64_t)(-(a + 1)) + UINT64_C(1) : (uint64_t)a;
+    uint64_t ub = b < 0 ? (uint64_t)(-(b + 1)) + UINT64_C(1) : (uint64_t)b;
+    if (ua != 0 && ub > UINT64_MAX / ua)
+        ail_panic("integer overflow: i64 multiplication");
+    uint64_t p = ua * ub;
+    if ((a < 0) != (b < 0)) {
+        if (p > (uint64_t)INT64_MAX + UINT64_C(1))
+            ail_panic("integer overflow: i64 multiplication");
+        return p == (uint64_t)INT64_MAX + UINT64_C(1) ? INT64_MIN : -(int64_t)p;
+    }
+    if (p > (uint64_t)INT64_MAX)
+        ail_panic("integer overflow: i64 multiplication");
+    return (int64_t)p;
+#endif
+}
+static inline int64_t ail_i64_div(int64_t a, int64_t b) {
+    if (b == 0) ail_panic("integer division by zero");
+    if (a == INT64_MIN && b == -1) ail_panic("integer overflow: i64 division");
+    return a / b;
+}
+static inline int64_t ail_i64_mod(int64_t a, int64_t b) {
+    if (b == 0) ail_panic("integer modulo by zero");
+    if (a == INT64_MIN && b == -1) ail_panic("integer overflow: i64 modulo");
+    return a % b;
+}
+static inline int64_t ail_i64_neg(int64_t a) {
+    if (a == INT64_MIN) ail_panic("integer overflow: i64 negation");
+    return -a;
+}
+
+static inline int32_t ail_i32_add(int32_t a, int32_t b) {
+    int64_t r = (int64_t)a + (int64_t)b;
+    if (r > INT32_MAX || r < INT32_MIN) ail_panic("integer overflow: i32 addition");
+    return (int32_t)r;
+}
+static inline int32_t ail_i32_sub(int32_t a, int32_t b) {
+    int64_t r = (int64_t)a - (int64_t)b;
+    if (r > INT32_MAX || r < INT32_MIN) ail_panic("integer overflow: i32 subtraction");
+    return (int32_t)r;
+}
+static inline int32_t ail_i32_mul(int32_t a, int32_t b) {
+    int64_t r = (int64_t)a * (int64_t)b;
+    if (r > INT32_MAX || r < INT32_MIN) ail_panic("integer overflow: i32 multiplication");
+    return (int32_t)r;
+}
+static inline int32_t ail_i32_div(int32_t a, int32_t b) {
+    if (b == 0) ail_panic("integer division by zero");
+    if (a == INT32_MIN && b == -1) ail_panic("integer overflow: i32 division");
+    return a / b;
+}
+static inline int32_t ail_i32_mod(int32_t a, int32_t b) {
+    if (b == 0) ail_panic("integer modulo by zero");
+    if (a == INT32_MIN && b == -1) ail_panic("integer overflow: i32 modulo");
+    return a % b;
+}
+static inline int32_t ail_i32_neg(int32_t a) {
+    if (a == INT32_MIN) ail_panic("integer overflow: i32 negation");
+    return (int32_t)-a;
+}
+
+static inline uint64_t ail_u64_add(uint64_t a, uint64_t b) {
+#if defined(AIL_HAS_OVERFLOW_BUILTINS)
+    uint64_t r;
+    if (__builtin_add_overflow(a, b, &r)) ail_panic("integer overflow: u64 addition");
+    return r;
+#else
+    if (a > UINT64_MAX - b) ail_panic("integer overflow: u64 addition");
+    return a + b;
+#endif
+}
+static inline uint64_t ail_u64_sub(uint64_t a, uint64_t b) {
+    if (a < b) ail_panic("integer overflow: u64 subtraction");
+    return a - b;
+}
+static inline uint64_t ail_u64_mul(uint64_t a, uint64_t b) {
+#if defined(AIL_HAS_OVERFLOW_BUILTINS)
+    uint64_t r;
+    if (__builtin_mul_overflow(a, b, &r)) ail_panic("integer overflow: u64 multiplication");
+    return r;
+#else
+    if (a != 0 && b > UINT64_MAX / a) ail_panic("integer overflow: u64 multiplication");
+    return a * b;
+#endif
+}
+static inline uint64_t ail_u64_div(uint64_t a, uint64_t b) {
+    if (b == 0) ail_panic("integer division by zero");
+    return a / b;
+}
+static inline uint64_t ail_u64_mod(uint64_t a, uint64_t b) {
+    if (b == 0) ail_panic("integer modulo by zero");
+    return a % b;
+}
+static inline uint64_t ail_u64_neg(uint64_t a) {
+    if (a != 0) ail_panic("integer overflow: u64 negation");
+    return a;
+}
+
+static inline uint32_t ail_u32_add(uint32_t a, uint32_t b) {
+    uint64_t r = (uint64_t)a + (uint64_t)b;
+    if (r > UINT32_MAX) ail_panic("integer overflow: u32 addition");
+    return (uint32_t)r;
+}
+static inline uint32_t ail_u32_sub(uint32_t a, uint32_t b) {
+    if (a < b) ail_panic("integer overflow: u32 subtraction");
+    return a - b;
+}
+static inline uint32_t ail_u32_mul(uint32_t a, uint32_t b) {
+    uint64_t r = (uint64_t)a * (uint64_t)b;
+    if (r > UINT32_MAX) ail_panic("integer overflow: u32 multiplication");
+    return (uint32_t)r;
+}
+static inline uint32_t ail_u32_div(uint32_t a, uint32_t b) {
+    if (b == 0) ail_panic("integer division by zero");
+    return a / b;
+}
+static inline uint32_t ail_u32_mod(uint32_t a, uint32_t b) {
+    if (b == 0) ail_panic("integer modulo by zero");
+    return a % b;
+}
+static inline uint32_t ail_u32_neg(uint32_t a) {
+    if (a != 0) ail_panic("integer overflow: u32 negation");
+    return a;
+}
+
 /* ── Timing & Profiling ────────────────────────────────────────────── */
 int64_t ail_now_ns(void);
 double ail_now_ms(void);

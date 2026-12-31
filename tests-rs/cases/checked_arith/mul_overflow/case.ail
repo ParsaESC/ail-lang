@@ -1,0 +1,6 @@
+fn main() -> i64 {
+    let a = 3037000500;
+    println(a * a);
+    println("unreachable");
+    return 0;
+}

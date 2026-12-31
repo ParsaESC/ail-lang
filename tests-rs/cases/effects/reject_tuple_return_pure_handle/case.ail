@@ -1,0 +1,3 @@
+@fs fn load(x: i64) -> i64 { if fs_exists("x") { return x; } return 0; }
+fn make_pair() -> (fn(i64) -> i64, i64) { return (load, 1); }
+fn main() { let (g, n) = make_pair(); println(g(n)); }

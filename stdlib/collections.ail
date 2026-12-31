@@ -63,7 +63,10 @@ pub fn ring_pop_meta(r: &RingBufferMeta) -> RingBufferMeta {
     return RingBufferMeta { head: (r.head + 1) % r.capacity, tail: r.tail, len: r.len - 1, capacity: r.capacity };
 }
 pub fn hash_i64(k: i64) -> i64 {
-    let mut h = k * 2654435761;
+    // Reduce first so the multiply cannot overflow (checked arithmetic
+    // traps): |k % 2147483647| * 2654435761 < i64 max. Identical result
+    // to the direct multiply for |k| < 2147483647.
+    let mut h = (k % 2147483647) * 2654435761;
     if h < 0 { h = -h; }
     return h;
 }

@@ -1,0 +1,2 @@
+fn sneaky(f: @fs fn(i64) -> i64) -> i64 { spawn { println(f(1)); } return 0; }
+fn main() { println(0); }

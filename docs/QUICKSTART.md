@@ -176,10 +176,12 @@ HTTP on `127.0.0.1` only.
   empty. Rust/Python win this by a mile.
 - **`async`/`await` run synchronously** and say so with a `W0602`
   warning. `spawn` does run on real threads.
-- **Effects are checked for named functions, not through function
-  values** — closure handles carry no effect row yet. `@fs`/`@net`/
-  `@proc`/`@env`/`@unsafe` annotations are enforced transitively
-  otherwise.
+- **Effects are checked transitively, including through function
+  values** — fn types carry effect rows (`@fs fn(T) -> R`; no row =
+  pure handle), and an effectful handle cannot flow into a pure slot
+  or be called from a fn that did not declare the effect (`E0701`).
+  There are no effect variables: passing a handle through a generic
+  slot requires declaring its effects.
 - **`@kernel` is a hard error by design** (`E0002`), not a GPU
   backend. LLVM/CUDA/ROCm/WASM backends were retired in v2; the
   backend is ISO C11.

@@ -708,11 +708,28 @@ This document separates what is **implemented & verified by execution**, **emitt
   impls/traits (conservative). Stdlib wrappers annotated; corpus +
   fixtures + frozen cases annotated mechanically (52 annotations:
   21 stdlib, 31 corpus/cases/benchmarks), sweep stays 57/57.
-- **Effect limits (honest)**: closure handle values (`fn(T)->R`) carry
-  no effect row yet, so calling a handle in a pure fn is not checked;
-  named-fn values passed as handles lose their effects the same way.
-  No effect polymorphism on generics/traits beyond annotation union.
-  `dyn Trait` dispatch checks the trait/impl method annotation union.
+- **Effects through function values**: fn types carry effect rows,
+  spelled like declarations (`@fs fn(T) -> R`; no row = pure handle).
+  Row subtyping is inclusion (pure fits `@fs`, never the reverse) and
+  is checked at every flow site — params, returns, struct fields,
+  `Vec`/`HashMap`/`Option`/`Result`/tuple/enum-payload elements,
+  generic instantiations, casts, assignments, consts — while calling
+  a handle requires the caller to declare a superset of its row.
+  Closure rows are inferred from the body; named fns, externs,
+  capability builtins, and `Type::method` values carry their declared
+  effects as their row. `dyn Trait` dispatch checks the trait/impl
+  method annotation union, and impl param/return rows must fit the
+  trait signature. Regression cases: `tests-rs/cases/effects/` (31).
+- **Effect limits (honest)**: no effect variables — rows are concrete
+  capability sets, so passing an effectful handle through a generic
+  (`T`) or unknown slot is conservative (caller or generic callee must
+  declare the effects; annotate an `@fs fn(..) -> ..` slot for
+  pass-through). Method dispatch with an imprecise receiver type uses
+  the by-name annotation union. Rows are compile-time only and must be
+  erased before C lowering (`ailc_parser::strip_effect_rows`, applied
+  centrally in `ailc-codegen`), so row-typed and rowless fn types
+  share one C handle type and row-typed programs compile and run
+  (regression: `effects/accept_fs_row_apply_run`).
 - **Surfaced**: `index --json` per-symbol `eff` + effect-prefixed sig,
   `context` Capabilities section, `query` `eff`, MCP `ail_index`/
   `ail_context` (same data), LSP hover sigs, completion details
@@ -771,3 +788,31 @@ This document separates what is **implemented & verified by execution**, **emitt
   Python conciseness, C binary size, spec-injection cost (~642 proxy
   tokens once per session), and ecosystem size. Full caveats in
   `benchmarks/agent_v2/RESULTS.md`; README updated to v2 numbers.
+
+## Checked integer arithmetic (2026-12-31)
+
+- **Resolved**: integer `+`, `-`, `*`, `/`, `%`, compound assignment
+  (`+=` etc.), and unary `-` in generated C are checked for
+  `i64`/`isize`/`usize` (int64_t-backed), `i32`, `u64`, and `u32`.
+  Overflow (including unsigned overflow, `INT_MIN / -1`, and
+  `INT_MIN % -1`) and division/modulo by zero trap via `ail_panic`
+  (`AIL PANIC: integer overflow: ...`, exit 1) instead of C undefined
+  behavior or silent wrapping. Helpers are `static inline` in
+  `runtime/include/ail_runtime.h` (compiler overflow builtins where
+  available, portable C11 pre-checks otherwise). Literal integer
+  `const` expressions fold with checked arithmetic at compile time and
+  are rejected on overflow/division by zero; `-9223372036854775808`
+  now emits `INT64_MIN` (previously failed C compilation); inclusive
+  `for` loops ending at `INT64_MAX` terminate cleanly. Regression
+  cases in `tests-rs/cases/checked_arith/` (17 cases).
+- **Breaking change**: arithmetic that previously wrapped now traps.
+  There is no `wrapping_*` escape hatch yet; hash/RNG-style recurrences
+  must reduce inputs to stay in range (stdlib `hash_i64` updated
+  accordingly; results unchanged for `|k| < 2147483647`).
+- **Remaining gaps**: shifts (`<<`/`>>`) with oversized/negative
+  counts are still raw C operators (UB); `i8`/`i16`/`u8`/`u16` are
+  accepted by the type checker but have no distinct C representation
+  or checked helpers; `usize` shares the signed int64_t representation,
+  so it traps at `INT64_MAX` rather than `UINT64_MAX`; non-literal
+  `const` expressions referencing other constants are not folded and
+  remain unchecked C constant expressions.

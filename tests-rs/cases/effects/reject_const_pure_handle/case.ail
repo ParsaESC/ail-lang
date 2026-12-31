@@ -1,0 +1,3 @@
+const G: fn(i64) -> i64 = load;
+@fs fn load(x: i64) -> i64 { if fs_exists("x") { return x; } return 0; }
+fn main() { println(G(1)); }

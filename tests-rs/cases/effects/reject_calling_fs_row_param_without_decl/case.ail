@@ -1,0 +1,2 @@
+fn apply(f: @fs fn(i64) -> i64) -> i64 = f(1);
+fn main() { println(apply(|x| x)); }

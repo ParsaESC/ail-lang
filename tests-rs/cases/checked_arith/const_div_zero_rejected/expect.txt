@@ -1,0 +1,6 @@
+# Checked integer arithmetic regression (fix 2): traps, not UB/wrap
+source=checked-arith-fix
+mode=run
+expect=error
+stderr_contains=constant integer division by zero
+stdout_not_contains=unreachable

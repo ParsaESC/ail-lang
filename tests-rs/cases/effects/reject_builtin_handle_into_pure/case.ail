@@ -1,0 +1,2 @@
+fn apply(f: fn(str) -> bool) -> bool = f("x");
+@fs fn main() { println(apply(fs_exists)); }

@@ -1,0 +1,5 @@
+trait Loader { @fs fn load(&self) -> i64; }
+struct S { n: i64 }
+impl Loader for S { @fs fn load(&self) -> i64 { if fs_exists("x") { return self.n; } return 0; } }
+fn run<T: Loader>(x: T) -> i64 { return x.load(); }
+fn main() { println(run(S { n: 1 })); }

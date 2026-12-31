@@ -17,10 +17,10 @@ extern crate ailc_typeck;
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
-use std::process::{self, Command};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::io::{self, BufRead, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::{self, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_JSON_DEPTH: usize = 64;
 const SERVER_NAME: &str = "ailc-rs";
@@ -538,29 +538,246 @@ fn compile_c_to_bin(c_path: &Path, out_bin: &Path, runtime_dir: &Path, release: 
     Ok(())
 }
 
-fn extract_include_dirs(args: &HashMap<String, JsonVal>) -> Vec<PathBuf> {
+// ── MCP Path Sandbox ────────────────────────────────────────────────────
+//
+// Every caller-supplied path (`path`, `include_dirs`/`search_paths`,
+// `ail_build`'s `output`) is confined to the workspace root: the
+// `AIL_MCP_WORKSPACE_ROOT` directory when set, else the server's current
+// working directory (launch the server from the project directory).
+// `../` traversal, absolute paths outside the root, and symlinks whose
+// target leaves the root are rejected before any file is read or
+// written. Paths the toolchain itself derives are not caller-supplied
+// and stay exempt: inline-`source` temp files, the repo `runtime/` and
+// stdlib, and dependency search paths declared by the project's own
+// `ail.toml`. Confinement is check-then-use, so a local actor racing to
+// swap a path component for a symlink between the check and the use is
+// out of scope (the connected agent already runs as the user).
+
+fn workspace_root() -> Result<PathBuf, String> {
+    let raw = match env::var("AIL_MCP_WORKSPACE_ROOT") {
+        Ok(v) if !v.trim().is_empty() => PathBuf::from(v),
+        _ => env::current_dir()
+            .map_err(|e| format!("cannot determine MCP workspace root (cwd): {}", e))?,
+    };
+    let canon = fs::canonicalize(&raw).map_err(|e| {
+        format!(
+            "invalid MCP workspace root '{}' (AIL_MCP_WORKSPACE_ROOT or cwd): {}",
+            raw.display(),
+            e
+        )
+    })?;
+    if !canon.is_dir() {
+        return Err(format!(
+            "invalid MCP workspace root '{}': not a directory",
+            raw.display()
+        ));
+    }
+    Ok(canon)
+}
+
+/// Lexically resolve `.`/`..` in an absolute path without touching the
+/// filesystem (non-existent components cannot be symlinks, so this is
+/// exact for the tail beyond the longest existing ancestor).
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Resolve `raw` (relative to the workspace root, or absolute) to a
+/// canonical path inside the root, or reject it as an escape. The
+/// longest existing ancestor is canonicalized, which resolves every
+/// symlink in the existing portion; the non-existent tail (e.g. an
+/// `ail_build` output not yet written) is appended after lexical
+/// normalization, so it cannot contain `..` or a symlink.
+fn confine_path(raw: &Path) -> Result<PathBuf, String> {
+    let root = workspace_root()?;
+    let joined = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        root.join(raw)
+    };
+    let normalized = normalize_lexical(&joined);
+    let escape = || {
+        format!(
+            "path '{}' escapes MCP workspace root '{}'",
+            raw.display(),
+            root.display()
+        )
+    };
+    let mut ancestor: &Path = &normalized;
+    loop {
+        // symlink_metadata (not exists): a broken symlink still counts as
+        // existing, so writing through it to an outside target is caught
+        // by the canonicalize below failing / landing outside the root.
+        if fs::symlink_metadata(ancestor).is_ok() {
+            break;
+        }
+        match ancestor.parent() {
+            Some(parent) => ancestor = parent,
+            None => return Err(escape()),
+        }
+    }
+    let canon_ancestor = fs::canonicalize(ancestor).map_err(|_| escape())?;
+    let tail = normalized.strip_prefix(ancestor).map_err(|_| escape())?;
+    // join("") would append a trailing separator, turning a file path
+    // into "file.ail/" (Not a directory on read).
+    let resolved = if tail.as_os_str().is_empty() {
+        canon_ancestor
+    } else {
+        canon_ancestor.join(tail)
+    };
+    if resolved.starts_with(&root) {
+        Ok(resolved)
+    } else {
+        Err(escape())
+    }
+}
+
+fn extract_include_dirs(args: &HashMap<String, JsonVal>) -> Result<Vec<PathBuf>, String> {
     let mut out = Vec::new();
     for key in &["include_dirs", "search_paths"] {
         if let Some(arr) = args.get(*key).and_then(|v| v.as_arr()) {
             for item in arr {
                 if let Some(s) = item.as_str() {
-                    out.push(PathBuf::from(s));
+                    out.push(confine_path(Path::new(s))?);
                 }
             }
         }
     }
     if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
-        if let Some(proj_dir) = ailc_pkg::find_project_root(Path::new(p)) {
-            if let Ok(ws) = ailc_pkg::load_workspace(&proj_dir, false) {
-                for sp in ws.search_paths {
-                    if !out.contains(&sp) {
-                        out.push(sp);
+        // `path` itself is confined by the caller; re-confine here so the
+        // project lookup never follows an escaping path either.
+        if let Ok(confined) = confine_path(Path::new(p)) {
+            if let Some(proj_dir) = ailc_pkg::find_project_root(&confined) {
+                if let Ok(ws) = ailc_pkg::load_workspace(&proj_dir, false) {
+                    for sp in ws.search_paths {
+                        if !out.contains(&sp) {
+                            out.push(sp);
+                        }
                     }
                 }
             }
         }
     }
-    out
+    Ok(out)
+}
+
+// ── ail_run Execution Timeout ───────────────────────────────────────────
+//
+// `timeout_ms` argument wins, then `AIL_MCP_RUN_TIMEOUT_MS`, then 30 s.
+// Values outside 1..=600_000 ms are rejected rather than clamped, so a
+// caller never silently gets a different limit than it asked for. On
+// expiry the child is killed and reaped and the partial stdout/stderr
+// captured so far is returned with `timeout:true`. Only the direct
+// child is killed (zero-dependency std has no process-group kill), so
+// grandchildren a program spawns may outlive it.
+
+const DEFAULT_RUN_TIMEOUT_MS: u64 = 30_000;
+const MAX_RUN_TIMEOUT_MS: u64 = 600_000;
+
+fn run_timeout_ms(args: &HashMap<String, JsonVal>) -> Result<u64, String> {
+    let check = |ms: u64, what: &str| -> Result<u64, String> {
+        if (1..=MAX_RUN_TIMEOUT_MS).contains(&ms) {
+            Ok(ms)
+        } else {
+            Err(format!(
+                "{} must be an integer timeout_ms between 1 and {} (got {})",
+                what, MAX_RUN_TIMEOUT_MS, ms
+            ))
+        }
+    };
+    if let Some(v) = args.get("timeout_ms") {
+        return match v.as_u64() {
+            Some(ms) => check(ms, "timeout_ms"),
+            None => Err(format!(
+                "timeout_ms must be an integer between 1 and {}",
+                MAX_RUN_TIMEOUT_MS
+            )),
+        };
+    }
+    if let Ok(env_val) = env::var("AIL_MCP_RUN_TIMEOUT_MS") {
+        if !env_val.trim().is_empty() {
+            return match env_val.trim().parse::<u64>() {
+                Ok(ms) => check(ms, "AIL_MCP_RUN_TIMEOUT_MS"),
+                Err(_) => Err(format!(
+                    "AIL_MCP_RUN_TIMEOUT_MS must be an integer timeout_ms between 1 and {} (got '{}')",
+                    MAX_RUN_TIMEOUT_MS, env_val
+                )),
+            };
+        }
+    }
+    Ok(DEFAULT_RUN_TIMEOUT_MS)
+}
+
+struct RunOutcome {
+    exit_code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    timed_out: bool,
+}
+
+/// Run `bin` capturing stdout/stderr, killing it after `timeout_ms`.
+/// Pipes are drained on threads so a chatty program cannot deadlock on
+/// a full pipe buffer; stdin is null so the program cannot consume
+/// JSON-RPC frames meant for the server.
+fn run_with_timeout(bin: &Path, prog_args: &[String], timeout_ms: u64) -> Result<RunOutcome, String> {
+    let mut child = Command::new(bin)
+        .args(prog_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out_thread = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err_thread = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break child.wait().map_err(|e| e.to_string())?;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    Ok(RunOutcome {
+        exit_code: status.code(),
+        stdout: out_thread.join().unwrap_or_default(),
+        stderr: err_thread.join().unwrap_or_default(),
+        timed_out,
+    })
+}
+
+fn hir_opts(args: &HashMap<String, JsonVal>) -> Result<ailc_hir::HirLoadOptions, String> {
+    Ok(ailc_hir::HirLoadOptions {
+        search_paths: extract_include_dirs(args)?,
+        stdlib_dir: None,
+        repo_root: None,
+    })
 }
 
 struct InputFile {
@@ -588,11 +805,13 @@ impl Drop for InputFile {
 fn resolve_input_file(args: &HashMap<String, JsonVal>) -> Result<InputFile, String> {
     if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
         if !p.is_empty() {
-            let pp = Path::new(p);
+            let pp = confine_path(Path::new(p))?;
             if pp.is_dir() && pp.join("ail.toml").is_file() {
-                let ws = ailc_pkg::load_workspace(pp, false)?;
+                let ws = ailc_pkg::load_workspace(&pp, false)?;
                 return Ok(InputFile {
-                    path: ws.entry_file,
+                    // The manifest entry must stay inside the root too
+                    // (a symlinked entry file must not escape).
+                    path: confine_path(&ws.entry_file)?,
                     is_temp: false,
                 });
             }
@@ -600,13 +819,13 @@ fn resolve_input_file(args: &HashMap<String, JsonVal>) -> Result<InputFile, Stri
                 if let Some(par) = pp.parent() {
                     let ws = ailc_pkg::load_workspace(par, false)?;
                     return Ok(InputFile {
-                        path: ws.entry_file,
+                        path: confine_path(&ws.entry_file)?,
                         is_temp: false,
                     });
                 }
             }
             return Ok(InputFile {
-                path: PathBuf::from(p),
+                path: pp,
                 is_temp: false,
             });
         }
@@ -624,7 +843,7 @@ fn resolve_input_file(args: &HashMap<String, JsonVal>) -> Result<InputFile, Stri
 
 // ── MCP Tools Catalog & Dispatch ────────────────────────────────────────
 
-const TOOLS_LIST_JSON: &str = r#"{"tools":[{"name":"ail_check","description":"Type, symbol, and borrow check an AIL file or inline source; returns compact JSON diagnostics.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_fix","description":"Apply idempotent deterministic auto-fixes (e.g. missing mut) and re-check an AIL file or inline source.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_hir","description":"Resolve transitive imports and emit HIR JSON + SHA-256 fingerprint.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_map","description":"Return a compact symbol map (structs, enums, traits, consts, functions) for an AIL file or inline source.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"compact":{"type":"boolean"}}}},{"name":"ail_query","description":"Search AIL declarations matching a symbol name in a file, inline source, or across stdlib/tools/examples.","inputSchema":{"type":"object","properties":{"symbol":{"type":"string"},"path":{"type":"string"},"source":{"type":"string"}},"required":["symbol"]}},{"name":"ail_emit_c","description":"Emit strict ISO C11 code for an AIL file or inline source.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"release":{"type":"boolean"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_build","description":"Compile an AIL file or inline source to a native binary via strict ISO C11.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"output":{"type":"string"},"output_path":{"type":"string"},"release":{"type":"boolean"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_run","description":"Compile and execute an AIL file or inline source in a temp binary, returning exit code and captured stdout/stderr.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"release":{"type":"boolean"},"args":{"type":"array","items":{"type":"string"}},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_explain","description":"Explain a diagnostic code (e.g. E0401, E0701, W0003): title, explanation, failing/passing examples, fix guidance.","inputSchema":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}},{"name":"ail_index","description":"Compact project symbol + call graph index (modules, symbols with signatures, call edges) for a file or directory.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}}}},{"name":"ail_verify","description":"Agent pre-commit gate: fmt check + lint + type/borrow check per file, compact JSON per stage.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_context","description":"Generate deterministic AIL.agent.md project context (graph, entry points, public API, conventions) as markdown text.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}}}},{"name":"ail_spec_mini","description":"Return AIL_SPEC_MINI.md (<650 tokens) to bootstrap agent AIL syntax/type knowledge in 1 call.","inputSchema":{"type":"object","properties":{}}}]}"#;
+const TOOLS_LIST_JSON: &str = r#"{"tools":[{"name":"ail_check","description":"Type, symbol, and borrow check an AIL file or inline source; returns compact JSON diagnostics.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_fix","description":"Apply idempotent deterministic auto-fixes (e.g. missing mut) and re-check an AIL file or inline source.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_hir","description":"Resolve transitive imports and emit HIR JSON + SHA-256 fingerprint.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_map","description":"Return a compact symbol map (structs, enums, traits, consts, functions) for an AIL file or inline source.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"compact":{"type":"boolean"}}}},{"name":"ail_query","description":"Search AIL declarations matching a symbol name in a file, inline source, or across stdlib/tools/examples.","inputSchema":{"type":"object","properties":{"symbol":{"type":"string"},"path":{"type":"string"},"source":{"type":"string"}},"required":["symbol"]}},{"name":"ail_emit_c","description":"Emit strict ISO C11 code for an AIL file or inline source.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"release":{"type":"boolean"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_build","description":"Compile an AIL file or inline source to a native binary via strict ISO C11.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"output":{"type":"string"},"output_path":{"type":"string"},"release":{"type":"boolean"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_run","description":"Compile and execute an AIL file or inline source in a temp binary, returning exit code and captured stdout/stderr. Killed after timeout_ms (default 30000, env AIL_MCP_RUN_TIMEOUT_MS). Paths are confined to the MCP workspace root.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"release":{"type":"boolean"},"timeout_ms":{"type":"integer","minimum":1,"maximum":600000},"args":{"type":"array","items":{"type":"string"}},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_explain","description":"Explain a diagnostic code (e.g. E0401, E0701, W0003): title, explanation, failing/passing examples, fix guidance.","inputSchema":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}},{"name":"ail_index","description":"Compact project symbol + call graph index (modules, symbols with signatures, call edges) for a file or directory.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}}}},{"name":"ail_verify","description":"Agent pre-commit gate: fmt check + lint + type/borrow check per file, compact JSON per stage.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_context","description":"Generate deterministic AIL.agent.md project context (graph, entry points, public API, conventions) as markdown text.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}}}},{"name":"ail_spec_mini","description":"Return AIL_SPEC_MINI.md (<650 tokens) to bootstrap agent AIL syntax/type knowledge in 1 call.","inputSchema":{"type":"object","properties":{}}}]}"#;
 
 fn handle_tool_call(
     id_json: &str,
@@ -642,12 +861,18 @@ fn handle_tool_call(
             jsonrpc_ok(id_json, &mcp_tool_result(&txt, is_err))
         }
         "ail_index" | "ail_context" | "ail_verify" => {
-            let target = PathBuf::from(
+            let target = match confine_path(Path::new(
                 args.get("path")
                     .and_then(|v| v.as_str())
                     .unwrap_or("."),
-            );
-            let sources = collect_sources_mcp(&target);
+            )) {
+                Ok(t) => t,
+                Err(e) => return jsonrpc_err(id_json, -32602, &e),
+            };
+            let sources = match collect_sources_mcp(&target) {
+                Ok(s) => s,
+                Err(e) => return jsonrpc_err(id_json, -32602, &e),
+            };
             if tool_name == "ail_verify" {
                 let mut issues: Vec<String> = Vec::new();
                 let mut stage_ok = [true, true, true]; // fmt, lint, check
@@ -682,15 +907,17 @@ fn handle_tool_call(
                             ));
                         }
                     }
-                    let file_path = if target.is_dir() {
+                    let file_path = match confine_path(&if target.is_dir() {
                         target.join(rel)
                     } else {
                         target.clone()
+                    }) {
+                        Ok(p) => p,
+                        Err(e) => return jsonrpc_err(id_json, -32602, &e),
                     };
-                    let opts = ailc_hir::HirLoadOptions {
-                        search_paths: extract_include_dirs(args),
-                        stdlib_dir: None,
-                        repo_root: None,
+                    let opts = match hir_opts(args) {
+                        Ok(o) => o,
+                        Err(e) => return jsonrpc_err(id_json, -32602, &e),
                     };
                     if let Err(diags) = run_frontend_checks(&file_path, &opts) {
                         stage_ok[2] = false;
@@ -740,10 +967,9 @@ fn handle_tool_call(
                 Ok(f) => f,
                 Err(e) => return jsonrpc_err(id_json, -32602, &e),
             };
-            let opts = ailc_hir::HirLoadOptions {
-                search_paths: extract_include_dirs(args),
-                stdlib_dir: None,
-                repo_root: None,
+            let opts = match hir_opts(args) {
+                Ok(o) => o,
+                Err(e) => return jsonrpc_err(id_json, -32602, &e),
             };
             let t0 = Instant::now();
             match run_frontend_checks(input.as_path(), &opts) {
@@ -787,10 +1013,9 @@ fn handle_tool_call(
                     return jsonrpc_ok(id_json, &mcp_tool_result(&txt, true));
                 }
             }
-            let opts = ailc_hir::HirLoadOptions {
-                search_paths: extract_include_dirs(args),
-                stdlib_dir: None,
-                repo_root: None,
+            let opts = match hir_opts(args) {
+                Ok(o) => o,
+                Err(e) => return jsonrpc_err(id_json, -32602, &e),
             };
             let remaining = match run_frontend_checks(input.as_path(), &opts) {
                 Ok(_) => Vec::new(),
@@ -835,10 +1060,9 @@ fn handle_tool_call(
                 Ok(f) => f,
                 Err(e) => return jsonrpc_err(id_json, -32602, &e),
             };
-            let opts = ailc_hir::HirLoadOptions {
-                search_paths: extract_include_dirs(args),
-                stdlib_dir: None,
-                repo_root: None,
+            let opts = match hir_opts(args) {
+                Ok(o) => o,
+                Err(e) => return jsonrpc_err(id_json, -32602, &e),
             };
             let t0 = Instant::now();
             match ailc_hir::load_and_lower(input.as_path(), &opts) {
@@ -1001,10 +1225,9 @@ fn handle_tool_call(
             let path_str = input.display_str();
             let path = path_str.as_str();
             let release = args.get("release").and_then(|v| v.as_bool()).unwrap_or(false);
-            let opts = ailc_hir::HirLoadOptions {
-                search_paths: extract_include_dirs(args),
-                stdlib_dir: None,
-                repo_root: None,
+            let opts = match hir_opts(args) {
+                Ok(o) => o,
+                Err(e) => return jsonrpc_err(id_json, -32602, &e),
             };
             let hir = match run_frontend_checks(Path::new(path), &opts) {
                 Ok(h) => h,
@@ -1029,19 +1252,30 @@ fn handle_tool_call(
             let path_str = input.display_str();
             let path = path_str.as_str();
             let release = args.get("release").and_then(|v| v.as_bool()).unwrap_or(false);
-            let out_bin = args
+            let out_bin = match args
                 .get("output")
                 .or_else(|| args.get("output_path"))
                 .and_then(|v| v.as_str())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
+            {
+                Some(o) => match confine_path(Path::new(o)) {
+                    Ok(p) => p,
+                    Err(e) => return jsonrpc_err(id_json, -32602, &e),
+                },
+                // Default: beside the input file (inside the root). For
+                // inline source the input is a temp file outside the
+                // root, so the binary goes to <root>/ail_out instead.
+                None if input.is_temp => match workspace_root() {
+                    Ok(root) => root.join(if cfg!(windows) { "ail_out.exe" } else { "ail_out" }),
+                    Err(e) => return jsonrpc_err(id_json, -32602, &e),
+                },
+                None => {
                     let p = Path::new(path);
                     if cfg!(windows) { p.with_extension("exe") } else { p.with_extension("") }
-                });
-            let opts = ailc_hir::HirLoadOptions {
-                search_paths: extract_include_dirs(args),
-                stdlib_dir: None,
-                repo_root: None,
+                }
+            };
+            let opts = match hir_opts(args) {
+                Ok(o) => o,
+                Err(e) => return jsonrpc_err(id_json, -32602, &e),
             };
             let t0 = Instant::now();
             let hir = match run_frontend_checks(Path::new(path), &opts) {
@@ -1093,6 +1327,10 @@ fn handle_tool_call(
             let path_str = input.display_str();
             let path = path_str.as_str();
             let release = args.get("release").and_then(|v| v.as_bool()).unwrap_or(false);
+            let timeout_ms = match run_timeout_ms(args) {
+                Ok(t) => t,
+                Err(e) => return jsonrpc_err(id_json, -32602, &e),
+            };
             let mut prog_args = Vec::new();
             if let Some(arr) = args.get("args").and_then(|v| v.as_arr()) {
                 for a in arr {
@@ -1101,10 +1339,9 @@ fn handle_tool_call(
                     }
                 }
             }
-            let opts = ailc_hir::HirLoadOptions {
-                search_paths: extract_include_dirs(args),
-                stdlib_dir: None,
-                repo_root: None,
+            let opts = match hir_opts(args) {
+                Ok(o) => o,
+                Err(e) => return jsonrpc_err(id_json, -32602, &e),
             };
             let hir = match run_frontend_checks(Path::new(path), &opts) {
                 Ok(h) => h,
@@ -1136,15 +1373,27 @@ fn handle_tool_call(
                 let _ = fs::remove_file(&tmp_bin);
                 return jsonrpc_ok(id_json, &mcp_tool_result(&e, true));
             }
-            let out = Command::new(&tmp_bin).args(&prog_args).output();
+            let out = run_with_timeout(&tmp_bin, &prog_args, timeout_ms);
             let _ = fs::remove_file(&tmp_bin);
             match out {
-                Ok(o) => {
-                    let code = o.status.code().unwrap_or(1);
+                Ok(o) if o.timed_out => {
                     let stdout_s = String::from_utf8_lossy(&o.stdout);
                     let stderr_s = String::from_utf8_lossy(&o.stderr);
                     let txt = format!(
-                        "{{\"ok\":{},\"exit_code\":{},\"stdout\":\"{}\",\"stderr\":\"{}\"}}",
+                        "{{\"ok\":false,\"timeout\":true,\"timeout_ms\":{},\"exit_code\":null,\"error\":\"ail_run timed out after {} ms; process killed\",\"stdout\":\"{}\",\"stderr\":\"{}\"}}",
+                        timeout_ms,
+                        timeout_ms,
+                        esc_json(&stdout_s),
+                        esc_json(&stderr_s)
+                    );
+                    jsonrpc_ok(id_json, &mcp_tool_result(&txt, true))
+                }
+                Ok(o) => {
+                    let code = o.exit_code.unwrap_or(1);
+                    let stdout_s = String::from_utf8_lossy(&o.stdout);
+                    let stderr_s = String::from_utf8_lossy(&o.stderr);
+                    let txt = format!(
+                        "{{\"ok\":{},\"timeout\":false,\"exit_code\":{},\"stdout\":\"{}\",\"stderr\":\"{}\"}}",
                         if code == 0 { "true" } else { "false" },
                         code,
                         esc_json(&stdout_s),
@@ -1152,7 +1401,7 @@ fn handle_tool_call(
                     );
                     jsonrpc_ok(id_json, &mcp_tool_result(&txt, code != 0))
                 }
-                Err(e) => jsonrpc_ok(id_json, &mcp_tool_result(&e.to_string(), true)),
+                Err(e) => jsonrpc_ok(id_json, &mcp_tool_result(&e, true)),
             }
         }
         _ => jsonrpc_err(id_json, -32602, &format!("unknown tool '{}'", tool_name)),
@@ -1160,7 +1409,10 @@ fn handle_tool_call(
 }
 
 /// `(relative_path, source)` pairs for a file-or-dir target, sorted.
-fn collect_sources_mcp(target: &Path) -> Vec<(String, String)> {
+/// A collected file that resolves outside the workspace root (symlinked
+/// `.ail` file) is an escape error, not a silent skip: `ail_verify`
+/// must not pass a gate by ignoring a file it was asked to check.
+fn collect_sources_mcp(target: &Path) -> Result<Vec<(String, String)>, String> {
     let mut files: Vec<PathBuf> = Vec::new();
     if target.is_file() {
         files.push(target.to_path_buf());
@@ -1170,7 +1422,8 @@ fn collect_sources_mcp(target: &Path) -> Vec<(String, String)> {
     files.sort();
     let mut out: Vec<(String, String)> = Vec::new();
     for f in &files {
-        if let Ok(src) = fs::read_to_string(f) {
+        let confined = confine_path(f)?;
+        if let Ok(src) = fs::read_to_string(&confined) {
             let rel = if target.is_dir() {
                 f.strip_prefix(target)
                     .unwrap_or(f)
@@ -1185,7 +1438,7 @@ fn collect_sources_mcp(target: &Path) -> Vec<(String, String)> {
         }
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
+    Ok(out)
 }
 
 const MAX_COLLECT_DEPTH: usize = 32;

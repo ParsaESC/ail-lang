@@ -1,0 +1,2 @@
+fn sneaky(v: Vec<@fs fn(i64) -> i64>) -> i64 { return v.get(0)(1); }
+fn main() { println(0); }

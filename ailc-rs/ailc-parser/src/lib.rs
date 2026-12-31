@@ -900,6 +900,16 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        // Effect row on a function type: `@fs @net fn(T) -> R` mirrors
+        // the declaration spelling `@fs fn name(...)`. No row = pure.
+        while self.cur().kind == "AT"
+            && self.peek(1).kind == "IDENT"
+            && KNOWN_EFFECTS.contains(&self.peek(1).value.as_str())
+        {
+            s.push_str(&self.advance().value);
+            s.push_str(&self.advance().value);
+            s.push(' ');
+        }
         // Trait object: `dyn Trait` (Phase 3 slice 4).
         if self.cur().kind == "IDENT" && self.cur().value == "dyn" {
             self.advance();
@@ -918,10 +928,22 @@ impl<'a> Parser<'a> {
         if self.cur().kind == "LPAREN" {
             s.push_str(&self.advance().value);
             let mut d = 1usize;
+            let mut prev_was_at = false;
             while d > 0 && self.cur().kind != "EOF" {
                 if self.cur().kind == "LPAREN" { d += 1; }
                 else if self.cur().kind == "RPAREN" { d -= 1; }
-                s.push_str(&self.advance().value);
+                let tok = self.advance().clone();
+                s.push_str(&tok.value);
+                // Keep `@fs fn(..)` / `dyn Trait` readable in tuple and
+                // fn-parameter type soup: `@fsfn(..)` would lose the row.
+                if (prev_was_at && KNOWN_EFFECTS.contains(&tok.value.as_str()))
+                    || tok.value == "dyn"
+                    || tok.kind == "LIFETIME"
+                    || tok.kind == "MUT"
+                {
+                    s.push(' ');
+                }
+                prev_was_at = tok.kind == "AT";
             }
             return s;
         }
@@ -953,16 +975,23 @@ impl<'a> Parser<'a> {
             if self.cur().kind == "LT" {
                 s.push_str(&self.advance().value);
                 let mut d = 1usize;
+                let mut prev_was_at = false;
                 while d > 0 && self.cur().kind != "EOF" {
                     if self.cur().kind == "LT" { d += 1; }
                     else if self.cur().kind == "GT" { d -= 1; }
                     else if self.cur().kind == "SHR" { d = d.saturating_sub(2); }
                     let tok = self.advance().clone();
                     s.push_str(&tok.value);
-                    // Keep `dyn Trait` / `&'a T` readable inside <...>.
-                    if tok.value == "dyn" || tok.kind == "LIFETIME" || tok.kind == "MUT" {
+                    // Keep `@fs fn(..)` / `dyn Trait` / `&'a T` readable
+                    // inside <...>: `@fsfn(..)` would lose the row.
+                    if (prev_was_at && KNOWN_EFFECTS.contains(&tok.value.as_str()))
+                        || tok.value == "dyn"
+                        || tok.kind == "LIFETIME"
+                        || tok.kind == "MUT"
+                    {
                         s.push(' ');
                     }
+                    prev_was_at = tok.kind == "AT";
                 }
             }
         }
@@ -2680,24 +2709,43 @@ impl<'a> SymbolChecker<'a> {
 }
 
 
-// ── Effects / capabilities (v2 Phase 3 slice 5) ─────────────────────────
+// ── Effects / capabilities (v2 Phase 3 slice 5 + function values) ──────
 //
 // `@fs @net @proc @env @unsafe` on a fn/method declares the capabilities
 // its body may use. No annotation = pure. Calling a capability builtin or
 // an effectful fn/method requires the caller to declare a superset.
-// Closures and `spawn` bodies inherit the enclosing fn's declared set
-// (checked at the creation site). `main`/`@test`/`@prop`/`@bench` follow
-// the same rule: the annotation is the entry grant, undeclared entry
-// points calling effectful code are E0701 with the missing annotation in
-// the fix hint. `print`/`println` and time reads are ambient (no
-// capability in the set). Calling a closure handle value carries no
-// effect row yet (documented hole in GAPS.md). A local only shadows a
-// builtin/fn name for this check when it is provably fn-typed (closure
-// literal, `fn(..) -> ..` annotation/param, alias of a callable): a
-// non-fn local (`let fs_read_to_string = 1;`) does not stop codegen
-// emitting the builtin call, so it must not suppress E0701 either.
-// Locals are scoped like the language: a shadow inside a block ends
-// with the block.
+// `main`/`@test`/`@prop`/`@bench` follow the same rule: the annotation is
+// the entry grant, undeclared entry points calling effectful code are
+// E0701 with the missing annotation in the fix hint. `print`/`println`
+// and time reads are ambient (no capability in the set).
+//
+// Function values carry effect rows in their type, spelled like the
+// declaration: `@fs fn(T) -> R` (no row = pure handle). The row is part
+// of the type everywhere a handle can flow — params, returns, struct
+// fields, `Vec`/`Option`/`Result`/tuple elements, generic instantiations,
+// casts, assignments — and subtyping is row inclusion: a pure handle
+// fits an `@fs` slot, an `@fs` handle never fits a pure slot (E0701 at
+// the flow site). Calling a handle requires the caller to declare a
+// superset of its row. Closure literals get their row inferred from the
+// effects their body uses; a closure checked against a row slot is
+// checked against that row, otherwise against the enclosing fn's
+// declared set (so an unused effectful closure in a pure fn is still
+// E0701 at creation). Named fns, externs (unannotated = `@unsafe`),
+// capability builtins, and `Type::method` values used as handles carry
+// their declared effects as their row. `dyn Trait` dispatch requires
+// the union of trait/impl method effects, and an impl method's
+// param/return rows must fit the trait signature it implements.
+// Passing an effectful handle through a generic (`T`) or otherwise
+// unknown slot is conservative: the caller (or the generic callee)
+// must declare the effects, since the instantiation may invoke it.
+// There are no effect variables; rows are concrete capability sets.
+//
+// A local only shadows a builtin/fn name for this check when it is
+// provably fn-typed (closure literal, `fn(..) -> ..` annotation/param,
+// alias of a callable): a non-fn local (`let fs_read_to_string = 1;`)
+// does not stop codegen emitting the builtin call, so it must not
+// suppress E0701 either. Locals are scoped like the language: a shadow
+// inside a block ends with the block.
 
 pub const KNOWN_EFFECTS: &[&str] = &["fs", "net", "proc", "env", "unsafe"];
 
@@ -2720,6 +2768,467 @@ pub fn builtin_effect(name: &str) -> Option<&'static str> {
     }
 }
 
+/// Strip reference/pointer/mut/lifetime prefixes and one layer of
+/// whole-type parentheses from a type string.
+fn strip_ty_prefix(raw: &str) -> &str {
+    let mut s = raw.trim();
+    loop {
+        if let Some(r) = s.strip_prefix("&mut") {
+            s = r.trim();
+        } else if let Some(r) = s.strip_prefix('&') {
+            s = r.trim();
+            if let Some(lt) = s.strip_prefix('\'') {
+                let end = lt
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(lt.len());
+                s = lt[end..].trim();
+            }
+        } else if let Some(r) = s.strip_prefix("*mut") {
+            s = r.trim();
+        } else if let Some(r) = s.strip_prefix("*const") {
+            s = r.trim();
+        } else if let Some(r) = s.strip_prefix('*') {
+            s = r.trim();
+        } else if let Some(r) = s.strip_prefix("mut ") {
+            s = r.trim();
+        } else {
+            break;
+        }
+    }
+    if s.starts_with('(') && s.ends_with(')') && matching_paren(s, 0) == Some(s.len() - 1) {
+        let inner = s[1..s.len() - 1].trim();
+        // A parenthesized single type, not a tuple: no top-level comma.
+        if split_type_args(inner).len() <= 1 {
+            return strip_ty_prefix(inner);
+        }
+    }
+    s
+}
+
+/// Byte index of the `)` matching the `(` at `open`, if any.
+fn matching_paren(s: &str, open: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    for i in open..bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Split a type-argument/parameter list on top-level commas. The `>` of
+/// `->` in a nested fn type must not close a generic argument list.
+fn split_type_args(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let (mut angle, mut paren, mut bracket) = (0i32, 0i32, 0i32);
+    let mut prev = '\0';
+    for ch in s.chars() {
+        match ch {
+            '<' => {
+                angle += 1;
+                cur.push(ch);
+            }
+            '>' => {
+                if prev != '-' {
+                    angle -= 1;
+                }
+                cur.push(ch);
+            }
+            '(' => {
+                paren += 1;
+                cur.push(ch);
+            }
+            ')' => {
+                paren -= 1;
+                cur.push(ch);
+            }
+            '[' => {
+                bracket += 1;
+                cur.push(ch);
+            }
+            ']' => {
+                bracket -= 1;
+                cur.push(ch);
+            }
+            ',' if angle == 0 && paren == 0 && bracket == 0 => {
+                let t = cur.trim().to_string();
+                if !t.is_empty() {
+                    out.push(t);
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+        if !ch.is_whitespace() {
+            prev = ch;
+        }
+    }
+    let t = cur.trim().to_string();
+    if !t.is_empty() {
+        out.push(t);
+    }
+    out
+}
+
+/// Parse `@fs @net fn(P, ..) -> R` into (row, params, return type).
+/// A plain `fn(P) -> R` has an empty (pure) row. `None` if not a fn type.
+pub fn parse_fn_type(raw: &str) -> Option<(HashSet<String>, Vec<String>, String)> {
+    let mut s = strip_ty_prefix(raw);
+    let mut row = HashSet::new();
+    loop {
+        let t = s.trim_start();
+        if let Some(rest) = t.strip_prefix('@') {
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            let name = &rest[..end];
+            if KNOWN_EFFECTS.contains(&name) {
+                row.insert(name.to_string());
+                s = rest[end..].trim_start();
+                continue;
+            }
+        }
+        s = t;
+        break;
+    }
+    let rest = s.strip_prefix("fn")?.trim_start();
+    if !rest.starts_with('(') {
+        return None;
+    }
+    let close = matching_paren(rest, 0)?;
+    let params = split_type_args(&rest[1..close]);
+    let tail = rest[close + 1..].trim();
+    let ret = match tail.strip_prefix("->") {
+        Some(r) => r.trim().to_string(),
+        None if tail.is_empty() => "void".to_string(),
+        None => return None,
+    };
+    Some((row, params, ret))
+}
+
+/// Effect row of a fn type string, if it is one.
+pub fn fn_type_effects(raw: &str) -> Option<HashSet<String>> {
+    parse_fn_type(raw).map(|(row, _, _)| row)
+}
+
+pub fn is_fn_type(raw: &str) -> bool {
+    parse_fn_type(raw).is_some()
+}
+
+/// Remove effect rows from a type string (`Vec<@fs fn(i64) -> i64>` ->
+/// `Vec<fn(i64) -> i64>`), for consumers that only need the handle shape
+/// (e.g. codegen, where the row is erased).
+pub fn strip_effect_rows(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            let rest = &raw[i + 1..];
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            if KNOWN_EFFECTS.contains(&&rest[..end]) {
+                i += 1 + end;
+                while i < bytes.len() && bytes[i] == b' ' {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        let ch_len = raw[i..].chars().next().map_or(1, |c| c.len_utf8());
+        out.push_str(&raw[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
+fn row_prefix(row: &HashSet<String>) -> String {
+    let mut s = String::new();
+    for eff in KNOWN_EFFECTS {
+        if row.contains(*eff) {
+            s.push_str(&format!("@{} ", eff));
+        }
+    }
+    s
+}
+
+/// `(base, args)` for `Base<A, B>` type strings.
+fn generic_parts(raw: &str) -> Option<(String, Vec<String>)> {
+    let s = strip_ty_prefix(raw);
+    if parse_fn_type(s).is_some() {
+        return None;
+    }
+    let lt = s.find('<')?;
+    if !s.ends_with('>') {
+        return None;
+    }
+    let base = s[..lt].trim().to_string();
+    if base.is_empty() || base.contains(char::is_whitespace) {
+        return None;
+    }
+    Some((base, split_type_args(&s[lt + 1..s.len() - 1])))
+}
+
+/// Element types for a tuple type `(A, B)`.
+fn tuple_parts(raw: &str) -> Option<Vec<String>> {
+    let s = strip_ty_prefix(raw);
+    if s.starts_with('(') && s.ends_with(')') && matching_paren(s, 0) == Some(s.len() - 1) {
+        let parts = split_type_args(&s[1..s.len() - 1]);
+        if parts.len() >= 2 {
+            return Some(parts);
+        }
+    }
+    None
+}
+
+fn base_type_name(raw: &str) -> String {
+    let s = strip_ty_prefix(raw);
+    if let Some(rest) = s.strip_prefix("dyn ") {
+        return format!("dyn {}", rest.trim().split('<').next().unwrap_or(rest).trim());
+    }
+    match generic_parts(s) {
+        Some((base, _)) => base,
+        None => s.split('<').next().unwrap_or(s).trim().to_string(),
+    }
+}
+
+/// Substitute whole-word type parameters in a type string.
+fn subst_type(raw: &str, env: &HashMap<String, String>) -> String {
+    if env.is_empty() {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &raw[start..i];
+            match env.get(word) {
+                Some(rep) => out.push_str(rep),
+                None => out.push_str(word),
+            }
+        } else {
+            out.push(b as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Unify a declared type pattern against an actual type, recording
+/// type-parameter bindings (for generic call/struct instantiation).
+fn unify_type(pattern: &str, actual: &str, env: &mut HashMap<String, String>, tparams: &HashSet<String>) {
+    let p = strip_ty_prefix(pattern);
+    if tparams.contains(p) {
+        env.entry(p.to_string()).or_insert_with(|| actual.trim().to_string());
+        return;
+    }
+    if let (Some((pb, pa)), Some((ab, aa))) = (generic_parts(p), generic_parts(actual)) {
+        if pb == ab {
+            for (x, y) in pa.iter().zip(aa.iter()) {
+                unify_type(x, y, env, tparams);
+            }
+        }
+        return;
+    }
+    if let (Some(pt), Some(at)) = (tuple_parts(p), tuple_parts(actual)) {
+        for (x, y) in pt.iter().zip(at.iter()) {
+            unify_type(x, y, env, tparams);
+        }
+        return;
+    }
+    if let (Some((_, pp, pr)), Some((_, ap, ar))) = (parse_fn_type(p), parse_fn_type(actual)) {
+        for (x, y) in pp.iter().zip(ap.iter()) {
+            unify_type(x, y, env, tparams);
+        }
+        unify_type(&pr, &ar, env, tparams);
+    }
+}
+
+/// Effects a value of this type may perform when invoked/extracted and
+/// called: fn rows in covariant positions (the handle itself, container
+/// elements, return handles). Parameter-position rows are obligations
+/// on the handle's caller, not effects of the handle, so excluded.
+fn covariant_rows(raw: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    if let Some((row, _, ret)) = parse_fn_type(raw) {
+        out.extend(row);
+        out.extend(covariant_rows(&ret));
+        return out;
+    }
+    if let Some((_, args)) = generic_parts(raw) {
+        for a in &args {
+            out.extend(covariant_rows(a));
+        }
+        return out;
+    }
+    if let Some(parts) = tuple_parts(raw) {
+        for p in &parts {
+            out.extend(covariant_rows(p));
+        }
+    }
+    out
+}
+
+/// Effects in `actual` not covered by slot type `slot` (row subtyping:
+/// actual row must be a subset of slot row, covariantly in containers
+/// and returns, contravariantly in fn parameters).
+fn uncovered_effects(actual: &str, slot: &str) -> HashSet<String> {
+    if let Some((slot_row, slot_params, slot_ret)) = parse_fn_type(slot) {
+        return match parse_fn_type(actual) {
+            Some((actual_row, actual_params, actual_ret)) => {
+                let mut out: HashSet<String> = actual_row.difference(&slot_row).cloned().collect();
+                for (sp, ap) in slot_params.iter().zip(actual_params.iter()) {
+                    // The stored handle must accept whatever handle the
+                    // slot's caller may pass: slot param row ⊆ actual.
+                    out.extend(uncovered_effects(sp, ap));
+                }
+                out.extend(uncovered_effects(&actual_ret, &slot_ret));
+                out
+            }
+            None => HashSet::new(),
+        };
+    }
+    if let (Some((ab, aa)), Some((sb, sa))) = (generic_parts(actual), generic_parts(slot)) {
+        if ab == sb && aa.len() == sa.len() {
+            let mut out = HashSet::new();
+            for (x, y) in aa.iter().zip(sa.iter()) {
+                out.extend(uncovered_effects(x, y));
+            }
+            return out;
+        }
+        return covariant_rows(actual);
+    }
+    if let (Some(at), Some(st)) = (tuple_parts(actual), tuple_parts(slot)) {
+        if at.len() == st.len() {
+            let mut out = HashSet::new();
+            for (x, y) in at.iter().zip(st.iter()) {
+                out.extend(uncovered_effects(x, y));
+            }
+            return out;
+        }
+        return covariant_rows(actual);
+    }
+    if strip_ty_prefix(slot).starts_with("dyn ") {
+        // Trait-object coercion: method effects are checked at dispatch
+        // (union) and impl/trait signature fit is checked separately.
+        return HashSet::new();
+    }
+    // Concrete non-handle slot (or mismatched shapes): an effectful
+    // handle value cannot soundly fit it.
+    covariant_rows(actual)
+}
+
+/// Merge two candidate types for the same value (if/match branches,
+/// method candidates): union fn rows so no branch's effects are lost.
+fn merge_types(a: &str, b: &str) -> String {
+    if a == b {
+        return a.to_string();
+    }
+    if let (Some((ra, pa, reta)), Some((rb, _, retb))) = (parse_fn_type(a), parse_fn_type(b)) {
+        let row: HashSet<String> = ra.union(&rb).cloned().collect();
+        return format!(
+            "{}fn({}) -> {}",
+            row_prefix(&row),
+            pa.join(", "),
+            merge_types(&reta, &retb)
+        );
+    }
+    if parse_fn_type(a).is_some() {
+        return a.to_string();
+    }
+    if parse_fn_type(b).is_some() {
+        return b.to_string();
+    }
+    if let (Some((ba, aa)), Some((bb, ab))) = (generic_parts(a), generic_parts(b)) {
+        if ba == bb && aa.len() == ab.len() {
+            let merged: Vec<String> = aa
+                .iter()
+                .zip(ab.iter())
+                .map(|(x, y)| merge_types(x, y))
+                .collect();
+            return format!("{}<{}>", ba, merged.join(", "));
+        }
+    }
+    if let (Some(ta), Some(tb)) = (tuple_parts(a), tuple_parts(b)) {
+        if ta.len() == tb.len() {
+            let merged: Vec<String> = ta
+                .iter()
+                .zip(tb.iter())
+                .map(|(x, y)| merge_types(x, y))
+                .collect();
+            return format!("({})", merged.join(", "));
+        }
+    }
+    a.to_string()
+}
+
+#[derive(Clone)]
+struct Sig {
+    effects: HashSet<String>,
+    params: Vec<(String, String)>,
+    ret: String,
+    type_params: Vec<String>,
+}
+
+impl Sig {
+    fn of(f: &FnDecl, effects: HashSet<String>) -> Sig {
+        Sig {
+            effects,
+            params: f.param_types.clone(),
+            ret: if f.return_type.trim().is_empty() {
+                "void".to_string()
+            } else {
+                f.return_type.clone()
+            },
+            type_params: f.type_params.iter().map(|g| g.name.clone()).collect(),
+        }
+    }
+    /// Params excluding a `self` receiver.
+    fn value_params(&self) -> Vec<(String, String)> {
+        self.params
+            .iter()
+            .filter(|(n, _)| n != "self")
+            .cloned()
+            .collect()
+    }
+    /// This callable as a handle type: `@row fn(params) -> ret`.
+    fn handle_ty(&self) -> String {
+        let ps: Vec<String> = self
+            .value_params()
+            .iter()
+            .map(|(_, t)| {
+                if t.trim().is_empty() {
+                    "void".to_string()
+                } else {
+                    t.clone()
+                }
+            })
+            .collect();
+        format!(
+            "{}fn({}) -> {}",
+            row_prefix(&self.effects),
+            ps.join(", "),
+            self.ret
+        )
+    }
+}
+
 /// What a local binding is, for effect-shadowing purposes.
 #[derive(Clone)]
 enum LocalKind {
@@ -2727,60 +3236,84 @@ enum LocalKind {
     /// name still reaches the same-named builtin/fn in codegen, so it
     /// must not shadow the effect check.
     NonFn,
-    /// Callable handle. Carries the statically known effects when it
-    /// aliases a named effectful fn/method/builtin; empty for closure
-    /// literals and fn-typed params (no effect row yet).
+    /// Callable handle with its effect row.
     Fn(HashSet<String>),
-    /// Type not inferable here (foreach/match binding, field/index,
-    /// untyped param, ...). Only a provably fn-typed local suppresses
-    /// the check, so this behaves like `NonFn` for shadowing.
+    /// Type not inferable here (foreach/match binding without a known
+    /// scrutinee type, untyped param, ...). Only a provably fn-typed
+    /// local suppresses the check, so this behaves like `NonFn` for
+    /// shadowing.
     Unknown,
 }
 
-fn is_fn_type(raw: &str) -> bool {
-    let mut s = raw.trim();
-    loop {
-        let stripped = s
-            .strip_prefix("mut ")
-            .or_else(|| s.strip_prefix("&mut "))
-            .or_else(|| s.strip_prefix("&mut"))
-            .or_else(|| s.strip_prefix('&'))
-            .or_else(|| s.strip_prefix("*mut "))
-            .or_else(|| s.strip_prefix("*const "))
-            .or_else(|| s.strip_prefix('*'))
-            .or_else(|| s.strip_prefix('(').and_then(|r| r.strip_suffix(')')));
-        match stripped {
-            Some(rest) => s = rest.trim(),
-            None => break,
-        }
-    }
-    s.starts_with("fn(")
+#[derive(Clone)]
+struct LocalInfo {
+    kind: LocalKind,
+    ty: Option<String>,
 }
 
-fn kind_of_type(raw: &str) -> LocalKind {
-    if raw.trim().is_empty() {
-        LocalKind::Unknown
-    } else if is_fn_type(raw) {
-        LocalKind::Fn(HashSet::new())
-    } else {
-        LocalKind::NonFn
+impl LocalInfo {
+    fn from_ty(ty: Option<String>) -> LocalInfo {
+        let kind = match &ty {
+            Some(t) => match parse_fn_type(t) {
+                Some((row, _, _)) => LocalKind::Fn(row),
+                None if t.trim().is_empty() => LocalKind::Unknown,
+                None => LocalKind::NonFn,
+            },
+            None => LocalKind::Unknown,
+        };
+        LocalInfo { kind, ty }
     }
+    fn unknown() -> LocalInfo {
+        LocalInfo {
+            kind: LocalKind::Unknown,
+            ty: None,
+        }
+    }
+}
+
+/// Where a value flows, for the row check at the flow site.
+#[derive(Clone)]
+enum Slot {
+    /// A declared type: the value's rows must fit it.
+    Known(String),
+    /// A generic (`T`) slot: the instantiation may invoke/store the
+    /// handle, so its effects must be declared by the caller or by the
+    /// generic callee (whose callers must declare them anyway).
+    Generic(HashSet<String>),
+    /// An unknown slot that may invoke/store the handle (combinator
+    /// argument, unknown method argument, unknown container store).
+    Unknown,
+    /// No restriction: the value's type is inferred from the value
+    /// itself (unannotated `let`, constructor element, plain traversal).
+    Inferred,
+    /// A slot that provably neither calls nor stores a handle
+    /// (builtin arguments such as `println`).
+    Ignore,
 }
 
 struct EffectChecker<'a> {
-    fn_effects: &'a HashMap<String, HashSet<String>>,
-    method_effects: &'a HashMap<String, HashSet<String>>,
-    qualified_method_effects: &'a HashMap<String, HashSet<String>>,
-    fn_returns: &'a HashMap<String, String>,
-    /// Method return type by bare name; `None` = conflicting returns.
-    method_returns: &'a HashMap<String, Option<String>>,
-    qualified_method_returns: &'a HashMap<String, String>,
+    fns: &'a HashMap<String, Sig>,
+    /// Method candidates by bare name (all impls + trait decls).
+    methods: &'a HashMap<String, Vec<Sig>>,
+    /// Method candidates by `Type::method` / `Trait::method`.
+    qualified_methods: &'a HashMap<String, Vec<Sig>>,
+    struct_defs: &'a HashMap<String, &'a StructDecl>,
+    enum_defs: &'a HashMap<String, &'a EnumDecl>,
+    const_tys: &'a HashMap<String, String>,
     caller: String,
     declared: HashSet<String>,
-    scopes: Vec<HashMap<String, LocalKind>>,
+    return_type: String,
+    type_params: HashSet<String>,
+    scopes: Vec<HashMap<String, LocalInfo>>,
     seen: HashSet<(String, String)>,
     diags: Vec<Diag>,
     fstring_depth: usize,
+}
+
+type Scopes = Vec<HashMap<String, LocalInfo>>;
+
+fn lookup_in<'s>(scopes: &'s Scopes, name: &str) -> Option<&'s LocalInfo> {
+    scopes.iter().rev().find_map(|s| s.get(name))
 }
 
 impl<'a> EffectChecker<'a> {
@@ -2803,13 +3336,37 @@ impl<'a> EffectChecker<'a> {
         }
     }
 
-    fn lookup_local(&self, name: &str) -> Option<LocalKind> {
-        self.scopes.iter().rev().find_map(|s| s.get(name).cloned())
+    /// E0701 for a handle whose row does not fit its destination slot.
+    fn require_flow(&mut self, label: &str, slot_ty: &str, missing: &HashSet<String>, line: usize, col: usize) {
+        for eff in KNOWN_EFFECTS {
+            if missing.contains(*eff) {
+                let key = format!("{} -> {}", label, slot_ty);
+                if self.seen.insert((key, eff.to_string())) {
+                    self.diags.push(Diag {
+                        code: "E0701",
+                        line,
+                        col,
+                        msg: format!(
+                            "fn '{}' cannot pass @{} handle '{}' into slot '{}' without an @{} effect row",
+                            self.caller, eff, label, slot_ty, eff
+                        ),
+                        fix: format!(
+                            "annotate the slot as @{} fn(..) -> .. or use a pure handle",
+                            eff
+                        ),
+                    });
+                }
+            }
+        }
     }
 
-    fn define_local(&mut self, name: &str, kind: LocalKind) {
+    fn lookup_local(&self, name: &str) -> Option<LocalInfo> {
+        lookup_in(&self.scopes, name).cloned()
+    }
+
+    fn define_local(&mut self, name: &str, info: LocalInfo) {
         if let Some(top) = self.scopes.last_mut() {
-            top.insert(name.to_string(), kind);
+            top.insert(name.to_string(), info);
         }
     }
 
@@ -2823,161 +3380,1071 @@ impl<'a> EffectChecker<'a> {
         }
     }
 
-    fn check_call_name(&mut self, name: &str, line: usize, col: usize) {
-        if let Some(LocalKind::Fn(effs)) = self.lookup_local(name) {
-            // Provably fn-typed local/closure handle: no effect row
-            // beyond any statically known aliased effects.
-            self.require(name, &effs, line, col);
-            return;
+    // ── Type inference for effect purposes ─────────────────────────────
+    // Type strings only; enough to know handle rows and container
+    // element rows. `None` = unknown (other checkers own type errors).
+
+    fn struct_field_ty(&self, struct_ty: &str, field: &str) -> Option<String> {
+        let base = base_type_name(struct_ty);
+        let sd = self.struct_defs.get(&base)?;
+        let (_, fty) = sd.fields.iter().find(|(n, _)| n == field)?;
+        let mut env = HashMap::new();
+        if let Some((_, args)) = generic_parts(struct_ty) {
+            for (gp, arg) in sd.type_params.iter().zip(args.iter()) {
+                env.insert(gp.name.clone(), arg.clone());
+            }
         }
-        // Non-fn or unknown-typed local: does not shadow (see LocalKind).
-        if let Some(eff) = builtin_effect(name) {
-            let needed: HashSet<String> = [eff.to_string()].into_iter().collect();
-            self.require(name, &needed, line, col);
-            return;
-        }
-        if let Some(effs) = self.fn_effects.get(name) {
-            let effs = effs.clone();
-            self.require(name, &effs, line, col);
-        }
+        Some(subst_type(fty, &env))
     }
 
-    /// `Type::method(..)` (or `mod::fn(..)`) path call. A local cannot
-    /// shadow a path, so locals are not consulted. Method effects use
-    /// the qualified `Type::method` entry when present, else the same
-    /// by-name union dot-method calls use.
-    fn check_path_call(&mut self, segs: &[String], line: usize, col: usize) {
-        let full = segs.join("::");
-        let Some(last) = segs.last() else { return };
-        if let Some(effs) = self
-            .qualified_method_effects
-            .get(&full)
-            .or_else(|| self.method_effects.get(last))
-        {
-            let effs = effs.clone();
-            self.require(&full, &effs, line, col);
-        }
-        if let Some(eff) = builtin_effect(last) {
-            let needed: HashSet<String> = [eff.to_string()].into_iter().collect();
-            self.require(&full, &needed, line, col);
-        } else if let Some(effs) = self.fn_effects.get(last) {
-            let effs = effs.clone();
-            self.require(&full, &effs, line, col);
-        }
-    }
-
-    /// Callable-ness of an expression's value, for `let`/assign binding
-    /// kinds. Conservative: only provably fn-typed values are `Fn`.
-    fn expr_kind(&self, e: &Expr) -> LocalKind {
-        match e {
-            Expr::Closure { .. } => LocalKind::Fn(HashSet::new()),
-            Expr::Cast { ty, .. } => kind_of_type(ty),
-            Expr::Ident(name) => {
-                if let Some(kind) = self.lookup_local(name) {
-                    kind
-                } else if let Some(effs) = self.fn_effects.get(name) {
-                    LocalKind::Fn(effs.clone())
-                } else if let Some(eff) = builtin_effect(name) {
-                    LocalKind::Fn([eff.to_string()].into_iter().collect())
-                } else {
-                    LocalKind::Unknown
+    fn method_candidates(&self, receiver_ty: Option<&str>, method: &str) -> Vec<Sig> {
+        if let Some(rty) = receiver_ty {
+            let base = base_type_name(rty);
+            let key = format!("{}::{}", base, method);
+            if let Some(sigs) = self.qualified_methods.get(&key) {
+                return sigs.clone();
+            }
+            if let Some(tname) = strip_ty_prefix(rty).strip_prefix("dyn ") {
+                let key = format!("{}::{}", tname.trim(), method);
+                if let Some(sigs) = self.qualified_methods.get(&key) {
+                    return sigs.clone();
                 }
+            }
+        }
+        self.methods.get(method).cloned().unwrap_or_default()
+    }
+
+    fn method_effects_union(&self, receiver_ty: Option<&str>, method: &str) -> HashSet<String> {
+        // Dispatch is dynamic / receiver type may be imprecise: union
+        // across candidates is the conservative row (as before).
+        let mut out = HashSet::new();
+        for sig in self.method_candidates(receiver_ty, method) {
+            out.extend(sig.effects.iter().cloned());
+        }
+        if receiver_ty.is_none() || out.is_empty() {
+            if let Some(sigs) = self.methods.get(method) {
+                for sig in sigs {
+                    out.extend(sig.effects.iter().cloned());
+                }
+            }
+        }
+        out
+    }
+
+    fn expr_ty(&self, e: &Expr) -> Option<String> {
+        self.expr_ty_in(&self.scopes, e)
+    }
+
+    fn expr_ty_in(&self, scopes: &Scopes, e: &Expr) -> Option<String> {
+        match e {
+            Expr::Int(_) => Some("i64".to_string()),
+            Expr::Float(_) => Some("f64".to_string()),
+            Expr::Bool(_) => Some("bool".to_string()),
+            Expr::Str(_) | Expr::FString(_) => Some("str".to_string()),
+            Expr::Ident(name) => {
+                if let Some(info) = lookup_in(scopes, name) {
+                    return info.ty.clone();
+                }
+                if let Some(ty) = self.const_tys.get(name) {
+                    return Some(ty.clone());
+                }
+                if let Some(sig) = self.fns.get(name) {
+                    return Some(sig.handle_ty());
+                }
+                if let Some(eff) = builtin_effect(name) {
+                    let row: HashSet<String> = [eff.to_string()].into_iter().collect();
+                    return Some(format!("{}fn() -> void", row_prefix(&row)));
+                }
+                None
             }
             Expr::Path(segs) => {
                 let full = segs.join("::");
-                let last = segs.last().map(|s| s.as_str()).unwrap_or("");
-                if let Some(effs) = self
-                    .qualified_method_effects
-                    .get(&full)
-                    .or_else(|| self.method_effects.get(last))
-                {
-                    LocalKind::Fn(effs.clone())
-                } else if let Some(effs) = self.fn_effects.get(last) {
-                    LocalKind::Fn(effs.clone())
+                if let Some(sigs) = self.qualified_methods.get(&full) {
+                    let mut tys = sigs.iter().map(|s| s.handle_ty());
+                    let first = tys.next()?;
+                    return Some(tys.fold(first, |a, b| merge_types(&a, &b)));
+                }
+                let last = segs.last()?;
+                if let Some(sig) = self.fns.get(last) {
+                    return Some(sig.handle_ty());
+                }
+                if let Some(eff) = builtin_effect(last) {
+                    let row: HashSet<String> = [eff.to_string()].into_iter().collect();
+                    return Some(format!("{}fn() -> void", row_prefix(&row)));
+                }
+                None
+            }
+            Expr::Closure {
+                params,
+                param_types,
+                return_type,
+                body,
+                ..
+            } => {
+                let row = self.closure_effects_in(scopes, params, param_types, body);
+                let ps: Vec<String> = params
+                    .iter()
+                    .map(|p| {
+                        param_types
+                            .iter()
+                            .find(|(n, _)| n == p)
+                            .map(|(_, t)| t.clone())
+                            .filter(|t| !t.trim().is_empty())
+                            .unwrap_or_else(|| "void".to_string())
+                    })
+                    .collect();
+                let ret = match return_type {
+                    Some(r) if !r.trim().is_empty() => r.clone(),
+                    _ => self
+                        .closure_return_ty_in(scopes, params, param_types, body)
+                        .unwrap_or_else(|| "void".to_string()),
+                };
+                Some(format!(
+                    "{}fn({}) -> {}",
+                    row_prefix(&row),
+                    ps.join(", "),
+                    ret
+                ))
+            }
+            Expr::Cast { ty, .. } => Some(ty.clone()),
+            Expr::Unary { op, operand } => match op.as_str() {
+                "&" | "&mut" => self
+                    .expr_ty_in(scopes, operand)
+                    .map(|t| format!("&{}", t)),
+                "*" => self
+                    .expr_ty_in(scopes, operand)
+                    .map(|t| strip_ty_prefix(&t).to_string()),
+                "!" => Some("bool".to_string()),
+                _ => self.expr_ty_in(scopes, operand),
+            },
+            Expr::Try(inner) => {
+                let ty = self.expr_ty_in(scopes, inner)?;
+                let (base, args) = generic_parts(&ty)?;
+                if (base == "Option" || base == "Result") && !args.is_empty() {
+                    Some(args[0].clone())
                 } else {
-                    LocalKind::Unknown
+                    None
                 }
             }
-            Expr::Call { callee, .. } => match &**callee {
-                Expr::Ident(name) => match self.fn_returns.get(name) {
-                    Some(ret) => kind_of_type(ret),
-                    None => LocalKind::Unknown,
-                },
-                Expr::Path(segs) => {
-                    let full = segs.join("::");
-                    let last = segs.last().map(|s| s.as_str()).unwrap_or("");
-                    if let Some(ret) = self.qualified_method_returns.get(&full) {
-                        kind_of_type(ret)
-                    } else if let Some(Some(ret)) = self.method_returns.get(last) {
-                        kind_of_type(ret)
-                    } else {
-                        LocalKind::Unknown
+            Expr::Field { object, field } => {
+                let oty = self.expr_ty_in(scopes, object)?;
+                if let Some(fty) = self.struct_field_ty(&oty, field) {
+                    return Some(fty);
+                }
+                // Method value `obj.method` (if the language accepts it):
+                // its row is the method's declared effects.
+                let sigs = self.method_candidates(Some(&oty), field);
+                if !sigs.is_empty() {
+                    let mut tys = sigs.iter().map(|s| s.handle_ty());
+                    let first = tys.next()?;
+                    return Some(tys.fold(first, |a, b| merge_types(&a, &b)));
+                }
+                None
+            }
+            Expr::Index { object, .. } => {
+                let oty = self.expr_ty_in(scopes, object)?;
+                match generic_parts(&oty) {
+                    Some((base, args)) if base == "Vec" && args.len() == 1 => {
+                        Some(args[0].clone())
+                    }
+                    Some((base, args)) if base == "HashMap" && args.len() == 2 => {
+                        Some(format!("Option<{}>", args[1]))
+                    }
+                    _ => match base_type_name(&oty).as_str() {
+                        "VecI64" => Some("i64".to_string()),
+                        "VecF64" => Some("f64".to_string()),
+                        "VecStr" => Some("str".to_string()),
+                        _ => None,
+                    },
+                }
+            }
+            Expr::StructLit { name, fields } => {
+                if let Some(sd) = self.struct_defs.get(name) {
+                    if !sd.type_params.is_empty() {
+                        let tparams: HashSet<String> =
+                            sd.type_params.iter().map(|g| g.name.clone()).collect();
+                        let mut env = HashMap::new();
+                        for (fnm, fty) in &sd.fields {
+                            if let Some((_, val)) = fields.iter().find(|(n, _)| n == fnm) {
+                                if let Some(vty) = self.expr_ty_in(scopes, val) {
+                                    unify_type(fty, &vty, &mut env, &tparams);
+                                }
+                            }
+                        }
+                        let args: Vec<String> = sd
+                            .type_params
+                            .iter()
+                            .map(|g| {
+                                env.get(&g.name)
+                                    .cloned()
+                                    .unwrap_or_else(|| g.name.clone())
+                            })
+                            .collect();
+                        return Some(format!("{}<{}>", name, args.join(", ")));
                     }
                 }
-                _ => LocalKind::Unknown,
-            },
-            Expr::MethodCall { method, .. } => match self.method_returns.get(method) {
-                Some(Some(ret)) => kind_of_type(ret),
-                _ => LocalKind::Unknown,
-            },
+                Some(name.clone())
+            }
+            Expr::ArrayLit(elems) => {
+                let mut elem_ty: Option<String> = None;
+                for el in elems {
+                    if let Some(t) = self.expr_ty_in(scopes, el) {
+                        elem_ty = Some(match elem_ty {
+                            None => t,
+                            Some(prev) => merge_types(&prev, &t),
+                        });
+                    }
+                }
+                elem_ty.map(|t| format!("Vec<{}>", t))
+            }
+            Expr::TupleLit(elems) => {
+                let parts: Vec<String> = elems
+                    .iter()
+                    .map(|el| {
+                        self.expr_ty_in(scopes, el)
+                            .unwrap_or_else(|| "void".to_string())
+                    })
+                    .collect();
+                Some(format!("({})", parts.join(", ")))
+            }
             Expr::IfExpr { then_e, else_e, .. } => {
-                match (self.expr_kind(then_e), self.expr_kind(else_e)) {
-                    (LocalKind::Fn(mut a), LocalKind::Fn(b)) => {
-                        a.extend(b);
-                        LocalKind::Fn(a)
-                    }
-                    (LocalKind::NonFn, LocalKind::NonFn) => LocalKind::NonFn,
-                    _ => LocalKind::Unknown,
+                match (
+                    self.expr_ty_in(scopes, then_e),
+                    self.expr_ty_in(scopes, else_e),
+                ) {
+                    (Some(a), Some(b)) => Some(merge_types(&a, &b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
                 }
             }
-            Expr::Unary { op, .. } if matches!(op.as_str(), "-" | "!" | "~") => {
-                LocalKind::NonFn
+            Expr::Match {
+                scrutinee,
+                arm_patterns,
+                arm_bodies,
+                ..
+            } => {
+                let sty = self.expr_ty_in(scopes, scrutinee);
+                let mut result: Option<String> = None;
+                for (i, body) in arm_bodies.iter().enumerate() {
+                    let mut inner = scopes.clone();
+                    inner.push(HashMap::new());
+                    if let Some(pat) = arm_patterns.get(i) {
+                        for (name, ty) in self.pattern_bindings(sty.as_deref(), pat) {
+                            inner
+                                .last_mut()
+                                .unwrap()
+                                .insert(name, LocalInfo::from_ty(ty));
+                        }
+                    }
+                    if let Some(tail) = tail_expr(body) {
+                        if let Some(t) = self.expr_ty_in(&inner, tail) {
+                            result = Some(match result {
+                                None => t,
+                                Some(prev) => merge_types(&prev, &t),
+                            });
+                        }
+                    }
+                }
+                result
             }
-            Expr::Int(_)
-            | Expr::Float(_)
-            | Expr::Bool(_)
-            | Expr::Str(_)
-            | Expr::FString(_)
-            | Expr::Binary { .. }
-            | Expr::StructLit { .. }
-            | Expr::ArrayLit(_)
-            | Expr::TupleLit(_) => LocalKind::NonFn,
-            _ => LocalKind::Unknown,
+            Expr::Call { callee, args, .. } => self.call_result_ty_in(scopes, callee, args),
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+            } => self.method_result_ty_in(scopes, receiver, method, args),
+            _ => None,
         }
     }
 
-    fn expr(&mut self, e: &Expr) {
+    fn call_result_ty_in(&self, scopes: &Scopes, callee: &Expr, args: &[Expr]) -> Option<String> {
+        match callee {
+            Expr::Ident(name) => {
+                match name.as_str() {
+                    "Some" if args.len() == 1 => {
+                        let t = self.expr_ty_in(scopes, &args[0])?;
+                        return Some(format!("Option<{}>", t));
+                    }
+                    "Ok" if args.len() == 1 => {
+                        let t = self.expr_ty_in(scopes, &args[0])?;
+                        return Some(format!("Result<{}, void>", t));
+                    }
+                    "Err" if args.len() == 1 => {
+                        let t = self.expr_ty_in(scopes, &args[0])?;
+                        return Some(format!("Result<void, {}>", t));
+                    }
+                    _ => {}
+                }
+                if lookup_in(scopes, name).is_none() {
+                    if let Some(sig) = self.fns.get(name) {
+                        return Some(self.instantiated_ret_in(scopes, sig, args));
+                    }
+                    // Enum variant constructor.
+                    if let Some((ename, _)) = self.variant_payloads(name) {
+                        return Some(ename);
+                    }
+                }
+                let cty = self.expr_ty_in(scopes, callee)?;
+                parse_fn_type(&cty).map(|(_, _, ret)| ret)
+            }
+            Expr::Path(segs) => {
+                let full = segs.join("::");
+                if segs.len() == 2 {
+                    match (segs[0].as_str(), segs[1].as_str()) {
+                        ("Option", "Some") if args.len() == 1 => {
+                            let t = self.expr_ty_in(scopes, &args[0])?;
+                            return Some(format!("Option<{}>", t));
+                        }
+                        ("Result", "Ok") if args.len() == 1 => {
+                            let t = self.expr_ty_in(scopes, &args[0])?;
+                            return Some(format!("Result<{}, void>", t));
+                        }
+                        ("Result", "Err") if args.len() == 1 => {
+                            let t = self.expr_ty_in(scopes, &args[0])?;
+                            return Some(format!("Result<void, {}>", t));
+                        }
+                        _ => {}
+                    }
+                    if self.enum_defs.contains_key(&segs[0]) {
+                        return Some(segs[0].clone());
+                    }
+                }
+                if let Some(sigs) = self.qualified_methods.get(&full) {
+                    let mut rets = sigs
+                        .iter()
+                        .map(|s| self.instantiated_ret_in(scopes, s, args));
+                    let first = rets.next()?;
+                    return Some(rets.fold(first, |a, b| merge_types(&a, &b)));
+                }
+                let last = segs.last()?;
+                if let Some(sig) = self.fns.get(last) {
+                    return Some(self.instantiated_ret_in(scopes, sig, args));
+                }
+                None
+            }
+            other => {
+                let cty = self.expr_ty_in(scopes, other)?;
+                parse_fn_type(&cty).map(|(_, _, ret)| ret)
+            }
+        }
+    }
+
+    fn instantiated_ret_in(&self, scopes: &Scopes, sig: &Sig, args: &[Expr]) -> String {
+        if sig.type_params.is_empty() {
+            return sig.ret.clone();
+        }
+        let tparams: HashSet<String> = sig.type_params.iter().cloned().collect();
+        let mut env = HashMap::new();
+        for ((_, pty), arg) in sig.value_params().iter().zip(args.iter()) {
+            if let Some(aty) = self.expr_ty_in(scopes, arg) {
+                unify_type(pty, &aty, &mut env, &tparams);
+            }
+        }
+        subst_type(&sig.ret, &env)
+    }
+
+    fn method_result_ty_in(
+        &self,
+        scopes: &Scopes,
+        receiver: &Expr,
+        method: &str,
+        args: &[Expr],
+    ) -> Option<String> {
+        let rty = self.expr_ty_in(scopes, receiver);
+        if let Some(rty) = &rty {
+            // Field-call: `h.run(x)` where run is a handle field.
+            if let Some(fty) = self.struct_field_ty(rty, method) {
+                if let Some((_, _, ret)) = parse_fn_type(&fty) {
+                    return Some(ret);
+                }
+            }
+            if let Some((base, gargs)) = generic_parts(rty) {
+                if base == "Vec" && gargs.len() == 1 {
+                    let elem = gargs[0].clone();
+                    return match method {
+                        "get" => Some(elem),
+                        "pop" => Some(format!("Option<{}>", elem)),
+                        "map" => {
+                            let cty = args.first().and_then(|a| self.expr_ty_in(scopes, a));
+                            let out = cty
+                                .as_deref()
+                                .and_then(parse_fn_type)
+                                .map(|(_, _, ret)| ret)
+                                .unwrap_or_else(|| "void".to_string());
+                            Some(format!("Vec<{}>", out))
+                        }
+                        "filter" | "clone" => Some(rty.clone()),
+                        "fold" => args.first().and_then(|a| self.expr_ty_in(scopes, a)),
+                        "len" => Some("i64".to_string()),
+                        "is_empty" | "contains" => Some("bool".to_string()),
+                        _ => None,
+                    };
+                }
+                if base == "HashMap" && gargs.len() == 2 {
+                    return match method {
+                        "get" => Some(format!("Option<{}>", gargs[1])),
+                        "keys" => Some(format!("Vec<{}>", gargs[0])),
+                        "clone" => Some(rty.clone()),
+                        "len" => Some("i64".to_string()),
+                        "has" | "insert" | "set" | "del" | "is_empty" => {
+                            Some("bool".to_string())
+                        }
+                        _ => None,
+                    };
+                }
+            }
+            match (base_type_name(rty).as_str(), method) {
+                ("VecI64", "get" | "pop" | "sum" | "len") => return Some("i64".to_string()),
+                ("VecF64", "get" | "pop" | "sum") => return Some("f64".to_string()),
+                ("VecF64", "len") => return Some("i64".to_string()),
+                ("VecStr", "get" | "pop") => return Some("str".to_string()),
+                ("VecStr", "len") => return Some("i64".to_string()),
+                ("String", "len") => return Some("i64".to_string()),
+                ("String", "as_str") => return Some("str".to_string()),
+                ("String", "clone") => return Some("String".to_string()),
+                _ => {}
+            }
+            if method == "clone" {
+                return Some(rty.clone());
+            }
+        }
+        let sigs = self.method_candidates(rty.as_deref(), method);
+        if sigs.is_empty() {
+            return None;
+        }
+        let mut rets = sigs.iter().map(|s| {
+            // Substitute receiver generic args into the return type.
+            let mut ret = self.instantiated_ret_in(scopes, s, args);
+            if let Some(rty) = &rty {
+                if let Some(sd) = self.struct_defs.get(&base_type_name(rty)) {
+                    if let Some((_, gargs)) = generic_parts(rty) {
+                        let mut env = HashMap::new();
+                        for (gp, arg) in sd.type_params.iter().zip(gargs.iter()) {
+                            env.insert(gp.name.clone(), arg.clone());
+                        }
+                        ret = subst_type(&ret, &env);
+                    }
+                }
+            }
+            ret
+        });
+        let first = rets.next()?;
+        Some(rets.fold(first, |a, b| merge_types(&a, &b)))
+    }
+
+    /// Payload types of a uniquely-named enum variant.
+    fn variant_payloads(&self, name: &str) -> Option<(String, Vec<String>)> {
+        let mut found: Option<(String, Vec<String>)> = None;
+        for (ename, ed) in self.enum_defs.iter() {
+            for v in &ed.variants {
+                if v.name == name {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some((ename.clone(), v.payload_types.clone()));
+                }
+            }
+        }
+        found
+    }
+
+    fn pattern_bindings(
+        &self,
+        scrut_ty: Option<&str>,
+        pat: &MatchPattern,
+    ) -> Vec<(String, Option<String>)> {
+        if pat.is_wildcard {
+            return pat
+                .bindings
+                .iter()
+                .map(|b| (b.clone(), scrut_ty.map(|t| t.to_string())))
+                .collect();
+        }
+        if let (Some(sty), Some(vname)) = (scrut_ty, &pat.variant_name) {
+            let (base, gargs) = match generic_parts(sty) {
+                Some((b, a)) => (b, a),
+                None => (base_type_name(sty), Vec::new()),
+            };
+            let payloads: Option<Vec<String>> = match (base.as_str(), vname.as_str()) {
+                ("Option", "Some") if gargs.len() == 1 => Some(vec![gargs[0].clone()]),
+                ("Result", "Ok") if gargs.len() == 2 => Some(vec![gargs[0].clone()]),
+                ("Result", "Err") if gargs.len() == 2 => Some(vec![gargs[1].clone()]),
+                _ => self.enum_defs.get(&base).and_then(|ed| {
+                    ed.variants
+                        .iter()
+                        .find(|v| &v.name == vname)
+                        .map(|v| {
+                            let mut env = HashMap::new();
+                            for (gp, arg) in ed.type_params.iter().zip(gargs.iter()) {
+                                env.insert(gp.name.clone(), arg.clone());
+                            }
+                            v.payload_types
+                                .iter()
+                                .map(|t| subst_type(t, &env))
+                                .collect()
+                        })
+                }),
+            };
+            if let Some(payloads) = payloads {
+                return pat
+                    .bindings
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| (b.clone(), payloads.get(i).cloned()))
+                    .collect();
+            }
+        }
+        pat.bindings.iter().map(|b| (b.clone(), None)).collect()
+    }
+
+    /// Row of a handle value expression, if statically known.
+    fn handle_effs_in(&self, scopes: &Scopes, e: &Expr) -> Option<HashSet<String>> {
+        if let Expr::Ident(name) = e {
+            if let Some(info) = lookup_in(scopes, name) {
+                if let LocalKind::Fn(row) = &info.kind {
+                    return Some(row.clone());
+                }
+            }
+        }
+        self.expr_ty_in(scopes, e)
+            .as_deref()
+            .and_then(parse_fn_type)
+            .map(|(row, _, _)| row)
+    }
+
+    fn closure_return_ty_in(
+        &self,
+        scopes: &Scopes,
+        params: &[String],
+        param_types: &[(String, String)],
+        body: &[Stmt],
+    ) -> Option<String> {
+        let mut inner = scopes.clone();
+        inner.push(HashMap::new());
+        for p in params {
+            let ty = param_types
+                .iter()
+                .find(|(n, _)| n == p)
+                .map(|(_, t)| t.clone())
+                .filter(|t| !t.trim().is_empty());
+            inner
+                .last_mut()
+                .unwrap()
+                .insert(p.clone(), LocalInfo::from_ty(ty));
+        }
+        let mut result: Option<String> = None;
+        collect_return_tys(self, &inner, body, &mut result);
+        if let Some(tail) = tail_expr(body) {
+            if let Some(t) = self.expr_ty_in(&inner, tail) {
+                result = Some(match result {
+                    None => t,
+                    Some(prev) => merge_types(&prev, &t),
+                });
+            }
+        }
+        result
+    }
+
+    /// Effects a closure body performs when invoked: direct capability
+    /// calls, handle calls, combinator executions, and handles passed
+    /// through generic/unknown slots. Nested closure bodies are their
+    /// own rows; `spawn` bodies execute with the closure.
+    fn closure_effects_in(
+        &self,
+        scopes: &Scopes,
+        params: &[String],
+        param_types: &[(String, String)],
+        body: &[Stmt],
+    ) -> HashSet<String> {
+        let mut inner = scopes.clone();
+        inner.push(HashMap::new());
+        for p in params {
+            let ty = param_types
+                .iter()
+                .find(|(n, _)| n == p)
+                .map(|(_, t)| t.clone())
+                .filter(|t| !t.trim().is_empty());
+            inner
+                .last_mut()
+                .unwrap()
+                .insert(p.clone(), LocalInfo::from_ty(ty));
+        }
+        let mut effs = HashSet::new();
+        self.collect_stmts(&mut inner, body, &mut effs);
+        effs
+    }
+
+    fn collect_stmts(&self, scopes: &mut Scopes, stmts: &[Stmt], effs: &mut HashSet<String>) {
+        for s in stmts {
+            match s {
+                Stmt::Let { name, ty, value, .. } => {
+                    self.collect_expr(scopes, value, effs);
+                    if name.starts_with('(') && name.ends_with(')') {
+                        let names: Vec<&str> = name[1..name.len() - 1]
+                            .split(',')
+                            .map(|n| n.trim())
+                            .filter(|n| !n.is_empty())
+                            .collect();
+                        let vty = self.expr_ty_in(scopes, value);
+                        let parts = vty.as_deref().and_then(tuple_parts);
+                        for (i, n) in names.into_iter().enumerate() {
+                            let t = parts.as_ref().and_then(|p| p.get(i).cloned());
+                            scopes
+                                .last_mut()
+                                .unwrap()
+                                .insert(n.to_string(), LocalInfo::from_ty(t));
+                        }
+                    } else {
+                        let t = ty.clone().filter(|t| !t.trim().is_empty()).or_else(|| {
+                            self.expr_ty_in(scopes, value)
+                        });
+                        scopes
+                            .last_mut()
+                            .unwrap()
+                            .insert(name.clone(), LocalInfo::from_ty(t));
+                    }
+                }
+                Stmt::Assign {
+                    target,
+                    target_expr,
+                    value,
+                    ..
+                } => {
+                    self.collect_expr(scopes, target_expr, effs);
+                    self.collect_expr(scopes, value, effs);
+                    if matches!(target_expr, Expr::Ident(n) if n == target) {
+                        let t = self.expr_ty_in(scopes, value);
+                        for scope in scopes.iter_mut().rev() {
+                            if scope.contains_key(target) {
+                                scope.insert(target.clone(), LocalInfo::from_ty(t));
+                                break;
+                            }
+                        }
+                    }
+                }
+                Stmt::Return { value, .. } => {
+                    if let Some(v) = value {
+                        self.collect_expr(scopes, v, effs);
+                    }
+                }
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    self.collect_expr(scopes, cond, effs);
+                    scopes.push(HashMap::new());
+                    self.collect_stmts(scopes, then_body, effs);
+                    scopes.pop();
+                    scopes.push(HashMap::new());
+                    self.collect_stmts(scopes, else_body, effs);
+                    scopes.pop();
+                }
+                Stmt::While { cond, body } => {
+                    self.collect_expr(scopes, cond, effs);
+                    scopes.push(HashMap::new());
+                    self.collect_stmts(scopes, body, effs);
+                    scopes.pop();
+                }
+                Stmt::For {
+                    var,
+                    start,
+                    end,
+                    body,
+                    ..
+                } => {
+                    self.collect_expr(scopes, start, effs);
+                    self.collect_expr(scopes, end, effs);
+                    scopes.push(HashMap::new());
+                    scopes
+                        .last_mut()
+                        .unwrap()
+                        .insert(var.clone(), LocalInfo::from_ty(Some("i64".to_string())));
+                    self.collect_stmts(scopes, body, effs);
+                    scopes.pop();
+                }
+                Stmt::ForEach { vars, iter, body, .. } => {
+                    self.collect_expr(scopes, iter, effs);
+                    let ity = self.expr_ty_in(scopes, iter);
+                    scopes.push(HashMap::new());
+                    for (i, v) in vars.iter().enumerate() {
+                        let t = iter_elem_ty(ity.as_deref(), i, vars.len());
+                        scopes
+                            .last_mut()
+                            .unwrap()
+                            .insert(v.clone(), LocalInfo::from_ty(t));
+                    }
+                    self.collect_stmts(scopes, body, effs);
+                    scopes.pop();
+                }
+                Stmt::Loop { body } | Stmt::Spawn { body } => {
+                    scopes.push(HashMap::new());
+                    self.collect_stmts(scopes, body, effs);
+                    scopes.pop();
+                }
+                Stmt::Expr(e) => self.collect_expr(scopes, e, effs),
+                Stmt::Break | Stmt::Continue => {}
+            }
+        }
+    }
+
+    fn collect_expr(&self, scopes: &mut Scopes, e: &Expr, effs: &mut HashSet<String>) {
         match e {
-            Expr::Call { callee, args, line, col } => {
+            Expr::Call { callee, args, .. } => {
                 match &**callee {
-                    Expr::Ident(n) => self.check_call_name(n, *line, *col),
-                    Expr::Path(p) => self.check_path_call(p, *line, *col),
-                    other => self.expr(other),
+                    Expr::Ident(name) => {
+                        let local = lookup_in(scopes, name).cloned();
+                        match local {
+                            Some(LocalInfo {
+                                kind: LocalKind::Fn(row),
+                                ..
+                            }) => effs.extend(row),
+                            _ => {
+                                if let Some(eff) = builtin_effect(name) {
+                                    effs.insert(eff.to_string());
+                                } else if let Some(sig) = self.fns.get(name) {
+                                    effs.extend(sig.effects.iter().cloned());
+                                }
+                            }
+                        }
+                        // Combinator builtins execute their handle arg;
+                        // generic/unknown callees may invoke/store it.
+                        let generic = self
+                            .fns
+                            .get(name)
+                            .map_or(false, |s| !s.type_params.is_empty());
+                        for (i, a) in args.iter().enumerate() {
+                            let combinator_arg = matches!(
+                                (name.as_str(), i),
+                                ("vec_map", 1) | ("vec_filter", 1) | ("vec_fold", 2)
+                            );
+                            if combinator_arg || generic {
+                                if let Some(t) = self.expr_ty_in(scopes, a) {
+                                    effs.extend(covariant_rows(&t));
+                                }
+                            }
+                        }
+                    }
+                    Expr::Path(segs) => {
+                        let full = segs.join("::");
+                        if let Some(sigs) = self.qualified_methods.get(&full) {
+                            for sig in sigs {
+                                effs.extend(sig.effects.iter().cloned());
+                            }
+                        } else if let Some(last) = segs.last() {
+                            if let Some(eff) = builtin_effect(last) {
+                                effs.insert(eff.to_string());
+                            } else if let Some(sig) = self.fns.get(last) {
+                                effs.extend(sig.effects.iter().cloned());
+                            }
+                        }
+                    }
+                    other => {
+                        if let Some(row) = self.handle_effs_in(scopes, other) {
+                            effs.extend(row);
+                        }
+                        self.collect_expr(scopes, other, effs);
+                    }
                 }
                 for a in args {
-                    self.expr(a);
+                    self.collect_expr(scopes, a, effs);
                 }
             }
-            Expr::MethodCall { receiver, method, args } => {
-                if let Some(effs) = self.method_effects.get(method) {
-                    let effs = effs.clone();
-                    // MethodCall carries no span; anchor at caller decl.
-                    self.require(&format!(".{}", method), &effs, 1, 1);
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                let rty = self.expr_ty_in(scopes, receiver);
+                let field_row = rty
+                    .as_deref()
+                    .and_then(|t| self.struct_field_ty(t, method))
+                    .and_then(|t| parse_fn_type(&t))
+                    .map(|(row, _, _)| row);
+                match field_row {
+                    Some(row) => effs.extend(row),
+                    None => {
+                        effs.extend(self.method_effects_union(rty.as_deref(), method));
+                    }
                 }
+                if matches!(method.as_str(), "map" | "filter" | "fold") {
+                    if let Some(a) = args.last() {
+                        if let Some(t) = self.expr_ty_in(scopes, a) {
+                            effs.extend(covariant_rows(&t));
+                        }
+                    }
+                }
+                self.collect_expr(scopes, receiver, effs);
+                for a in args {
+                    self.collect_expr(scopes, a, effs);
+                }
+            }
+            Expr::Launch { cfg_args, args, .. } => {
+                effs.insert("unsafe".to_string());
+                for a in cfg_args.iter().chain(args.iter()) {
+                    self.collect_expr(scopes, a, effs);
+                }
+            }
+            Expr::Closure { .. } => {
+                // Nested closure body is its own row, not executed here.
+            }
+            Expr::Match {
+                scrutinee,
+                arm_patterns,
+                arm_bodies,
+                ..
+            } => {
+                self.collect_expr(scopes, scrutinee, effs);
+                let sty = self.expr_ty_in(scopes, scrutinee);
+                for (i, body) in arm_bodies.iter().enumerate() {
+                    scopes.push(HashMap::new());
+                    if let Some(pat) = arm_patterns.get(i) {
+                        for (name, ty) in self.pattern_bindings(sty.as_deref(), pat) {
+                            scopes
+                                .last_mut()
+                                .unwrap()
+                                .insert(name, LocalInfo::from_ty(ty));
+                        }
+                    }
+                    self.collect_stmts(scopes, body, effs);
+                    scopes.pop();
+                }
+            }
+            Expr::FString(raw) => {
+                for inner in fstring_interpolations(raw) {
+                    if let Ok(toks) = ailc_lexer::tokenize(inner.trim()) {
+                        let mut sub = Parser::new_with_fstring_depth(&toks, 1);
+                        if let Ok(e) = sub.parse_expr() {
+                            if sub.cur().kind == "EOF" {
+                                self.collect_expr(scopes, &e, effs);
+                                continue;
+                            }
+                        }
+                    }
+                    for name in fstring_call_names(inner) {
+                        if let Some(eff) = builtin_effect(&name) {
+                            effs.insert(eff.to_string());
+                        } else if let Some(sig) = self.fns.get(&name) {
+                            effs.extend(sig.effects.iter().cloned());
+                        }
+                    }
+                }
+            }
+            Expr::Unary { operand, .. } | Expr::Try(operand) => {
+                self.collect_expr(scopes, operand, effs)
+            }
+            Expr::Cast { expr, .. } => self.collect_expr(scopes, expr, effs),
+            Expr::Binary { left, right, .. } => {
+                self.collect_expr(scopes, left, effs);
+                self.collect_expr(scopes, right, effs);
+            }
+            Expr::Field { object, .. } => self.collect_expr(scopes, object, effs),
+            Expr::Index { object, index } => {
+                self.collect_expr(scopes, object, effs);
+                self.collect_expr(scopes, index, effs);
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, v) in fields {
+                    self.collect_expr(scopes, v, effs);
+                }
+            }
+            Expr::ArrayLit(es) | Expr::TupleLit(es) => {
+                for x in es {
+                    self.collect_expr(scopes, x, effs);
+                }
+            }
+            Expr::IfExpr { cond, then_e, else_e } => {
+                self.collect_expr(scopes, cond, effs);
+                self.collect_expr(scopes, then_e, effs);
+                self.collect_expr(scopes, else_e, effs);
+            }
+            _ => {}
+        }
+    }
+
+    // ── Flow + traversal ───────────────────────────────────────────────
+
+    fn expr_label(&self, e: &Expr) -> String {
+        match e {
+            Expr::Ident(name) => name.clone(),
+            Expr::Path(segs) => segs.join("::"),
+            Expr::Closure { .. } => "closure".to_string(),
+            Expr::Field { field, .. } => format!(".{}", field),
+            _ => self
+                .expr_ty(e)
+                .unwrap_or_else(|| "handle".to_string()),
+        }
+    }
+
+    /// Row check for a value flowing into `slot`.
+    fn flow_check(&mut self, e: &Expr, slot: &Slot, line: usize, col: usize) {
+        match slot {
+            Slot::Inferred | Slot::Ignore => {}
+            Slot::Known(slot_ty) => {
+                // A slot mentioning the caller's own type parameter is
+                // generic: instantiation decides the concrete row.
+                let slot_base = base_type_name(slot_ty);
+                if self.type_params.contains(&slot_base)
+                    && parse_fn_type(slot_ty).is_none()
+                {
+                    self.flow_check(e, &Slot::Generic(HashSet::new()), line, col);
+                    return;
+                }
+                if let Some(actual_ty) = self.expr_ty(e) {
+                    let missing = uncovered_effects(&actual_ty, slot_ty);
+                    if !missing.is_empty() {
+                        let label = self.expr_label(e);
+                        self.require_flow(&label, slot_ty, &missing, line, col);
+                    }
+                } else if let Some(row) = self.handle_effs_in(&self.scopes.clone(), e) {
+                    if let Some((slot_row, _, _)) = parse_fn_type(slot_ty) {
+                        let missing: HashSet<String> =
+                            row.difference(&slot_row).cloned().collect();
+                        if !missing.is_empty() {
+                            let label = self.expr_label(e);
+                            self.require_flow(&label, slot_ty, &missing, line, col);
+                        }
+                    }
+                }
+            }
+            Slot::Unknown => {
+                self.flow_check(e, &Slot::Generic(HashSet::new()), line, col);
+            }
+            Slot::Generic(callee_effects) => {
+                let mut needed = HashSet::new();
+                if let Some(ty) = self.expr_ty(e) {
+                    needed.extend(covariant_rows(&ty));
+                }
+                if let Some(row) = self.handle_effs_in(&self.scopes.clone(), e) {
+                    needed.extend(row);
+                }
+                let allowed: HashSet<String> =
+                    self.declared.union(callee_effects).cloned().collect();
+                let missing: HashSet<String> =
+                    needed.difference(&allowed).cloned().collect();
+                if !missing.is_empty() {
+                    // Report as a missing declaration on the caller: it
+                    // must declare the effects to pass this handle
+                    // through a generic/unknown slot.
+                    let label = self.expr_label(e);
+                    for eff in KNOWN_EFFECTS {
+                        if missing.contains(*eff)
+                            && self
+                                .seen
+                                .insert((format!("generic:{}", label), eff.to_string()))
+                        {
+                            self.diags.push(Diag {
+                                code: "E0701",
+                                line,
+                                col,
+                                msg: format!(
+                                    "fn '{}' needs @{} to pass @{} handle '{}' through a generic or unknown slot",
+                                    self.caller, eff, eff, label
+                                ),
+                                fix: format!(
+                                    "add @{} to fn {} or give the slot an @{} fn(..) -> .. type",
+                                    eff, self.caller, eff
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Slot for a call argument given the callee's declared param type.
+    fn arg_slot(&self, param_ty: &str, callee: Option<&Sig>) -> Slot {
+        let t = param_ty.trim();
+        if t.is_empty() || t == "void" {
+            return Slot::Unknown;
+        }
+        if let Some(sig) = callee {
+            if !sig.type_params.is_empty()
+                && parse_fn_type(t).is_none()
+                && sig
+                    .type_params
+                    .iter()
+                    .any(|tp| type_mentions(t, tp))
+            {
+                return Slot::Generic(sig.effects.clone());
+            }
+        }
+        Slot::Known(t.to_string())
+    }
+
+    fn expr(&mut self, e: &Expr) {
+        self.expr_slot(e, &Slot::Inferred, 1, 1);
+    }
+
+    fn expr_slot(&mut self, e: &Expr, slot: &Slot, line: usize, col: usize) {
+        // Constructor/branch shapes are checked elementwise by the
+        // child visits below; everything else is checked as a value.
+        let elementwise = matches!(
+            e,
+            Expr::IfExpr { .. }
+                | Expr::Match { .. }
+                | Expr::TupleLit(_)
+                | Expr::ArrayLit(_)
+                | Expr::StructLit { .. }
+        );
+        if !elementwise {
+            self.flow_check(e, slot, line, col);
+        }
+        match e {
+            Expr::Call {
+                callee,
+                args,
+                line: cl,
+                col: cc,
+            } => {
+                let (cl, cc) = (*cl, *cc);
+                let arg_slots = self.call_arg_slots(callee, args, slot, cl, cc);
+                if !matches!(&**callee, Expr::Ident(_) | Expr::Path(_)) {
+                    self.expr_slot(callee, &Slot::Inferred, cl, cc);
+                }
+                for (a, s) in args.iter().zip(arg_slots.iter()) {
+                    self.expr_slot(a, s, cl, cc);
+                }
+            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                let arg_slots = self.method_arg_slots(receiver, method, args);
                 self.expr(receiver);
-                for a in args {
-                    self.expr(a);
+                for (a, s) in args.iter().zip(arg_slots.iter()) {
+                    self.expr_slot(a, s, 1, 1);
                 }
             }
-            Expr::Launch { cfg_args, args, line, col, .. } => {
+            Expr::Launch {
+                cfg_args,
+                args,
+                line: ll,
+                col: lc,
+                ..
+            } => {
                 let needed: HashSet<String> = ["unsafe".to_string()].into_iter().collect();
-                self.require("launch", &needed, *line, *col);
+                self.require("launch", &needed, *ll, *lc);
                 for a in cfg_args.iter().chain(args.iter()) {
                     self.expr(a);
                 }
             }
-            Expr::Unary { operand, .. } | Expr::Try(operand) => self.expr(operand),
-            Expr::Cast { expr, .. } => self.expr(expr),
+            Expr::Unary { op, operand } => {
+                let inner_slot = match (op.as_str(), slot) {
+                    ("&" | "&mut", Slot::Known(t)) => {
+                        Slot::Known(strip_ty_prefix(t).to_string())
+                    }
+                    _ => Slot::Inferred,
+                };
+                self.expr_slot(operand, &inner_slot, line, col);
+            }
+            Expr::Try(operand) => self.expr(operand),
+            Expr::Cast { expr, ty } => {
+                self.expr_slot(expr, &Slot::Known(ty.clone()), line, col);
+            }
             Expr::Binary { left, right, .. } => {
                 self.expr(left);
                 self.expr(right);
@@ -2987,50 +4454,481 @@ impl<'a> EffectChecker<'a> {
                 self.expr(object);
                 self.expr(index);
             }
-            Expr::StructLit { fields, .. } => {
-                for (_, v) in fields {
-                    self.expr(v);
+            Expr::StructLit { name, fields } => {
+                // Field slots: declared field types, with generic
+                // substitution from the destination slot and from
+                // inference over the literal's own values.
+                let mut env: HashMap<String, String> = HashMap::new();
+                if let Slot::Known(slot_ty) = slot {
+                    if let (Some(sd), Some((base, gargs))) =
+                        (self.struct_defs.get(name), generic_parts(slot_ty))
+                    {
+                        if base == *name {
+                            for (gp, arg) in sd.type_params.iter().zip(gargs.iter()) {
+                                env.insert(gp.name.clone(), arg.clone());
+                            }
+                        }
+                    }
+                }
+                if let Some(sd) = self.struct_defs.get(name).copied() {
+                    if !sd.type_params.is_empty() {
+                        let tparams: HashSet<String> =
+                            sd.type_params.iter().map(|g| g.name.clone()).collect();
+                        for (fnm, fty) in &sd.fields {
+                            if let Some((_, val)) = fields.iter().find(|(n, _)| n == fnm) {
+                                if let Some(vty) = self.expr_ty(val) {
+                                    unify_type(fty, &vty, &mut env, &tparams);
+                                }
+                            }
+                        }
+                    }
+                    for (fnm, val) in fields {
+                        let fslot = match sd.fields.iter().find(|(n, _)| n == fnm) {
+                            Some((_, fty)) => {
+                                let substituted = subst_type(fty, &env);
+                                if sd
+                                    .type_params
+                                    .iter()
+                                    .any(|g| type_mentions(&substituted, &g.name))
+                                    && parse_fn_type(&substituted).is_none()
+                                {
+                                    Slot::Generic(HashSet::new())
+                                } else {
+                                    Slot::Known(substituted)
+                                }
+                            }
+                            None => Slot::Inferred,
+                        };
+                        self.expr_slot(val, &fslot, line, col);
+                    }
+                } else {
+                    for (_, val) in fields {
+                        self.expr(val);
+                    }
+                }
+                // Whole-value flow into a generic/unknown slot still
+                // applies (the struct may carry handles).
+                if matches!(slot, Slot::Generic(_) | Slot::Unknown) {
+                    self.flow_check(e, slot, line, col);
                 }
             }
-            Expr::ArrayLit(es) | Expr::TupleLit(es) => {
-                for x in es {
-                    self.expr(x);
+            Expr::ArrayLit(elems) => {
+                let elem_slot = match slot {
+                    Slot::Known(t) => match generic_parts(t) {
+                        Some((base, args)) if base == "Vec" && args.len() == 1 => {
+                            Slot::Known(args[0].clone())
+                        }
+                        _ => Slot::Inferred,
+                    },
+                    _ => Slot::Inferred,
+                };
+                for el in elems {
+                    self.expr_slot(el, &elem_slot, line, col);
+                }
+                if matches!(slot, Slot::Generic(_) | Slot::Unknown) {
+                    self.flow_check(e, slot, line, col);
+                }
+            }
+            Expr::TupleLit(elems) => {
+                let parts = match slot {
+                    Slot::Known(t) => tuple_parts(t),
+                    _ => None,
+                };
+                for (i, el) in elems.iter().enumerate() {
+                    let s = match parts.as_ref().and_then(|p| p.get(i)) {
+                        Some(t) => Slot::Known(t.clone()),
+                        None => Slot::Inferred,
+                    };
+                    self.expr_slot(el, &s, line, col);
+                }
+                if matches!(slot, Slot::Generic(_) | Slot::Unknown) {
+                    self.flow_check(e, slot, line, col);
                 }
             }
             Expr::IfExpr { cond, then_e, else_e } => {
                 self.expr(cond);
-                self.expr(then_e);
-                self.expr(else_e);
+                self.expr_slot(then_e, slot, line, col);
+                self.expr_slot(else_e, slot, line, col);
             }
-            Expr::Match { scrutinee, arm_patterns, arm_bodies, .. } => {
+            Expr::Match {
+                scrutinee,
+                arm_patterns,
+                arm_bodies,
+                ..
+            } => {
                 self.expr(scrutinee);
+                let sty = self.expr_ty(scrutinee);
                 for (i, body) in arm_bodies.iter().enumerate() {
                     self.push_scope();
                     if let Some(pat) = arm_patterns.get(i) {
-                        for b in &pat.bindings {
-                            self.define_local(b, LocalKind::Unknown);
+                        for (name, ty) in self.pattern_bindings(sty.as_deref(), pat) {
+                            self.define_local(&name, LocalInfo::from_ty(ty));
                         }
                     }
-                    self.stmts(body);
+                    self.stmts_ctx(body, slot);
                     self.pop_scope();
                 }
             }
-            Expr::Closure { params, param_types, body, .. } => {
+            Expr::Closure {
+                params,
+                param_types,
+                return_type,
+                body,
+                ..
+            } => {
+                // The body is checked against the row of the slot the
+                // closure flows into, or the enclosing fn's declared
+                // set when there is no row slot.
+                let slot_fn = match slot {
+                    Slot::Known(t) => parse_fn_type(t),
+                    _ => None,
+                };
+                let saved_declared = self.declared.clone();
+                let saved_ret = self.return_type.clone();
+                if let Some((row, _, _)) = &slot_fn {
+                    self.declared = row.clone();
+                }
+                let ret_slot = match return_type {
+                    Some(r) if !r.trim().is_empty() => {
+                        self.return_type = r.clone();
+                        Slot::Known(r.clone())
+                    }
+                    _ => match &slot_fn {
+                        Some((_, _, ret)) => {
+                            self.return_type = ret.clone();
+                            Slot::Known(ret.clone())
+                        }
+                        None => Slot::Inferred,
+                    },
+                };
                 self.push_scope();
-                for p in params {
+                for (i, p) in params.iter().enumerate() {
                     let ty = param_types
                         .iter()
                         .find(|(n, _)| n == p)
-                        .map(|(_, t)| t.as_str())
-                        .unwrap_or("");
-                    self.define_local(p, kind_of_type(ty));
+                        .map(|(_, t)| t.clone())
+                        .filter(|t| !t.trim().is_empty())
+                        .or_else(|| {
+                            slot_fn
+                                .as_ref()
+                                .and_then(|(_, ps, _)| ps.get(i).cloned())
+                        });
+                    self.define_local(p, LocalInfo::from_ty(ty));
                 }
-                self.stmts(body);
+                self.stmts_ctx(body, &ret_slot);
                 self.pop_scope();
+                self.declared = saved_declared;
+                self.return_type = saved_ret;
             }
             Expr::FString(raw) => self.fstring(raw),
             _ => {}
         }
+    }
+
+    /// Require the callee's effects and compute argument slots for a call.
+    fn call_arg_slots(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        slot: &Slot,
+        line: usize,
+        col: usize,
+    ) -> Vec<Slot> {
+        match callee {
+            Expr::Ident(name) => {
+                if let Some(info) = self.lookup_local(name) {
+                    if let LocalKind::Fn(row) = &info.kind {
+                        let row = row.clone();
+                        self.require(name, &row, line, col);
+                        let params = info
+                            .ty
+                            .as_deref()
+                            .and_then(parse_fn_type)
+                            .map(|(_, ps, _)| ps)
+                            .unwrap_or_default();
+                        return args
+                            .iter()
+                            .enumerate()
+                            .map(|(i, _)| match params.get(i) {
+                                Some(t) => self.arg_slot(t, None),
+                                None => Slot::Unknown,
+                            })
+                            .collect();
+                    }
+                }
+                // Constructors: element slot from the destination type.
+                match name.as_str() {
+                    "Some" | "Ok" | "Err" if args.len() == 1 => {
+                        let elem = match slot {
+                            Slot::Known(t) => match generic_parts(t) {
+                                Some((base, gargs))
+                                    if (base == "Option" && *name == "Some"
+                                        && gargs.len() == 1) =>
+                                {
+                                    Some(gargs[0].clone())
+                                }
+                                Some((base, gargs))
+                                    if base == "Result" && gargs.len() == 2 =>
+                                {
+                                    Some(
+                                        gargs[if *name == "Ok" { 0 } else { 1 }].clone(),
+                                    )
+                                }
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        return vec![match elem {
+                            Some(t) => Slot::Known(t),
+                            None => Slot::Inferred,
+                        }];
+                    }
+                    _ => {}
+                }
+                if let Some(eff) = builtin_effect(name) {
+                    let needed: HashSet<String> = [eff.to_string()].into_iter().collect();
+                    self.require(name, &needed, line, col);
+                    return args.iter().map(|_| Slot::Ignore).collect();
+                }
+                if let Some(sig) = self.fns.get(name).cloned() {
+                    self.require(name, &sig.effects.clone(), line, col);
+                    let params = sig.value_params();
+                    return args
+                        .iter()
+                        .enumerate()
+                        .map(|(i, _)| match params.get(i) {
+                            Some((_, t)) => self.arg_slot(t, Some(&sig)),
+                            None => Slot::Unknown,
+                        })
+                        .collect();
+                }
+                if let Some((_, payloads)) = self.variant_payloads(name) {
+                    return args
+                        .iter()
+                        .enumerate()
+                        .map(|(i, _)| match payloads.get(i) {
+                            Some(t) => Slot::Known(t.clone()),
+                            None => Slot::Inferred,
+                        })
+                        .collect();
+                }
+                // Combinator builtins execute their handle argument;
+                // other builtins neither call nor store handles.
+                args.iter()
+                    .enumerate()
+                    .map(|(i, _)| {
+                        if matches!(
+                            (name.as_str(), i),
+                            ("vec_map", 1) | ("vec_filter", 1) | ("vec_fold", 2)
+                        ) {
+                            Slot::Unknown
+                        } else {
+                            Slot::Ignore
+                        }
+                    })
+                    .collect()
+            }
+            Expr::Path(segs) => {
+                let full = segs.join("::");
+                let last = segs.last().cloned().unwrap_or_default();
+                if segs.len() == 2
+                    && matches!(
+                        (segs[0].as_str(), segs[1].as_str()),
+                        ("Option", "Some") | ("Result", "Ok") | ("Result", "Err")
+                    )
+                {
+                    return args.iter().map(|_| Slot::Inferred).collect();
+                }
+                if segs.len() == 2 {
+                    if let Some(ed) = self.enum_defs.get(&segs[0]).copied() {
+                        if let Some(v) = ed.variants.iter().find(|v| v.name == segs[1]) {
+                            let mut env = HashMap::new();
+                            if let Slot::Known(t) = slot {
+                                if let Some((base, gargs)) = generic_parts(t) {
+                                    if base == segs[0] {
+                                        for (gp, arg) in
+                                            ed.type_params.iter().zip(gargs.iter())
+                                        {
+                                            env.insert(gp.name.clone(), arg.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            return args
+                                .iter()
+                                .enumerate()
+                                .map(|(i, _)| match v.payload_types.get(i) {
+                                    Some(t) => Slot::Known(subst_type(t, &env)),
+                                    None => Slot::Inferred,
+                                })
+                                .collect();
+                        }
+                    }
+                }
+                if let Some(sigs) = self.qualified_methods.get(&full).cloned() {
+                    let mut union = HashSet::new();
+                    for sig in &sigs {
+                        union.extend(sig.effects.iter().cloned());
+                    }
+                    self.require(&full, &union, line, col);
+                    return self.candidate_arg_slots(&sigs, args.len());
+                }
+                if let Some(eff) = builtin_effect(&last) {
+                    let needed: HashSet<String> = [eff.to_string()].into_iter().collect();
+                    self.require(&full, &needed, line, col);
+                    return args.iter().map(|_| Slot::Ignore).collect();
+                }
+                if let Some(sig) = self.fns.get(&last).cloned() {
+                    self.require(&full, &sig.effects.clone(), line, col);
+                    let params = sig.value_params();
+                    return args
+                        .iter()
+                        .enumerate()
+                        .map(|(i, _)| match params.get(i) {
+                            Some((_, t)) => self.arg_slot(t, Some(&sig)),
+                            None => Slot::Unknown,
+                        })
+                        .collect();
+                }
+                args.iter().map(|_| Slot::Unknown).collect()
+            }
+            other => {
+                if let Some(row) = self.handle_effs_in(&self.scopes.clone(), other) {
+                    let label = self.expr_label(other);
+                    self.require(&label, &row, line, col);
+                }
+                let params = self
+                    .expr_ty(other)
+                    .as_deref()
+                    .and_then(parse_fn_type)
+                    .map(|(_, ps, _)| ps)
+                    .unwrap_or_default();
+                args.iter()
+                    .enumerate()
+                    .map(|(i, _)| match params.get(i) {
+                        Some(t) => self.arg_slot(t, None),
+                        None => Slot::Unknown,
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// Argument slots from method candidates: a param type is used only
+    /// when all candidates agree on its row-relevant shape; otherwise
+    /// the slot row is the intersection of candidate rows (the value
+    /// must fit every possible dispatch target).
+    fn candidate_arg_slots(&self, sigs: &[Sig], nargs: usize) -> Vec<Slot> {
+        (0..nargs)
+            .map(|i| {
+                let tys: Vec<Option<String>> = sigs
+                    .iter()
+                    .map(|s| {
+                        s.value_params()
+                            .get(i)
+                            .map(|(_, t)| t.clone())
+                            .filter(|t| !t.trim().is_empty())
+                    })
+                    .collect();
+                if tys.iter().any(|t| t.is_none()) {
+                    return Slot::Unknown;
+                }
+                let tys: Vec<String> = tys.into_iter().map(|t| t.unwrap()).collect();
+                if tys.iter().all(|t| *t == tys[0]) {
+                    let sig = sigs.first();
+                    return self.arg_slot(&tys[0], sig);
+                }
+                // Differing param types: if all are fn types, the
+                // strictest (intersection) row governs.
+                let rows: Vec<Option<HashSet<String>>> =
+                    tys.iter().map(|t| fn_type_effects(t)).collect();
+                if rows.iter().all(|r| r.is_some()) {
+                    let mut inter: Option<HashSet<String>> = None;
+                    for r in rows.into_iter().map(|r| r.unwrap()) {
+                        inter = Some(match inter {
+                            None => r,
+                            Some(prev) => prev.intersection(&r).cloned().collect(),
+                        });
+                    }
+                    let row = inter.unwrap_or_default();
+                    return Slot::Known(format!("{}fn() -> void", row_prefix(&row)));
+                }
+                Slot::Unknown
+            })
+            .collect()
+    }
+
+    fn method_arg_slots(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        args: &[Expr],
+    ) -> Vec<Slot> {
+        let rty = self.expr_ty(receiver);
+        // Field-call through a handle field.
+        if let Some(rty) = &rty {
+            if let Some(fty) = self.struct_field_ty(rty, method) {
+                if let Some((row, params, _)) = parse_fn_type(&fty) {
+                    self.require(&format!(".{}", method), &row, 1, 1);
+                    return args
+                        .iter()
+                        .enumerate()
+                        .map(|(i, _)| match params.get(i) {
+                            Some(t) => self.arg_slot(t, None),
+                            None => Slot::Unknown,
+                        })
+                        .collect();
+                }
+            }
+        }
+        let union = self.method_effects_union(rty.as_deref(), method);
+        if !union.is_empty() {
+            self.require(&format!(".{}", method), &union, 1, 1);
+        }
+        // Container/combinator methods with known slot semantics.
+        if let Some(rty) = &rty {
+            if let Some((base, gargs)) = generic_parts(rty) {
+                if base == "Vec" && gargs.len() == 1 {
+                    let elem = Slot::Known(gargs[0].clone());
+                    return match method {
+                        "push" | "contains" => vec![elem],
+                        "set" => vec![Slot::Ignore, elem],
+                        "map" | "filter" => vec![Slot::Unknown],
+                        "fold" => vec![Slot::Inferred, Slot::Unknown],
+                        _ => args.iter().map(|_| Slot::Ignore).collect(),
+                    };
+                }
+                if base == "HashMap" && gargs.len() == 2 {
+                    return match method {
+                        "insert" | "set" => {
+                            vec![Slot::Known(gargs[0].clone()), Slot::Known(gargs[1].clone())]
+                        }
+                        _ => args.iter().map(|_| Slot::Ignore).collect(),
+                    };
+                }
+            }
+            match base_type_name(rty).as_str() {
+                "VecI64" | "VecF64" | "VecStr" | "MapI64" | "String" | "str" => {
+                    return match method {
+                        "map" | "filter" => vec![Slot::Unknown],
+                        "fold" => vec![Slot::Inferred, Slot::Unknown],
+                        _ => args.iter().map(|_| Slot::Ignore).collect(),
+                    };
+                }
+                _ => {}
+            }
+        }
+        if matches!(method, "map" | "filter") && args.len() == 1 {
+            return vec![Slot::Unknown];
+        }
+        if method == "fold" && args.len() == 2 {
+            return vec![Slot::Inferred, Slot::Unknown];
+        }
+        let sigs = self.method_candidates(rty.as_deref(), method);
+        if !sigs.is_empty() {
+            return self.candidate_arg_slots(&sigs, args.len());
+        }
+        args.iter().map(|_| Slot::Unknown).collect()
     }
 
     /// F-string interpolations are raw text in the AST. Re-parse each
@@ -3066,10 +4964,16 @@ impl<'a> EffectChecker<'a> {
                 }
                 None => {
                     for name in fstring_call_names(inner) {
-                        self.check_call_name(&name, 1, 1);
-                        if let Some(effs) = self.method_effects.get(&name) {
-                            let effs = effs.clone();
-                            self.require(&format!(".{}", name), &effs, 1, 1);
+                        if let Some(eff) = builtin_effect(&name) {
+                            let needed: HashSet<String> =
+                                [eff.to_string()].into_iter().collect();
+                            self.require(&name, &needed, 1, 1);
+                        } else if let Some(sig) = self.fns.get(&name).cloned() {
+                            self.require(&name, &sig.effects.clone(), 1, 1);
+                        }
+                        let union = self.method_effects_union(None, &name);
+                        if !union.is_empty() {
+                            self.require(&format!(".{}", name), &union, 1, 1);
                         }
                     }
                 }
@@ -3079,101 +4983,135 @@ impl<'a> EffectChecker<'a> {
 
     fn scoped_stmts(&mut self, stmts: &[Stmt]) {
         self.push_scope();
-        self.stmts(stmts);
+        self.stmts_ctx(stmts, &Slot::Inferred);
         self.pop_scope();
     }
 
-    fn stmts(&mut self, stmts: &[Stmt]) {
-        for s in stmts {
+    /// `tail_slot` is where a trailing expression statement's value
+    /// flows (fn/closure return, match arm value); `Inferred` elsewhere.
+    fn stmts_ctx(&mut self, stmts: &[Stmt], tail_slot: &Slot) {
+        let len = stmts.len();
+        for (idx, s) in stmts.iter().enumerate() {
+            let is_tail = idx + 1 == len;
             match s {
-                Stmt::Let { name, ty, value, .. } => {
-                    self.expr(value);
+                Stmt::Let {
+                    name,
+                    ty,
+                    value,
+                    line,
+                    col,
+                    ..
+                } => {
+                    let slot = match ty {
+                        Some(t) if !t.trim().is_empty() => Slot::Known(t.clone()),
+                        _ => Slot::Inferred,
+                    };
+                    self.expr_slot(value, &slot, *line, *col);
                     if name.starts_with('(') && name.ends_with(')') {
-                        // Tuple destructuring: kind per element when
-                        // the value is a tuple literal or annotated.
                         let names: Vec<&str> = name[1..name.len() - 1]
                             .split(',')
                             .map(|n| n.trim())
                             .filter(|n| !n.is_empty())
                             .collect();
-                        let elem_kinds: Vec<LocalKind> = match value {
-                            Expr::TupleLit(elems) if elems.len() == names.len() => {
-                                elems.iter().map(|e| self.expr_kind(e)).collect()
-                            }
-                            _ => match ty {
-                                Some(t)
-                                    if t.trim().starts_with('(')
-                                        && t.trim().ends_with(')') =>
-                                {
-                                    let parts =
-                                        split_simple_args(&t.trim()[1..t.trim().len() - 1]);
-                                    if parts.len() == names.len() {
-                                        parts.iter().map(|t| kind_of_type(t)).collect()
-                                    } else {
-                                        vec![LocalKind::Unknown; names.len()]
-                                    }
-                                }
-                                _ => vec![LocalKind::Unknown; names.len()],
-                            },
-                        };
-                        for (n, kind) in names.into_iter().zip(elem_kinds) {
-                            self.define_local(n, kind);
+                        let vty = ty
+                            .clone()
+                            .filter(|t| !t.trim().is_empty())
+                            .or_else(|| self.expr_ty(value));
+                        let parts = vty.as_deref().and_then(tuple_parts);
+                        for (i, n) in names.into_iter().enumerate() {
+                            let t = parts.as_ref().and_then(|p| p.get(i).cloned());
+                            self.define_local(n, LocalInfo::from_ty(t));
                         }
                     } else {
-                        let kind = match ty {
-                            Some(t) if !t.trim().is_empty() => {
-                                if is_fn_type(t) {
-                                    // Keep known aliased effects:
-                                    // `let g: fn(..) -> .. = load;`
-                                    match self.expr_kind(value) {
-                                        LocalKind::Fn(effs) => LocalKind::Fn(effs),
-                                        _ => LocalKind::Fn(HashSet::new()),
-                                    }
-                                } else {
-                                    LocalKind::NonFn
-                                }
-                            }
-                            _ => self.expr_kind(value),
-                        };
-                        self.define_local(name, kind);
+                        let t = ty
+                            .clone()
+                            .filter(|t| !t.trim().is_empty())
+                            .or_else(|| self.expr_ty(value));
+                        self.define_local(name, LocalInfo::from_ty(t));
                     }
                 }
-                Stmt::Assign { target, target_expr, op, value, .. } => {
-                    self.expr(target_expr);
-                    self.expr(value);
-                    if matches!(target_expr, Expr::Ident(n) if n == target) {
-                        let kind = if op == "=" {
-                            match self.expr_kind(value) {
-                                // Assignment cannot change a binding's
-                                // type; keep a known kind over Unknown.
-                                LocalKind::Unknown => self
-                                    .lookup_local(target)
-                                    .unwrap_or(LocalKind::Unknown),
-                                kind => kind,
+                Stmt::Assign {
+                    target,
+                    target_expr,
+                    op,
+                    value,
+                    line,
+                    col,
+                } => {
+                    let slot = if op != "=" {
+                        Slot::Ignore
+                    } else {
+                        match target_expr {
+                            Expr::Ident(n) if n == target => {
+                                match self.lookup_local(target).and_then(|i| i.ty) {
+                                    Some(t) => Slot::Known(t),
+                                    None => Slot::Inferred,
+                                }
                             }
+                            Expr::Field { object, field } => {
+                                match self
+                                    .expr_ty(object)
+                                    .and_then(|t| self.struct_field_ty(&t, field))
+                                {
+                                    Some(t) => Slot::Known(t),
+                                    None => Slot::Unknown,
+                                }
+                            }
+                            Expr::Index { object, .. } => {
+                                match self.expr_ty(object).and_then(|t| {
+                                    generic_parts(&t).and_then(|(base, args)| {
+                                        if base == "Vec" && args.len() == 1 {
+                                            Some(args[0].clone())
+                                        } else if base == "HashMap" && args.len() == 2 {
+                                            Some(args[1].clone())
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                }) {
+                                    Some(t) => Slot::Known(t),
+                                    None => Slot::Unknown,
+                                }
+                            }
+                            _ => Slot::Unknown,
+                        }
+                    };
+                    self.expr(target_expr);
+                    self.expr_slot(value, &slot, *line, *col);
+                    if matches!(target_expr, Expr::Ident(n) if n == target) {
+                        let info = if op != "=" {
+                            LocalInfo::from_ty(Some("i64".to_string()))
+                        } else if matches!(slot, Slot::Known(_)) {
+                            // Binding type is unchanged by assignment.
+                            self.lookup_local(target)
+                                .unwrap_or_else(LocalInfo::unknown)
                         } else {
-                            LocalKind::NonFn
+                            LocalInfo::from_ty(self.expr_ty(value))
                         };
-                        // Update the scope that defined the binding.
                         let mut updated = false;
                         for scope in self.scopes.iter_mut().rev() {
                             if scope.contains_key(target) {
-                                scope.insert(target.clone(), kind.clone());
+                                scope.insert(target.clone(), info.clone());
                                 updated = true;
                                 break;
                             }
                         }
                         if !updated {
-                            self.define_local(target, kind);
+                            self.define_local(target, info);
                         }
                     }
                 }
-                Stmt::Return { value, .. } => {
+                Stmt::Return { value, line, col } => {
                     if let Some(v) = value {
-                        self.expr(v);
+                        let slot = Slot::Known(self.return_type.clone());
+                        self.expr_slot(v, &slot, *line, *col);
                     }
                 }
-                Stmt::If { cond, then_body, else_body } => {
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
                     self.expr(cond);
                     self.scoped_stmts(then_body);
                     self.scoped_stmts(else_body);
@@ -3182,28 +5120,116 @@ impl<'a> EffectChecker<'a> {
                     self.expr(cond);
                     self.scoped_stmts(body);
                 }
-                Stmt::For { start, end, body, var, .. } => {
+                Stmt::For {
+                    start,
+                    end,
+                    body,
+                    var,
+                    ..
+                } => {
                     self.expr(start);
                     self.expr(end);
                     self.push_scope();
-                    self.define_local(var, LocalKind::NonFn);
-                    self.stmts(body);
+                    self.define_local(
+                        var,
+                        LocalInfo::from_ty(Some("i64".to_string())),
+                    );
+                    self.stmts_ctx(body, &Slot::Inferred);
                     self.pop_scope();
                 }
-                Stmt::ForEach { vars, iter, body, .. } => {
+                Stmt::ForEach {
+                    vars, iter, body, ..
+                } => {
                     self.expr(iter);
+                    let ity = self.expr_ty(iter);
                     self.push_scope();
-                    for v in vars {
-                        self.define_local(v, LocalKind::Unknown);
+                    for (i, v) in vars.iter().enumerate() {
+                        let t = iter_elem_ty(ity.as_deref(), i, vars.len());
+                        self.define_local(v, LocalInfo::from_ty(t));
                     }
-                    self.stmts(body);
+                    self.stmts_ctx(body, &Slot::Inferred);
                     self.pop_scope();
                 }
                 Stmt::Loop { body } | Stmt::Spawn { body } => self.scoped_stmts(body),
-                Stmt::Expr(e) => self.expr(e),
+                Stmt::Expr(e) => {
+                    if is_tail {
+                        self.expr_slot(e, tail_slot, 1, 1);
+                    } else {
+                        self.expr(e);
+                    }
+                }
                 Stmt::Break | Stmt::Continue => {}
             }
         }
+    }
+}
+
+fn type_mentions(ty: &str, name: &str) -> bool {
+    ty.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|w| w == name)
+}
+
+fn tail_expr(stmts: &[Stmt]) -> Option<&Expr> {
+    match stmts.last() {
+        Some(Stmt::Expr(e)) => Some(e),
+        Some(Stmt::Return { value: Some(e), .. }) => Some(e),
+        _ => None,
+    }
+}
+
+fn collect_return_tys(
+    ck: &EffectChecker,
+    scopes: &Scopes,
+    stmts: &[Stmt],
+    result: &mut Option<String>,
+) {
+    for s in stmts {
+        match s {
+            Stmt::Return { value: Some(v), .. } => {
+                if let Some(t) = ck.expr_ty_in(scopes, v) {
+                    *result = Some(match result.take() {
+                        None => t,
+                        Some(prev) => merge_types(&prev, &t),
+                    });
+                }
+            }
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_return_tys(ck, scopes, then_body, result);
+                collect_return_tys(ck, scopes, else_body, result);
+            }
+            Stmt::While { body, .. }
+            | Stmt::Loop { body }
+            | Stmt::For { body, .. }
+            | Stmt::ForEach { body, .. } => {
+                collect_return_tys(ck, scopes, body, result);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn iter_elem_ty(iter_ty: Option<&str>, idx: usize, nvars: usize) -> Option<String> {
+    let ty = iter_ty?;
+    let inner = strip_ty_prefix(ty);
+    if let Some((base, args)) = generic_parts(inner) {
+        if base == "Vec" && args.len() == 1 {
+            return Some(args[0].clone());
+        }
+        if base == "HashMap" && args.len() == 2 {
+            return Some(args[idx.min(1)].clone());
+        }
+    }
+    match (base_type_name(inner).as_str(), nvars) {
+        ("VecI64", _) => Some("i64".to_string()),
+        ("VecF64", _) => Some("f64".to_string()),
+        ("VecStr", _) => Some("str".to_string()),
+        ("MapI64", 2) => Some(if idx == 0 { "str" } else { "i64" }.to_string()),
+        ("str" | "String", _) => Some("str".to_string()),
+        _ => None,
     }
 }
 
@@ -3286,21 +5312,22 @@ fn fstring_call_names(raw: &str) -> Vec<String> {
     out
 }
 
-/// Transitive capability check (E0701). Runs inside
-/// `check_symbols_and_arity` so CLI, LSP, and MCP all surface it.
+/// Transitive capability check (E0701), including effect rows through
+/// function values. Runs inside `check_symbols_and_arity` so CLI, LSP,
+/// and MCP all surface it.
 pub fn check_effects(prog: &ProgramSummary) -> Vec<Diag> {
-    let mut fn_effects: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut fn_returns: HashMap<String, String> = HashMap::new();
+    let mut fns: HashMap<String, Sig> = HashMap::new();
     for f in &prog.functions {
-        fn_effects.insert(f.name.clone(), f.effects.iter().cloned().collect());
-        fn_returns.insert(f.name.clone(), f.return_type.clone());
+        fns.insert(
+            f.name.clone(),
+            Sig::of(f, f.effects.iter().cloned().collect()),
+        );
         if f.is_diff {
             // Generated derivative fns inherit the source fn's effects.
-            fn_effects.insert(
+            fns.insert(
                 format!("{}_grad", f.name),
-                f.effects.iter().cloned().collect(),
+                Sig::of(f, f.effects.iter().cloned().collect()),
             );
-            fn_returns.insert(format!("{}_grad", f.name), f.return_type.clone());
         }
     }
     for ef in &prog.extern_fns {
@@ -3310,43 +5337,18 @@ pub fn check_effects(prog: &ProgramSummary) -> Vec<Diag> {
         } else {
             ef.effects.iter().cloned().collect()
         };
-        fn_effects.insert(ef.name.clone(), effs);
-        fn_returns.insert(ef.name.clone(), ef.return_type.clone());
+        fns.insert(ef.name.clone(), Sig::of(ef, effs));
     }
-    let mut method_effects: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut qualified_method_effects: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut method_returns: HashMap<String, Option<String>> = HashMap::new();
-    let mut qualified_method_returns: HashMap<String, String> = HashMap::new();
+    let mut methods: HashMap<String, Vec<Sig>> = HashMap::new();
+    let mut qualified_methods: HashMap<String, Vec<Sig>> = HashMap::new();
     let mut register_method = |prefixes: &[&str], m: &FnDecl| {
-        method_effects
-            .entry(m.name.clone())
-            .or_default()
-            .extend(m.effects.iter().cloned());
-        match method_returns.get(&m.name) {
-            None => {
-                method_returns.insert(m.name.clone(), Some(m.return_type.clone()));
-            }
-            Some(Some(prev)) if *prev != m.return_type => {
-                method_returns.insert(m.name.clone(), None);
-            }
-            _ => {}
-        }
+        let sig = Sig::of(m, m.effects.iter().cloned().collect());
+        methods.entry(m.name.clone()).or_default().push(sig.clone());
         for prefix in prefixes {
-            let qualified = format!("{}::{}", prefix, m.name);
-            qualified_method_effects
-                .entry(qualified.clone())
+            qualified_methods
+                .entry(format!("{}::{}", prefix, m.name))
                 .or_default()
-                .extend(m.effects.iter().cloned());
-            match qualified_method_returns.get(&qualified) {
-                None => {
-                    qualified_method_returns.insert(qualified, m.return_type.clone());
-                }
-                Some(prev) if *prev != m.return_type => {
-                    // Conflicting returns: kind_of_type("") is Unknown.
-                    qualified_method_returns.insert(qualified, String::new());
-                }
-                _ => {}
-            }
+                .push(sig.clone());
         }
     };
     for imp in &prog.impls {
@@ -3363,26 +5365,112 @@ pub fn check_effects(prog: &ProgramSummary) -> Vec<Diag> {
             register_method(&[tr.name.as_str()], m);
         }
     }
+    let struct_defs: HashMap<String, &StructDecl> =
+        prog.structs.iter().map(|s| (s.name.clone(), s)).collect();
+    let enum_defs: HashMap<String, &EnumDecl> =
+        prog.enums.iter().map(|e| (e.name.clone(), e)).collect();
+    let trait_defs: HashMap<String, &TraitDecl> =
+        prog.traits.iter().map(|t| (t.name.clone(), t)).collect();
+    let const_tys: HashMap<String, String> = prog
+        .consts
+        .iter()
+        .map(|c| (c.name.clone(), c.ty.clone()))
+        .collect();
 
     let mut diags = Vec::new();
-    let check_one = |f: &FnDecl, diags: &mut Vec<Diag>| {
-        let mut params: HashMap<String, LocalKind> = f
-            .param_types
-            .iter()
-            .map(|(n, t)| (n.clone(), kind_of_type(t)))
-            .collect();
-        for p in &f.params {
-            params.entry(p.clone()).or_insert(LocalKind::Unknown);
+
+    // Impl methods must fit the trait signature's rows: a handle
+    // returned through `dyn Trait` (or a generic bound) is typed by the
+    // trait, so an impl returning a more-effectful handle than the
+    // trait declares would launder its row. Parameter rows are
+    // contravariant: the impl must accept every handle the trait
+    // caller may pass.
+    for imp in &prog.impls {
+        let Some(tname) = &imp.trait_name else { continue };
+        let Some(tdecl) = trait_defs.get(tname) else {
+            continue;
+        };
+        for m in &imp.methods {
+            let Some(req) = tdecl.methods.iter().find(|r| r.name == m.name) else {
+                continue;
+            };
+            let mut missing = uncovered_effects(
+                &if m.return_type.trim().is_empty() {
+                    "void".to_string()
+                } else {
+                    m.return_type.clone()
+                },
+                &if req.return_type.trim().is_empty() {
+                    "void".to_string()
+                } else {
+                    req.return_type.clone()
+                },
+            );
+            for ((_, req_ty), (_, got_ty)) in req
+                .param_types
+                .iter()
+                .filter(|(n, _)| n != "self")
+                .zip(m.param_types.iter().filter(|(n, _)| n != "self"))
+            {
+                missing.extend(uncovered_effects(req_ty, got_ty));
+            }
+            for eff in KNOWN_EFFECTS {
+                if missing.contains(*eff) {
+                    diags.push(Diag {
+                        code: "E0701",
+                        line: m.line,
+                        col: m.col,
+                        msg: format!(
+                            "impl {} for {} method '{}' has an @{} effect row that does not fit trait {}",
+                            tname, imp.target, m.name, eff, tname
+                        ),
+                        fix: format!(
+                            "annotate trait {} method {} with an @{} fn(..) -> .. row or make the impl pure",
+                            tname, m.name, eff
+                        ),
+                    });
+                }
+            }
         }
+    }
+
+    let check_one = |f: &FnDecl, self_ty: Option<String>, diags: &mut Vec<Diag>| {
+        let mut params: HashMap<String, LocalInfo> = HashMap::new();
+        for (n, t) in &f.param_types {
+            let ty = if n == "self" {
+                self_ty.clone().or_else(|| {
+                    if t.trim().is_empty() {
+                        None
+                    } else {
+                        Some(t.clone())
+                    }
+                })
+            } else if t.trim().is_empty() {
+                None
+            } else {
+                Some(t.clone())
+            };
+            params.insert(n.clone(), LocalInfo::from_ty(ty));
+        }
+        for p in &f.params {
+            params.entry(p.clone()).or_insert_with(LocalInfo::unknown);
+        }
+        let return_type = if f.return_type.trim().is_empty() {
+            "void".to_string()
+        } else {
+            f.return_type.clone()
+        };
         let mut ck = EffectChecker {
-            fn_effects: &fn_effects,
-            method_effects: &method_effects,
-            qualified_method_effects: &qualified_method_effects,
-            fn_returns: &fn_returns,
-            method_returns: &method_returns,
-            qualified_method_returns: &qualified_method_returns,
+            fns: &fns,
+            methods: &methods,
+            qualified_methods: &qualified_methods,
+            struct_defs: &struct_defs,
+            enum_defs: &enum_defs,
+            const_tys: &const_tys,
             caller: f.name.clone(),
             declared: f.effects.iter().cloned().collect(),
+            return_type: return_type.clone(),
+            type_params: f.type_params.iter().map(|g| g.name.clone()).collect(),
             scopes: vec![params],
             seen: HashSet::new(),
             diags: Vec::new(),
@@ -3391,7 +5479,8 @@ pub fn check_effects(prog: &ProgramSummary) -> Vec<Diag> {
         for (cond, _, _) in f.pre_conds.iter().chain(f.post_conds.iter()) {
             ck.expr(cond);
         }
-        ck.stmts(&f.body);
+        let tail = Slot::Known(return_type);
+        ck.stmts_ctx(&f.body, &tail);
         // Anchor spanless diags (method/f-string calls) at the caller decl.
         for mut d in ck.diags {
             if d.line == 1 && d.col == 1 && f.line != 1 {
@@ -3402,40 +5491,46 @@ pub fn check_effects(prog: &ProgramSummary) -> Vec<Diag> {
         }
     };
     for f in &prog.functions {
-        check_one(f, &mut diags);
+        check_one(f, None, &mut diags);
     }
     for imp in &prog.impls {
         for m in &imp.methods {
-            check_one(m, &mut diags);
+            check_one(m, Some(imp.target.clone()), &mut diags);
         }
     }
     for tr in &prog.traits {
         for m in &tr.methods {
             if !m.body.is_empty() {
-                check_one(m, &mut diags);
+                check_one(m, Some(format!("dyn {}", tr.name)), &mut diags);
             }
         }
     }
     for c in &prog.consts {
+        // Const initializers are pure; a handle const's row must fit
+        // its declared type.
         let mut ck = EffectChecker {
-            fn_effects: &fn_effects,
-            method_effects: &method_effects,
-            qualified_method_effects: &qualified_method_effects,
-            fn_returns: &fn_returns,
-            method_returns: &method_returns,
-            qualified_method_returns: &qualified_method_returns,
+            fns: &fns,
+            methods: &methods,
+            qualified_methods: &qualified_methods,
+            struct_defs: &struct_defs,
+            enum_defs: &enum_defs,
+            const_tys: &const_tys,
             caller: c.name.clone(),
             declared: HashSet::new(),
+            return_type: c.ty.clone(),
+            type_params: HashSet::new(),
             scopes: vec![HashMap::new()],
             seen: HashSet::new(),
             diags: Vec::new(),
             fstring_depth: 0,
         };
-        ck.expr(&c.value);
+        let slot = Slot::Known(c.ty.clone());
+        ck.expr_slot(&c.value, &slot, 1, 1);
         diags.extend(ck.diags);
     }
     diags
 }
+
 
 pub fn check_symbols_and_arity(prog: &ProgramSummary) -> Vec<Diag> {
     let mut symbols = builtin_arities();
@@ -3585,9 +5680,12 @@ fn split_simple_args(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut depth = 0i32;
+    let mut prev = '\0';
     for ch in s.chars() {
         match ch {
             '<' | '(' | '[' => { depth += 1; cur.push(ch); }
+            // The `>` of a nested fn type's `->` closes nothing.
+            '>' if prev == '-' => { cur.push(ch); }
             '>' | ')' | ']' => { depth -= 1; cur.push(ch); }
             ',' if depth == 0 => {
                 let t = cur.trim().to_string();
@@ -3595,6 +5693,9 @@ fn split_simple_args(s: &str) -> Vec<String> {
                 cur.clear();
             }
             _ => cur.push(ch),
+        }
+        if !ch.is_whitespace() {
+            prev = ch;
         }
     }
     let t = cur.trim().to_string();

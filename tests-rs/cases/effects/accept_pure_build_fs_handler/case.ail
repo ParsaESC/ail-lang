@@ -1,0 +1,3 @@
+struct Handler { run: @fs fn(i64) -> i64 }
+fn build() -> Handler { return Handler { run: |x| { if fs_exists("x") { return x; } return 0; } }; }
+@fs fn main() { let h = build(); println(h.run(1)); }

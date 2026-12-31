@@ -3,7 +3,7 @@ Zero-GC RAII language (C11).
 
 ## Types
 - Prim: i64 i32 u64 usize f64 f32 bool str void
-- Owned: String VecI64/F64/Str MapI64 Vec<T> HashMap<K,V> Tensor Arena &T &mut T Option<T> Result<T,E> fn(T)->R dyn Trait
+- Owned: String VecI64/F64/Str MapI64 Vec<T> HashMap<K,V> Tensor Arena &T &mut T Option<T> Result<T,E> @fs fn(T)->R dyn Trait
 - Bind: `let x=1;` `let mut y=2;` `const N:i64=8;` `struct Pt{x:i64}` `enum E{A,B(i64)}`
 - Ownership: move on assign/push; `.clone()` (T: Clone); `&x`/`&mut x` (NLL).
 
@@ -20,7 +20,7 @@ Zero-GC RAII language (C11).
 - `@pre(c)` `@post(result >= 0)` (contract_failure JSON; stripped `--release`)
 - `@prop(50) fn p(a: i64)->bool` (`test --repro SEED`) `@test` `@bench` `@diff` (`f_grad`)
 - `@derive(Debug,Clone,Eq,Serialize)` -> debug_print/clone/eq/schema_json
-- Effects: `@fs @net @proc @env @unsafe fn` caps; pure default; caller superset; main=grant; E0701
+- Effects: `@fs @net @proc @env @unsafe` caps on fn+fn-types; pure default; caller superset; E0701
 
 ## Builtins
 - IO/Math: print println assert assert_eq min max clamp abs sqrt exp log sin cos pow

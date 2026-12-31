@@ -1,0 +1,4 @@
+struct S { n: i64 }
+impl S { @fs fn load(&self, x: i64) -> i64 { if fs_exists("x") { return x; } return 0; } }
+fn apply(f: fn(i64) -> i64) -> i64 = f(1);
+@fs fn main() { println(apply(S::load)); }

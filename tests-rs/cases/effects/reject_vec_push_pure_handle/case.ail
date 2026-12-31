@@ -1,0 +1,2 @@
+@fs fn load(x: i64) -> i64 { if fs_exists("x") { return x; } return 0; }
+@fs fn main() { let mut v: Vec<fn(i64) -> i64> = Vec::new(); v.push(load); println(v.get(0)(1)); }

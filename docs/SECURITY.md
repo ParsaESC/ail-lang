@@ -11,7 +11,7 @@ is implemented and covered by tests; known gaps are stated as gaps.
 | --- | --- | --- |
 | Compiler (`ailc-rs check/build/emit-c`) | `.ail` source, `ail.toml` | Panic, hang, stack overflow, arbitrary file write outside the project, C code injection into generated output |
 | Generated C11 + runtime | Values computed by the AIL program | Buffer overflow, use-after-free, format-string execution, silent integer UB |
-| Effects system | AIL source | `@fs/@net/@proc/@env` operations reachable from code that did not declare the effect (subject to the documented function-values gap below) |
+| Effects system | AIL source | `@fs/@net/@proc/@env` operations reachable from code that did not declare the effect, including through function values (effect rows on fn types) |
 | MCP server (stdio) | JSON-RPC frames from the connected agent | Panic/hang on malformed frames; tool arguments escaping the workspace or executing unintended commands |
 | MCP server (HTTP) | Localhost HTTP requests | Binding beyond `127.0.0.1`; unbounded memory from oversized bodies |
 | LSP server | Editor JSON-RPC frames | Panic/hang; stdout pollution breaking framing |
@@ -30,24 +30,41 @@ is implemented and covered by tests; known gaps are stated as gaps.
   through a proxy or tunnel.
 - **`std::net` has no TLS.** Put public services behind a hardened
   reverse proxy.
-- **Effects through function values are not yet checked.** A named
-  function passed as a handle, and closure handles, lose their effect
-  row; a caller can therefore reach an effectful operation without
-  declaring the effect. This is tracked in `GAPS.md` and is the main
-  known soundness gap in the effects system. Direct calls, methods,
-  and stdlib wrappers are checked.
+- **Effects through function values are checked.** Fn types carry
+  effect rows (`@fs fn(T) -> R`; no row = pure). A handle whose row is
+  not a subset of its destination slot's row is rejected (`E0701`) at
+  the flow site — argument, return, field, container element, cast,
+  assignment — and calling a handle requires the caller to declare a
+  superset of its row. Closure rows are inferred from the body; named
+  fns, externs, capability builtins, and method values carry their
+  declared effects. `dyn Trait` dispatch checks the trait/impl union
+  and impl signatures must fit the trait's rows. Remaining limits are
+  conservative, not unsound: no effect variables (generic/unknown
+  slots require the caller or generic callee to declare the effects),
+  and imprecise receivers use the by-name method union. Rows are a
+  compile-time audit only; they are erased before C lowering
+  (`ailc_parser::strip_effect_rows`, applied centrally in
+  `ailc-codegen`), so a row-typed handle and the rowless handle are
+  the same C type and row-typed programs compile and run.
 
-- **Integer arithmetic is not yet checked.** Division/modulo by zero,
-  `INT64_MIN / -1`, signed overflow, and oversized shifts compile to
-  raw C operators and are undefined behavior in the generated code.
-  Checked arithmetic is planned; until then, guard divisors and ranges
-  in code that handles untrusted numbers.
-- **MCP tools are not path-sandboxed.** A connected agent can ask
-  `ail_check`/`ail_build`/`ail_fix`/`ail_run` to read, write, and
-  execute paths anywhere the user can. That is the intended local-agent
-  trust model; the HTTP transport therefore rejects non-loopback
-  `Host`/`Origin` headers so websites cannot drive it, but any local
-  process still can. `ail_run` also has no execution timeout yet.
+- **Shifts are not yet checked.** Oversized or negative shift counts
+  (`<<`/`>>`) still compile to raw C operators and are undefined
+  behavior in the generated code; guard shift counts in code that
+  handles untrusted numbers. (Arithmetic `+ - * / %` and unary `-` are
+  checked — see Hardening implemented.) There is also no wrapping
+  arithmetic escape hatch yet: code that intentionally relies on
+  two's-complement wrap (e.g. some hash/RNG recurrences) will trap on
+  overflow and must reduce its inputs first.
+- **MCP path confinement is not a sandbox for executed code.** Caller-
+  supplied tool paths are confined to the workspace root (below), but
+  a program run via `ail_run` — or built via `ail_build` and run later
+  — executes with the user's full privileges and can itself read or
+  write anywhere the user can. Confinement stops tool arguments from
+  pointing outside the project; it does not isolate the program.
+  The HTTP transport rejects non-loopback `Host`/`Origin` headers so
+  websites cannot drive it, but any local process still can call it
+  (within the same confinement). The `ail_run` timeout kills only the
+  direct child; grandchildren a program spawns may outlive it.
 
 ## Hardening implemented
 
@@ -57,6 +74,18 @@ is implemented and covered by tests; known gaps are stated as gaps.
   overflowing the stack.
 - Integer literals range-checked at parse time; diagnostic echoes
   truncated.
+- Checked integer arithmetic in generated C: `+`, `-`, `*`, `/`, `%`,
+  compound assignment, and unary `-` on `i64`/`isize`/`usize`
+  (int64_t-backed), `i32`, `u64`, and `u32` lower to `ail_<ty>_<op>`
+  helpers in `runtime/include/ail_runtime.h`. Overflow (including
+  unsigned overflow and `INT_MIN / -1`, `INT_MIN % -1`) and
+  division/modulo by zero trap with `AIL PANIC: integer overflow: ...`
+  / `AIL PANIC: integer division by zero` on stderr and exit code 1 —
+  never C undefined behavior or silent wrapping. Literal integer
+  `const` expressions are folded at compile time with checked
+  arithmetic and rejected on overflow/division by zero. Inclusive
+  `for` loops ending at `INT64_MAX` terminate instead of overflowing
+  the loop counter. Regression cases: `tests-rs/cases/checked_arith/`.
 - `ail.toml` validation: package-name charset, no NUL/absolute/`..`
   traversal in entry and dependency paths; `--locked` enforces
   SHA-256 lockfile verification.
@@ -64,6 +93,27 @@ is implemented and covered by tests; known gaps are stated as gaps.
   runtime and examples exercised under ASan/UBSan.
 - LSP `Content-Length` capped at 16 MiB; MCP HTTP body size capped
   (413 beyond the cap); JSON depth capped in both servers.
+- MCP path sandbox: every caller-supplied path (`path`,
+  `include_dirs`/`search_paths`, `ail_build` `output`) is confined to
+  the workspace root — `AIL_MCP_WORKSPACE_ROOT` if set, else the
+  server's working directory. `../` traversal, absolute paths outside
+  the root, and symlinks resolving outside it (including a symlinked
+  `.ail` file found while scanning a directory, and a broken symlink
+  used as a build output) are rejected with a JSON-RPC `-32602` error
+  before any read or write. Resolution canonicalizes the longest
+  existing ancestor, so not-yet-existing outputs are checked through
+  their parent chain. Toolchain-derived paths are exempt because they
+  are not caller-supplied: inline-`source` temp files, the repo
+  `runtime/`/stdlib, and dependency search paths declared by the
+  project's own `ail.toml`. The check is check-then-use; a local actor
+  racing to swap a component for a symlink in between is out of scope.
+- `ail_run` execution timeout: `timeout_ms` argument, else
+  `AIL_MCP_RUN_TIMEOUT_MS`, else 30 s (accepted range 1 ms–600 s;
+  out-of-range values are rejected, not clamped). On expiry the child
+  is killed and reaped and the result carries `timeout:true` with the
+  partial stdout/stderr. The child's stdin is null so it cannot
+  consume JSON-RPC frames. Compilation time is not covered by the
+  timeout.
 - Deterministic fuzzing (`ailc-rs fuzz-gen | ailc-rs fuzz-batch`) runs
   in the toolchain test suite; the full pipeline must never panic on
   generated hostile inputs.

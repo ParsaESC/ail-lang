@@ -1,0 +1,4 @@
+source=effects-through-function-values regression
+mode=check
+expect=error
+code=E0701

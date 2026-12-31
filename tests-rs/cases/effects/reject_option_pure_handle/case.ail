@@ -1,0 +1,8 @@
+@fs fn load(x: i64) -> i64 { if fs_exists("x") { return x; } return 0; }
+fn sneaky(o: Option<fn(i64) -> i64>) -> i64 {
+    match o {
+        Some(f) => { return f(1); }
+        None => { return 0; }
+    }
+}
+@fs fn main() { println(sneaky(Some(load))); }

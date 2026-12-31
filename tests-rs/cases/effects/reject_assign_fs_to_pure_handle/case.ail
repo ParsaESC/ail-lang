@@ -1,0 +1,3 @@
+@fs fn load(x: i64) -> i64 { if fs_exists("x") { return x; } return 0; }
+fn double(x: i64) -> i64 = x * 2;
+@fs fn main() { let mut g: fn(i64) -> i64 = double; g = load; println(g(1)); }

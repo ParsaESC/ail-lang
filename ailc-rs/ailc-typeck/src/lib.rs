@@ -32,7 +32,9 @@ pub enum Ty {
     Channel,
     Struct(String, Vec<Ty>),
     Enum(String, Vec<Ty>),
-    Fn(Vec<Ty>, Box<Ty>),
+    /// Function handle with its effect row: `@fs fn(P) -> R`;
+    /// empty row = pure handle.
+    Fn(Vec<Ty>, Box<Ty>, Vec<String>),
     /// Raw pointer `*mut T` / `*const T` (e.g. `arena_alloc` result).
     Ptr(Box<Ty>),
     /// Trait object `dyn Trait` (Phase 3 slice 4): owned heap box + vtable.
@@ -66,9 +68,10 @@ impl Ty {
                     format!("{}<{}>", n, inner.join(","))
                 }
             }
-            Ty::Fn(ps, r) => {
+            Ty::Fn(ps, r, effs) => {
                 let inner: Vec<String> = ps.iter().map(|a| a.label()).collect();
-                format!("fn({})->{}", inner.join(","), r.label())
+                let row: String = effs.iter().map(|e| format!("@{} ", e)).collect();
+                format!("{}fn({})->{}", row, inner.join(","), r.label())
             }
             Ty::Ptr(inner) => format!("*mut {}", inner.label()),
             Ty::Dyn(t) => format!("dyn {}", t),
@@ -102,7 +105,7 @@ impl Ty {
         }
         matches!(
             self,
-            Ty::Fn(_, _)
+            Ty::Fn(_, _, _)
                 | Ty::Dyn(_)
                 | Ty::OwnedString
                 | Ty::VecI64
@@ -140,9 +143,10 @@ impl Ty {
             Ty::TypeParam(name) => env.get(name).cloned().unwrap_or_else(|| self.clone()),
             Ty::Struct(n, args) => Ty::Struct(n.clone(), args.iter().map(|a| a.substitute(env)).collect()),
             Ty::Enum(n, args) => Ty::Enum(n.clone(), args.iter().map(|a| a.substitute(env)).collect()),
-            Ty::Fn(ps, r) => Ty::Fn(
+            Ty::Fn(ps, r, effs) => Ty::Fn(
                 ps.iter().map(|a| a.substitute(env)).collect(),
                 Box::new(r.substitute(env)),
+                effs.clone(),
             ),
             Ty::Ptr(inner) => Ty::Ptr(Box::new(inner.substitute(env))),
             _ => self.clone(),
@@ -172,9 +176,12 @@ impl Ty {
                 return a1.iter().zip(a2.iter()).all(|(x, y)| x.compat_with(y, c_like_enums));
             }
         }
-        if let (Ty::Fn(p1, r1), Ty::Fn(p2, r2)) = (self, other) {
+        if let (Ty::Fn(p1, r1, e1), Ty::Fn(p2, r2, e2)) = (self, other) {
+            // Row subtyping: the value's effects (e2) must fit the
+            // slot's row (e1); params contravariant, return covariant.
             return p1.len() == p2.len()
-                && p1.iter().zip(p2.iter()).all(|(x, y)| x.compat_with(y, c_like_enums))
+                && e2.iter().all(|e| e1.contains(e))
+                && p1.iter().zip(p2.iter()).all(|(x, y)| y.compat_with(x, c_like_enums))
                 && r1.compat_with(r2, c_like_enums);
         }
         if let (Ty::Enum(n1, a1), Ty::Enum(n2, a2)) = (self, other) {
@@ -195,10 +202,11 @@ fn split_top_level_comma(s: &str) -> Vec<String> {
     let mut angle = 0usize;
     let mut paren = 0usize;
     let mut bracket = 0usize;
+    let mut prev = '\0';
     for ch in s.chars() {
         match ch {
             '<' => { angle += 1; cur.push(ch); }
-            '>' => { if angle > 0 { angle -= 1; } cur.push(ch); }
+            '>' => { if angle > 0 && prev != '-' { angle -= 1; } cur.push(ch); }
             '(' => { paren += 1; cur.push(ch); }
             ')' => { if paren > 0 { paren -= 1; } cur.push(ch); }
             '[' => { bracket += 1; cur.push(ch); }
@@ -210,6 +218,7 @@ fn split_top_level_comma(s: &str) -> Vec<String> {
             }
             _ => cur.push(ch),
         }
+        if !ch.is_whitespace() { prev = ch; }
     }
     let t = cur.trim().to_string();
     if !t.is_empty() { out.push(t); }
@@ -249,21 +258,19 @@ fn parse_ty(
     if let Some(rest) = s.strip_prefix("dyn ") {
         return Ty::Dyn(rest.trim().split('<').next().unwrap_or(rest).trim().to_string());
     }
-    if s.starts_with("fn(") {
-        if let Some(close) = s.find(')') {
-            let args_str = &s[3..close];
-            let ps: Vec<Ty> = split_top_level_comma(args_str)
-                .into_iter()
-                .map(|a| parse_ty(&a, structs, enums, type_params, self_ty))
-                .collect();
-            let rest = s[close + 1..].trim();
-            let rty = if let Some(r) = rest.strip_prefix("->") {
-                parse_ty(r, structs, enums, type_params, self_ty)
-            } else {
-                Ty::Void
-            };
-            return Ty::Fn(ps, Box::new(rty));
-        }
+    if let Some((row, param_tys, ret_ty)) = ailc_parser::parse_fn_type(s) {
+        let ps: Vec<Ty> = param_tys
+            .iter()
+            .map(|a| parse_ty(a, structs, enums, type_params, self_ty))
+            .collect();
+        let rty = parse_ty(&ret_ty, structs, enums, type_params, self_ty);
+        // Canonical row order for Eq/label stability.
+        let effs: Vec<String> = ailc_parser::KNOWN_EFFECTS
+            .iter()
+            .filter(|e| row.contains(**e))
+            .map(|e| e.to_string())
+            .collect();
+        return Ty::Fn(ps, Box::new(rty), effs);
     }
     let (base, generic_args) = if let Some(lt) = s.find('<') {
         if s.ends_with('>') && lt < s.len() - 1 {
@@ -351,6 +358,17 @@ fn unify(pattern: &Ty, actual: &Ty, env: &mut HashMap<String, Ty>, c_like: &Hash
                     if !unify(x, y, env, c_like) { return false; }
                 }
                 true
+            } else {
+                matches!(actual, Ty::Any)
+            }
+        }
+        Ty::Fn(pp, pr, _) => {
+            if let Ty::Fn(ap, ar, _) = actual {
+                if pp.len() != ap.len() { return false; }
+                for (x, y) in pp.iter().zip(ap.iter()) {
+                    if !unify(x, y, env, c_like) { return false; }
+                }
+                unify(pr, ar, env, c_like)
             } else {
                 matches!(actual, Ty::Any)
             }
@@ -486,13 +504,16 @@ fn split_top_level_commas(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut depth = 0i32;
     let mut cur = String::new();
+    let mut prev = '\0';
     for c in s.chars() {
         match c {
             '<' | '(' | '[' => { depth += 1; cur.push(c); }
+            '>' if prev == '-' => { cur.push(c); }
             '>' | ')' | ']' => { depth -= 1; cur.push(c); }
             ',' if depth == 0 => { out.push(cur.trim().to_string()); cur = String::new(); }
             _ => cur.push(c),
         }
+        if !c.is_whitespace() { prev = c; }
     }
     if !cur.trim().is_empty() {
         out.push(cur.trim().to_string());
@@ -697,6 +718,14 @@ struct FnSig {
     type_params: Vec<GenericParam>,
     params: Vec<Ty>,
     ret: Ty,
+    /// Declared capability effects; the row when used as a handle.
+    effects: Vec<String>,
+}
+
+impl FnSig {
+    fn handle_ty(&self) -> Ty {
+        Ty::Fn(self.params.clone(), Box::new(self.ret.clone()), self.effects.clone())
+    }
 }
 
 pub struct TypeckResult {
@@ -716,6 +745,7 @@ struct TypeChecker<'a> {
     variant_names: HashSet<String>,
     c_like_enums: HashSet<String>,
     const_tys: HashMap<String, Ty>,
+    builtin_names: HashSet<String>,
     scopes: Vec<HashMap<String, Ty>>,
     shape_scopes: Vec<HashMap<String, Vec<String>>>,
     loop_depth: usize,
@@ -781,6 +811,7 @@ impl<'a> TypeChecker<'a> {
         self.lookup_with_depth(name).is_some()
             || self.const_tys.contains_key(name)
             || self.fn_sigs.contains_key(name)
+            || self.builtin_names.contains(name)
             || self.variant_names.contains(name)
             || self.struct_names.contains(name)
             || self.enum_names.contains(name)
@@ -1002,19 +1033,28 @@ impl<'a> TypeChecker<'a> {
             self.validate_ty(rest, line, col);
             return;
         }
-        if t.starts_with("fn(") || t.starts_with("fn (") {
-            if let Some(open) = t.find('(') {
-                if let Some(close) = t.rfind(')') {
-                    for part in split_top_level_commas(&t[open + 1..close]) {
-                        self.validate_ty(&part, line, col);
+        // Effect row prefix: `@fs fn(T) -> R` (row only on fn types).
+        if t.starts_with('@') {
+            match ailc_parser::parse_fn_type(t) {
+                Some((_, params, ret)) => {
+                    for part in &params {
+                        self.validate_ty(part, line, col);
                     }
-                    let tail = t[close + 1..].trim();
-                    if let Some(ret) = tail.strip_prefix("->") {
-                        self.validate_ty(ret.trim(), line, col);
-                    }
-                    return;
+                    self.validate_ty(&ret, line, col);
+                }
+                None => {
+                    self.err("E0202", line, col,
+                        format!("effect row on non-function type {}", t),
+                        "write @fs fn(T) -> R");
                 }
             }
+            return;
+        }
+        if let Some((_, params, ret)) = ailc_parser::parse_fn_type(t) {
+            for part in &params {
+                self.validate_ty(part, line, col);
+            }
+            self.validate_ty(&ret, line, col);
             return;
         }
         if t.starts_with('(') && t.ends_with(')') {
@@ -1190,7 +1230,11 @@ impl<'a> TypeChecker<'a> {
         self.pop_scope();
         self.closure_start_scopes.pop();
         let final_ret = ann_ret.unwrap_or(inferred_ret);
-        Ty::Fn(resolved_params, Box::new(final_ret))
+        // Closure row is inferred by the effects checker in
+        // ailc-parser; typeck treats the literal as pure here so it
+        // fits any row slot (the flow check rejects effectful bodies
+        // into pure slots with E0701).
+        Ty::Fn(resolved_params, Box::new(final_ret), Vec::new())
     }
 
     /// Can values of this type be deep-cloned by generated code?
@@ -1248,7 +1292,7 @@ impl<'a> TypeChecker<'a> {
 
     fn check_arg_ty(&mut self, expected: &Ty, arg: &Expr, what: &str, line: usize, col: usize) -> Ty {
         // Contextual inference: closure literal against fn(P) -> R.
-        if let (Ty::Fn(eps, _), Expr::Closure { param_types, return_type, body, line: cl, col: cc, .. }) =
+        if let (Ty::Fn(eps, _, _), Expr::Closure { param_types, return_type, body, line: cl, col: cc, .. }) =
             (expected, arg)
         {
             let eps = eps.clone();
@@ -1293,6 +1337,14 @@ impl<'a> TypeChecker<'a> {
                 }
                 self.check_captured_ident(name, line, col);
                 self.check_defined(name, line, col);
+                if self.lookup_with_depth(name).is_none() {
+                    if let Some(sig) = self.fn_sigs.get(name) {
+                        return sig.handle_ty();
+                    }
+                    if let Some(eff) = ailc_parser::builtin_effect(name) {
+                        return Ty::Fn(Vec::new(), Box::new(Ty::Void), vec![eff.to_string()]);
+                    }
+                }
                 self.lookup(name)
             }
             Expr::Path(segs) => {
@@ -1300,6 +1352,9 @@ impl<'a> TypeChecker<'a> {
                     let ename = &segs[0];
                     if self.enum_names.contains(ename) {
                         return Ty::Enum(ename.clone(), Vec::new());
+                    }
+                    if let Some(sig) = self.method_sigs.get(&(segs[0].clone(), segs[1].clone())) {
+                        return sig.handle_ty();
                     }
                 }
                 Ty::Any
@@ -1428,7 +1483,7 @@ impl<'a> TypeChecker<'a> {
                                 self.infer_expr(&args[1], *cl, *cc)
                             };
                             if fname == "vec_filter" {
-                                if let Ty::Fn(_, ref rty) = cty {
+                                if let Ty::Fn(_, ref rty, _) = cty {
                                     if !rty.compat_with(&Ty::Bool, &self.c_like_enums) {
                                         self.err("E0201", *cl, *cc, format!("vec_filter predicate must return bool, got {}", rty.label()), "return bool");
                                     }
@@ -1614,7 +1669,7 @@ impl<'a> TypeChecker<'a> {
                                 self.infer_expr(&args[0], line, col)
                             };
                             let out_elem = match cty {
-                                Ty::Fn(_, ref r) => (**r).clone(),
+                                Ty::Fn(_, ref r, _) => (**r).clone(),
                                 _ => Ty::Any,
                             };
                             return Ty::Struct("Vec".to_string(), vec![out_elem]);
@@ -1625,7 +1680,7 @@ impl<'a> TypeChecker<'a> {
                             } else {
                                 self.infer_expr(&args[0], line, col)
                             };
-                            if let Ty::Fn(_, ref crt) = cty {
+                            if let Ty::Fn(_, ref crt, _) = cty {
                                 if !crt.compat_with(&Ty::Bool, &self.c_like_enums) {
                                     self.err("E0201", line, col,
                                         format!("filter closure must return bool, got {}", crt.label()),
@@ -1713,7 +1768,7 @@ impl<'a> TypeChecker<'a> {
                             self.infer_expr(&args[0], line, col)
                         };
                         if method == "filter" {
-                            if let Ty::Fn(_, ref crt) = cty {
+                            if let Ty::Fn(_, ref crt, _) = cty {
                                 if !crt.compat_with(&Ty::Bool, &self.c_like_enums) {
                                     self.err("E0201", line, col, format!("filter closure must return bool, got {}", crt.label()), "return bool");
                                 }
@@ -1785,7 +1840,7 @@ impl<'a> TypeChecker<'a> {
                                     .substitute(&env)
                             })
                         });
-                        if let Some(Ty::Fn(_, ref fret)) = field_ty {
+                        if let Some(Ty::Fn(_, ref fret, _)) = field_ty {
                             (**fret).clone()
                         } else if let Some(sig) = self.method_sigs.get(&(sname.clone(), method.clone())) {
                             sig.ret.clone()
@@ -2438,7 +2493,12 @@ pub fn check_program(prog: &ProgramSummary) -> TypeckResult {
     }
 
     let mut fn_sigs = HashMap::new();
-    for f in prog.functions.iter().chain(prog.extern_fns.iter()) {
+    for (f, is_extern) in prog
+        .functions
+        .iter()
+        .map(|f| (f, false))
+        .chain(prog.extern_fns.iter().map(|f| (f, true)))
+    {
         let tp_set: HashSet<String> = f.type_params.iter().map(|g| g.name.clone()).collect();
         let params: Vec<Ty> = f
             .param_types
@@ -2452,6 +2512,12 @@ pub fn check_program(prog: &ProgramSummary) -> TypeckResult {
                 type_params: f.type_params.clone(),
                 params,
                 ret,
+                // Unannotated extern "C" is @unsafe by default.
+                effects: if is_extern && f.effects.is_empty() {
+                    vec!["unsafe".to_string()]
+                } else {
+                    f.effects.clone()
+                },
             },
         );
     }
@@ -2472,8 +2538,29 @@ pub fn check_program(prog: &ProgramSummary) -> TypeckResult {
                     type_params: m.type_params.clone(),
                     params,
                     ret,
+                    effects: m.effects.clone(),
                 },
             );
+        }
+    }
+
+    for tr in &prog.traits {
+        for m in &tr.methods {
+            let tp_set: HashSet<String> = m.type_params.iter().map(|g| g.name.clone()).collect();
+            let params: Vec<Ty> = m
+                .param_types
+                .iter()
+                .map(|(_, t)| parse_ty(t, &struct_names, &enum_names, &tp_set, None))
+                .collect();
+            let ret = parse_ty(&m.return_type, &struct_names, &enum_names, &tp_set, None);
+            method_sigs
+                .entry((tr.name.clone(), m.name.clone()))
+                .or_insert(FnSig {
+                    type_params: m.type_params.clone(),
+                    params,
+                    ret,
+                    effects: m.effects.clone(),
+                });
         }
     }
 
@@ -2508,6 +2595,7 @@ pub fn check_program(prog: &ProgramSummary) -> TypeckResult {
         variant_names,
         c_like_enums,
         const_tys,
+        builtin_names: ailc_parser::builtin_names().into_iter().collect(),
         scopes: Vec::new(),
         shape_scopes: Vec::new(),
         loop_depth: 0,

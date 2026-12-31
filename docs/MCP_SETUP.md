@@ -119,12 +119,32 @@ claude mcp add --transport http ailc http://127.0.0.1:8765/mcp
 
 > **Security, honestly:** the HTTP transport binds `127.0.0.1` only and has **no authentication at all** — anyone or anything that can reach that loopback port can call every tool, including `ail_fix` (rewrites files in place), `ail_build` (writes a binary), and `ail_run` (compiles and executes code as your user). It is local-only by design: never port-forward it, reverse-proxy it, tunnel it, or bind it through a container/host network namespace you don't fully trust. Prefer stdio (above) unless your client cannot launch a subprocess. The stdio transport has the same tool powers, but only for the client process that launched it.
 
+## Workspace root confinement and `ail_run` timeout
+
+Every caller-supplied path — `path`, `include_dirs`/`search_paths`, and `ail_build`'s `output`/`output_path` — is confined to a **workspace root**: the directory named by the `AIL_MCP_WORKSPACE_ROOT` environment variable when set, otherwise the server process's current working directory. Launch the server from your project directory (most MCP clients do), or set the variable explicitly in the client's `env` block:
+
+```json
+{
+  "mcpServers": {
+    "ailc": {
+      "command": "/ABS/PATH/TO/ail-lang/ailc-rs/target/ailc-rs",
+      "args": ["mcp"],
+      "env": { "AIL_MCP_WORKSPACE_ROOT": "/ABS/PATH/TO/your/project" }
+    }
+  }
+}
+```
+
+Relative paths resolve against the root; absolute paths are accepted only when they land inside it. `../` traversal, absolute paths outside the root, and symlinks whose target leaves the root (including a symlinked `.ail` file inside a scanned directory) are rejected with a JSON-RPC `-32602` error (`path '…' escapes MCP workspace root '…'`) before anything is read or written. This applies to both transports. Inline `source` temp files, the toolchain `runtime/`/stdlib, and dependency paths declared by your project's own `ail.toml` are not caller-supplied and are exempt. Note confinement governs tool arguments, not executed programs: code run via `ail_run` still runs as your user with full privileges.
+
+`ail_run` kills the executed program after a timeout: the `timeout_ms` argument if given, else `AIL_MCP_RUN_TIMEOUT_MS`, else **30 seconds** (accepted range 1–600000 ms; invalid values are rejected). On expiry the result is `{"ok":false,"timeout":true,"timeout_ms":…,"exit_code":null,"error":"ail_run timed out after … ms; process killed","stdout":…,"stderr":…}` with the partial output captured so far, and the server keeps serving. Compilation time is not counted. Only the direct child is killed, so grandchildren a program spawns may outlive it.
+
 ## Available Tools (13)
 
 Conventions that apply across tools:
 
-- `path` vs `source`: tools taking both accept a file `path` **or** inline `source` text (written to a temp `.ail` file). If both are given, `path` wins. `path` may also be a project directory containing `ail.toml`, or the `ail.toml` itself — the project's entry file is used.
-- `include_dirs` / `search_paths`: both are `string[]` import search directories and are merged (aliases for the same list); workspace search paths from `ail.toml` are added automatically.
+- `path` vs `source`: tools taking both accept a file `path` **or** inline `source` text (written to a temp `.ail` file). If both are given, `path` wins. `path` may also be a project directory containing `ail.toml`, or the `ail.toml` itself — the project's entry file is used. All `path` values are confined to the workspace root (see above).
+- `include_dirs` / `search_paths`: both are `string[]` import search directories and are merged (aliases for the same list); workspace search paths from `ail.toml` are added automatically. Caller-supplied entries must be inside the workspace root.
 - Results are MCP text content; most tools return compact JSON text, diagnostics as `{"ok":false,"e":[{"c","l","col","m","fix"}, …]}` with `isError: true`. `ail_emit_c` returns C source text, `ail_context`/`ail_spec_mini` return markdown text, and `ail_map` returns a compact text line unless `compact:false`.
 
 | Tool | Required Args | Optional Args | Purpose |
@@ -135,8 +155,8 @@ Conventions that apply across tools:
 | `ail_map` | `path` or `source` | `compact` (bool, default `true`) | Symbol map of one file (no import resolution): structs, enums, traits, consts, function signatures. Compact = one text line; `compact:false` = JSON name lists |
 | `ail_query` | `symbol` | `path`, `source` | Case-insensitive substring search over function/struct/enum declarations (max 25 matches, with signature/file/line for functions). Without `path`/`source`, scans the repo's `stdlib/`, `tools/`, and `examples/` |
 | `ail_emit_c` | `path` or `source` | `release` (bool), `include_dirs`, `search_paths` | Emit strict ISO C11 (`-std=c11 -Wall -Wextra -Werror` clean) as text; diagnostics instead if checking fails |
-| `ail_build` | `path` or `source` | `output` / `output_path`, `release`, `include_dirs`, `search_paths` | Compile to a native binary via the C11 backend + runtime. Output defaults to the input path without extension (`.exe` on Windows). Returns `{ok, binary, output_path, bytes, ms}` |
-| `ail_run` | `path` or `source` | `args` (`string[]` program argv), `release`, `include_dirs`, `search_paths` | Compile to a temp binary, execute it, delete it; returns `{ok, exit_code, stdout, stderr}` (`isError` when exit code ≠ 0) |
+| `ail_build` | `path` or `source` | `output` / `output_path`, `release`, `include_dirs`, `search_paths` | Compile to a native binary via the C11 backend + runtime. Output must be inside the workspace root; it defaults to the input path without extension (`.exe` on Windows), or `<workspace root>/ail_out` for inline `source`. Returns `{ok, binary, output_path, bytes, ms}` |
+| `ail_run` | `path` or `source` | `args` (`string[]` program argv), `timeout_ms` (1–600000, default 30000 or `AIL_MCP_RUN_TIMEOUT_MS`), `release`, `include_dirs`, `search_paths` | Compile to a temp binary, execute it (stdin null), delete it; returns `{ok, timeout, exit_code, stdout, stderr}` (`isError` when exit code ≠ 0 or on timeout, when `timeout:true` and `exit_code:null`) |
 | `ail_explain` | `code` | — | Explain a diagnostic code (e.g. `E0401`, `W0003`): title, explanation, failing/passing examples, fix guidance as JSON. Unknown codes return `isError` with a closest-code `suggestion` and the `available_codes` list |
 | `ail_index` | — | `path` (file or directory, default `.`) | Compact project index as JSON: modules, symbols with signatures and declared effects, and call-graph edges. Skips `target/`, `.ail_cache/`, `__pycache__/` |
 | `ail_verify` | — | `path` (file or directory, default `.`), `include_dirs`, `search_paths` | Agent pre-commit gate per file: fmt check (report-only, never rewrites) + lint + type/borrow check. Returns `{ok, files_checked, issue_count, stages:{fmt,lint,check}, issues}` |

@@ -1,0 +1,5 @@
+# Checked integer arithmetic regression (fix 2): traps, not UB/wrap
+source=checked-arith-fix
+mode=run
+expect=ok
+stdout_contains=checked_arith_ok

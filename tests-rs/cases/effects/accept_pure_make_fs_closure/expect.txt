@@ -1,0 +1,3 @@
+source=effects-through-function-values regression
+mode=check
+expect=ok

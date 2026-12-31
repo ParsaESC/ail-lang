@@ -1,0 +1,7 @@
+trait Maker { fn make(&self) -> fn(i64) -> i64; }
+struct S { n: i64 }
+impl Maker for S {
+    @fs fn make(&self) -> fn(i64) -> i64 { return |x| { if fs_exists("x") { return x; } return 0; }; }
+}
+fn apply(f: fn(i64) -> i64) -> i64 = f(1);
+@fs fn main() { let s = S { n: 1 }; println(apply(s.make())); }

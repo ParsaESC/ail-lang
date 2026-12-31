@@ -1,0 +1,4 @@
+@fs fn load(x: i64) -> i64 { if fs_exists("x") { return x; } return 0; }
+struct Handler { run: @fs fn(i64) -> i64 }
+@fs fn dispatch(h: Handler) -> i64 { return h.run(1); }
+@fs fn main() { println(dispatch(Handler { run: load })); }

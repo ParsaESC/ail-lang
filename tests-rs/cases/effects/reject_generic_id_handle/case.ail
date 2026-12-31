@@ -1,0 +1,4 @@
+@fs fn load(x: i64) -> i64 { if fs_exists("x") { return x; } return 0; }
+fn id<T>(x: T) -> T { return x; }
+fn sneaky() -> i64 { let g = id(load); return g(1); }
+fn main() { println(sneaky()); }

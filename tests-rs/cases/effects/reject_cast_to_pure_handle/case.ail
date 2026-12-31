@@ -1,0 +1,2 @@
+@fs fn load(x: i64) -> i64 { if fs_exists("x") { return x; } return 0; }
+@fs fn main() { let g = load as fn(i64) -> i64; println(g(1)); }
