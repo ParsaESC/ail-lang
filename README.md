@@ -24,6 +24,10 @@
 
 ---
 
+## Try it in your browser
+
+**[AIL Playground](https://parsaesc.github.io/ail-lang/)** — the real ailc frontend (lexer, parser, typeck, borrow, effects) compiled to WebAssembly. No install; checks run locally in your tab. Single file, checks only. Source in [`playground/`](playground/).
+
 ## 5-Minute Quickstart
 
 ### 1. Install
