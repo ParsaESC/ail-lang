@@ -417,6 +417,8 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, String> {
             let k3 = match b3 {
                 b"<<<" => Some(("LAUNCH_L", "<<<")),
                 b">>>" => Some(("LAUNCH_R", ">>>")),
+                b"<<=" => Some(("SHLEQ", "<<=")),
+                b">>=" => Some(("SHREQ", ">>=")),
                 b"..=" => Some(("DOTDOTEQ", "..=")),
                 _ => None,
             };

@@ -1,11 +1,11 @@
 # AIL Spec Mini (v2)
-Zero-GC RAII language (C11).
+Zero-GC RAII (C11).
 
 ## Types
-- Prim: i64 i32 u64 usize f64 f32 bool str void
-- Owned: String VecI64/F64/Str MapI64 Vec<T> HashMap<K,V> Tensor Arena &T &mut T Option<T> Result<T,E> @fs fn(T)->R dyn Trait
+- Prim: i64 i32 i16 i8 u64 u32 u16 u8 usize isize f64 f32 bool str void
+- Owned: String VecI64/F64/Str MapI64 Vec<T> HashMap<K,V> Tensor Arena &T/&mut T Option<T> Result<T,E> @fs fn(T)->R dyn Trait
 - Bind: `let x=1;` `let mut y=2;` `const N:i64=8;` `struct Pt{x:i64}` `enum E{A,B(i64)}`
-- Ownership: move on assign/push; `.clone()` (T: Clone); `&x`/`&mut x` (NLL).
+- Ownership: move on assign/push; `.clone()`; `&x`/`&mut x` (NLL).
 
 ## Syntax
 - Fn: `fn sq(x: i64) -> i64 = x * x;` trailing expr returns; exhaustive `match`, `?`
@@ -24,10 +24,11 @@ Zero-GC RAII language (C11).
 
 ## Builtins
 - IO/Math: print println assert assert_eq min max clamp abs sqrt exp log sin cos pow
+- Arith: checked ops trap overflow/bad shift; wrapping_add/sub/mul/shl/shr wrap
 - Vec<T>: `let mut v: Vec<Pt> = Vec::new();` push get->&T pop->Option<T> set len clone contains sort map/filter/fold; HashMap<K,V> K=str|i64: insert get->Option<&V> has del keys clone
 - Stdlib: fs_read_to_string fs_write_string env_args env_get proc_run
-- JSON/Net: json_is_valid/get_str/get_i64 net_tcp_listen/accept/connect/send/recv/close
-- Str/AD: str_eq/len/find/slice/parse_i64 tensor_zeros/get/set ad_matmul/relu/backward
+- JSON/Net: json_is_valid/get_str/get_i64 net_tcp_*
+- Str/AD: str_eq/len/find/slice/parse_i64 tensor_* ad_*
 
 ## CLI & Errors
 - `ailc-rs check f.ail --compact-json` `fix f.ail --all --json` `test f.ail --json --repro SEED` `verify --json`

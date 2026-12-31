@@ -1,0 +1,11 @@
+fn main() -> i64 {
+    let a = 1;
+    assert_eq(a << 63, -9223372036854775808);
+    let b: i32 = 1;
+    assert_eq(b << 31, -2147483648);
+    let c: u64 = 1;
+    let d: u64 = c << 63;
+    assert_eq(d >> 63, c);
+    println("shift_into_sign_bit_ok");
+    return 0;
+}

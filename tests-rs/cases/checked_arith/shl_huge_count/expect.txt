@@ -5,4 +5,3 @@ mode=run
 expect=error
 stderr_contains=integer shift out of range
 stdout_not_contains=unreachable
-xfail=checked shifts not implemented yet (Day 2 slice): oversize/negative counts are raw C UB

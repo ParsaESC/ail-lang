@@ -809,10 +809,42 @@ This document separates what is **implemented & verified by execution**, **emitt
   There is no `wrapping_*` escape hatch yet; hash/RNG-style recurrences
   must reduce inputs to stay in range (stdlib `hash_i64` updated
   accordingly; results unchanged for `|k| < 2147483647`).
-- **Remaining gaps**: shifts (`<<`/`>>`) with oversized/negative
-  counts are still raw C operators (UB); `i8`/`i16`/`u8`/`u16` are
-  accepted by the type checker but have no distinct C representation
-  or checked helpers; `usize` shares the signed int64_t representation,
-  so it traps at `INT64_MAX` rather than `UINT64_MAX`; non-literal
-  `const` expressions referencing other constants are not folded and
-  remain unchecked C constant expressions.
+- **Remaining gaps** (as of 2026-12-31): shifts (`<<`/`>>`) with
+  oversized/negative counts are still raw C operators (UB);
+  `i8`/`i16`/`u8`/`u16` are accepted by the type checker but have no
+  distinct C representation or checked helpers; `usize` shares the
+  signed int64_t representation, so it traps at `INT64_MAX` rather
+  than `UINT64_MAX`; non-literal `const` expressions referencing
+  other constants are not folded and remain unchecked C constant
+  expressions.
+
+## Checked shifts, wrapping arithmetic, narrow integers (2027-01-01)
+
+- **Resolved**: `<<`/`>>` and compound `<<=`/`>>=` (new syntax) are
+  checked for every integer type: counts outside `0 <= n < width`
+  trap (`AIL PANIC: integer shift out of range: ...`, exit 1); the
+  bit result is two's-complement (`1i64 << 63 == INT64_MIN`, signed
+  `>>` arithmetic), computed in the unsigned domain with `memcpy`
+  bit-copies, so generated C has no UB and no implementation-defined
+  shift behavior. `wrapping_add`/`wrapping_sub`/`wrapping_mul`/
+  `wrapping_shl`/`wrapping_shr` builtins are the explicit wrapping
+  escape hatch (shift counts masked modulo the width); width comes
+  from the operands or a typed integer expectation. `i8`/`i16`/`u8`/
+  `u16` now have distinct C representations (`int8_t` etc.) with the
+  full checked + wrapping helper set, narrow `~`/bitwise results,
+  and range-checked typed literals (`let x: u8 = 300;` is a compile
+  error; explicit `as` casts still truncate). Integer `const`
+  expressions fold references to other integer consts, `wrapping_*`
+  calls, and `as` casts with the same checked semantics (out-of-range
+  const shift counts and const reference cycles are compile errors);
+  unused consts no longer trip `-Werror=unused-const-variable`.
+  Regression cases: `tests-rs/cases/checked_arith/` grows 17 → 45
+  cases (the 18 red cases from the autonomous-week Day 1 slice plus
+  10 new ones; all `xfail` markers removed).
+- **Remaining numeric gaps**: `usize`/`isize` still share the signed
+  int64_t representation (`usize` traps at `INT64_MAX`, not
+  `UINT64_MAX`); integer literals above `i64::MAX` are rejected at
+  parse time even in `u64` context; mixed-width arithmetic still
+  promotes to the wider operand type (C-like) rather than being a
+  type error; `@prop` parameters still cannot be narrow integers
+  (runner generation is i64-based, rejected with a clear error).

@@ -3,4 +3,3 @@ source=checked-shifts-day1
 mode=run
 expect=ok
 stdout_contains=compound_shift_ok
-xfail=compound shift-assign <<= >>= not implemented yet (Day 2 slice)

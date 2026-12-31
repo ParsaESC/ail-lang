@@ -743,7 +743,7 @@ const KEYWORDS: &[&str] = &[
     "spawn", "as", "const", "trait", "match", "loop", "dyn",
 ];
 const TYPE_NAMES: &[&str] = &[
-    "i64", "i32", "u64", "usize", "f64", "f32", "bool", "str", "void", "String", "VecI64",
+    "i64", "i32", "i16", "i8", "u64", "u32", "u16", "u8", "usize", "isize", "f64", "f32", "bool", "str", "void", "String", "VecI64",
     "VecF64", "VecStr", "MapI64", "Vec", "HashMap", "Option", "Result", "Tensor", "Arena",
 ];
 const ATTR_NAMES: &[&str] = &[

@@ -1,0 +1,13 @@
+const A: i32 = 1;
+const B: i64 = A << 30;
+const C: i64 = wrapping_add(9223372036854775807, 1);
+const D: i64 = 1 << 63;
+const E: u8 = 200 + 55;
+fn main() -> i64 {
+    assert_eq(B, 1073741824);
+    assert_eq(C, -9223372036854775808);
+    assert_eq(D, -9223372036854775808);
+    assert_eq(E, 255);
+    println("const_ref_shift_ok");
+    return 0;
+}

@@ -1,0 +1,7 @@
+const A: i32 = 1;
+const B: i64 = A << 32;
+fn main() -> i64 {
+    println(B);
+    println("unreachable");
+    return 0;
+}

@@ -385,7 +385,8 @@ fn builtin_ret_ty(name: &str) -> Ty {
         | "vec_str_len" | "map_i64_len" | "map_i64_get" | "string_len"
         | "proc_run" | "time_monotonic_ms" | "time_unix_ms" | "json_get_i64"
         | "net_tcp_listen" | "net_tcp_local_port" | "net_tcp_accept" | "net_tcp_connect" | "net_tcp_send" | "http_serve"
-        | "min" | "max" | "clamp" | "vec_sum" | "vec_min" | "vec_max" => Ty::Int,
+        | "min" | "max" | "clamp" | "vec_sum" | "vec_min" | "vec_max"
+        | "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "wrapping_shl" | "wrapping_shr" => Ty::Int,
         "str_eq" | "str_starts_with" | "str_is_i64" | "fs_write"
         | "map_i64_set" | "map_i64_has" | "map_i64_del"
         | "string_is_empty" | "string_eq" | "fs_write_string" | "fs_exists" | "fs_remove" | "env_has"

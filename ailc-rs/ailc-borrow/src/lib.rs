@@ -2209,7 +2209,7 @@ fn find_block_close(lines: &[String], start: usize) -> Option<usize> {
 
 fn default_value_for_type(ty: &str, prog: &ProgramSummary) -> String {
     match ty.trim() {
-        "i64" | "i32" | "u64" | "usize" => "0".to_string(),
+        "i64" | "i32" | "i16" | "i8" | "u64" | "u32" | "u16" | "u8" | "usize" | "isize" => "0".to_string(),
         "f64" | "f32" => "0.0".to_string(),
         "bool" => "false".to_string(),
         "str" => "\"\"".to_string(),

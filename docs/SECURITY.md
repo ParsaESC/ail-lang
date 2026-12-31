@@ -47,14 +47,12 @@ is implemented and covered by tests; known gaps are stated as gaps.
   `ailc-codegen`), so a row-typed handle and the rowless handle are
   the same C type and row-typed programs compile and run.
 
-- **Shifts are not yet checked.** Oversized or negative shift counts
-  (`<<`/`>>`) still compile to raw C operators and are undefined
-  behavior in the generated code; guard shift counts in code that
-  handles untrusted numbers. (Arithmetic `+ - * / %` and unary `-` are
-  checked — see Hardening implemented.) There is also no wrapping
-  arithmetic escape hatch yet: code that intentionally relies on
-  two's-complement wrap (e.g. some hash/RNG recurrences) will trap on
-  overflow and must reduce its inputs first.
+- **`usize` is signed-backed.** `usize`/`isize` share the `int64_t`
+  representation, so `usize` traps at `INT64_MAX` rather than
+  `UINT64_MAX`, and integer literals above `i64::MAX` are rejected at
+  parse time even in a `u64` context (build large `u64` values with
+  arithmetic or `wrapping_*`). Explicit `as` casts truncate, as in
+  Rust/C; they are the documented way to narrow a value.
 - **MCP path confinement is not a sandbox for executed code.** Caller-
   supplied tool paths are confined to the workspace root (below), but
   a program run via `ail_run` — or built via `ail_build` and run later
@@ -75,17 +73,29 @@ is implemented and covered by tests; known gaps are stated as gaps.
 - Integer literals range-checked at parse time; diagnostic echoes
   truncated.
 - Checked integer arithmetic in generated C: `+`, `-`, `*`, `/`, `%`,
-  compound assignment, and unary `-` on `i64`/`isize`/`usize`
-  (int64_t-backed), `i32`, `u64`, and `u32` lower to `ail_<ty>_<op>`
+  `<<`, `>>`, compound assignment (including `<<=`/`>>=`), and unary
+  `-` on `i8`/`i16`/`i32`/`i64`/`isize`/`usize` (the last two
+  int64_t-backed) and `u8`/`u16`/`u32`/`u64` lower to `ail_<ty>_<op>`
   helpers in `runtime/include/ail_runtime.h`. Overflow (including
-  unsigned overflow and `INT_MIN / -1`, `INT_MIN % -1`) and
-  division/modulo by zero trap with `AIL PANIC: integer overflow: ...`
-  / `AIL PANIC: integer division by zero` on stderr and exit code 1 —
-  never C undefined behavior or silent wrapping. Literal integer
-  `const` expressions are folded at compile time with checked
-  arithmetic and rejected on overflow/division by zero. Inclusive
-  `for` loops ending at `INT64_MAX` terminate instead of overflowing
-  the loop counter. Regression cases: `tests-rs/cases/checked_arith/`.
+  unsigned overflow and `INT_MIN / -1`, `INT_MIN % -1`), division/
+  modulo by zero, and shift counts outside `0 <= n < width` trap with
+  `AIL PANIC: integer overflow: ...` / `AIL PANIC: integer shift out
+  of range: ...` on stderr and exit code 1 — never C undefined
+  behavior or silent wrapping. Shifts check only the count: the bit
+  result is two's-complement (`1i64 << 63 == INT64_MIN`, signed `>>`
+  arithmetic), built in the unsigned domain so no implementation-
+  defined behavior is involved. The explicit escape hatch is
+  `wrapping_add`/`wrapping_sub`/`wrapping_mul`/`wrapping_shl`/
+  `wrapping_shr` (wrap modulo 2^width; shift counts masked modulo
+  the width). Integer `const` expressions — including references to
+  other integer consts, `wrapping_*` calls, and `as` casts — are
+  folded at compile time with the same checked semantics and
+  rejected on overflow/division by zero/out-of-range shift counts;
+  const reference cycles are a compile error. Typed integer literals
+  that do not fit their type (`let x: u8 = 300;`) are compile errors,
+  not truncations. Inclusive `for` loops ending at `INT64_MAX`
+  terminate instead of overflowing the loop counter. Regression
+  cases: `tests-rs/cases/checked_arith/` (45 cases).
 - `ail.toml` validation: package-name charset, no NUL/absolute/`..`
   traversal in entry and dependency paths; `--locked` enforces
   SHA-256 lockfile verification.

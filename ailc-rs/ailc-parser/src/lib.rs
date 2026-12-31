@@ -481,7 +481,7 @@ fn expand_derives(st: &StructDecl, line: usize, col: usize) -> Vec<FnDecl> {
                         let v = if derive_is_owned_ty(fty)
                             || (!matches!(
                                 fty.trim(),
-                                "i64" | "i32" | "u64" | "usize" | "f64" | "f32" | "bool" | "str"
+                                "i64" | "i32" | "i16" | "i8" | "u64" | "u32" | "u16" | "u8" | "usize" | "isize" | "f64" | "f32" | "bool" | "str"
                             ) && !fty.trim().starts_with('&'))
                         {
                             Expr::MethodCall {
@@ -1766,7 +1766,7 @@ fn parse_enum(&mut self, is_pub: bool) -> Result<EnumDecl, String> {
             _ => {
                 let expr = self.parse_expr()?;
                 let op_kind = self.cur().kind.as_str();
-                if matches!(op_kind, "EQ" | "PLUSEQ" | "MINUSEQ" | "STAREQ" | "SLASHEQ" | "PERCENTEQ" | "PIPEEQ" | "AMPEQ" | "CARETEQ") {
+                if matches!(op_kind, "EQ" | "PLUSEQ" | "MINUSEQ" | "STAREQ" | "SLASHEQ" | "PERCENTEQ" | "PIPEEQ" | "AMPEQ" | "CARETEQ" | "SHLEQ" | "SHREQ") {
                     let op_tok = self.advance().clone();
                     let op = op_tok.value;
                     let val = self.parse_expr()?;
@@ -2440,6 +2440,8 @@ fn builtin_arities() -> HashMap<String, Arity> {
         ("vec_i64_len", 1), ("vec_i64_new", 0), ("vec_i64_pop", 1),
         ("vec_i64_push", 2), ("vec_i64_set", 3),
         ("vec_map", 2), ("vec_max", 1), ("vec_min", 1), ("vec_sum", 1),
+        ("wrapping_add", 2), ("wrapping_sub", 2), ("wrapping_mul", 2),
+        ("wrapping_shl", 2), ("wrapping_shr", 2),
         ("vec_str_clear", 1), ("vec_str_clone", 1), ("vec_str_free", 1), ("vec_str_get", 2),
         ("vec_str_len", 1), ("vec_str_new", 0), ("vec_str_pop", 1), ("vec_str_push", 2), ("vec_str_set", 3),
         ("map_i64_clear", 1), ("map_i64_clone", 1), ("map_i64_del", 2), ("map_i64_free", 1),
