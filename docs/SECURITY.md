@@ -61,8 +61,11 @@ is implemented and covered by tests; known gaps are stated as gaps.
   pointing outside the project; it does not isolate the program.
   The HTTP transport rejects non-loopback `Host`/`Origin` headers so
   websites cannot drive it, but any local process still can call it
-  (within the same confinement). The `ail_run` timeout kills only the
-  direct child; grandchildren a program spawns may outlive it.
+  (within the same confinement). On Unix the `ail_run` timeout kills
+  the program's whole process group, so grandchildren do not outlive
+  it — unless a grandchild calls `setsid()` itself to escape the
+  group. On Windows only the direct child is killed (no job-object
+  wrapper yet), so grandchildren may outlive it there.
 
 ## Hardening implemented
 
@@ -117,13 +120,26 @@ is implemented and covered by tests; known gaps are stated as gaps.
   `runtime/`/stdlib, and dependency search paths declared by the
   project's own `ail.toml`. The check is check-then-use; a local actor
   racing to swap a component for a symlink in between is out of scope.
-- `ail_run` execution timeout: `timeout_ms` argument, else
-  `AIL_MCP_RUN_TIMEOUT_MS`, else 30 s (accepted range 1 ms–600 s;
-  out-of-range values are rejected, not clamped). On expiry the child
-  is killed and reaped and the result carries `timeout:true` with the
-  partial stdout/stderr. The child's stdin is null so it cannot
-  consume JSON-RPC frames. Compilation time is not covered by the
-  timeout.
+- Bounded MCP child processes: every child the server spawns (the C
+  compiler/linker and the `ail_run` program) runs under a timeout and
+  a per-stream output cap, in its own Unix process group. Run timeout:
+  `timeout_ms` argument, else `AIL_MCP_RUN_TIMEOUT_MS`, else 30 s.
+  Compile+link timeout (one shared deadline for both stages):
+  `compile_timeout_ms`, else `AIL_MCP_COMPILE_TIMEOUT_MS`, else
+  120 s. Both accept 1 ms–600 s. Output cap: `max_output_bytes`,
+  else `AIL_MCP_MAX_OUTPUT_BYTES`, else 1 MiB per stream
+  (1 KiB–64 MiB); excess output is drained and discarded, and
+  `ail_run` results report `stdout_truncated`/`stderr_truncated`
+  plus total `stdout_bytes`/`stderr_bytes`. Out-of-range limit values
+  are rejected, not clamped. On run expiry the whole process group
+  is SIGKILLed and reaped and the result carries `timeout:true` with
+  the partial (capped) stdout/stderr; a grandchild still holding the
+  output pipes 500 ms after the child exits is group-killed too, so
+  inherited pipes cannot hang the server. Child stdin is null so it
+  cannot consume JSON-RPC frames. Limits: a grandchild that calls
+  `setsid()` escapes the group; on Windows only the direct child is
+  killed; the in-process frontend (check/codegen) is not covered by
+  the compile timeout (it is bounded by recursion caps).
 - Deterministic fuzzing (`ailc-rs fuzz-gen | ailc-rs fuzz-batch`) runs
   in the toolchain test suite; the full pipeline must never panic on
   generated hostile inputs.

@@ -398,6 +398,64 @@ mcp_bad_timeout_out=$(cd "$MCP_WS" && printf '%s\n' \
     '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ail_run","arguments":{"source":"fn main() { println(1); }","timeout_ms":0}}}' \
     | "$ABS_BIN" mcp 2>/dev/null)
 contains mcp_run_bad_timeout "$mcp_bad_timeout_out" 'timeout_ms'
+# Invalid compile-timeout / output-cap values are rejected too.
+mcp_bad_limits_out=$(cd "$MCP_WS" && printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ail_run","arguments":{"source":"fn main() { println(1); }","compile_timeout_ms":0}}}' \
+    '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ail_run","arguments":{"source":"fn main() { println(1); }","max_output_bytes":10}}}' \
+    '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ail_build","arguments":{"source":"fn main() { println(1); }","compile_timeout_ms":999999999}}}' \
+    | "$ABS_BIN" mcp 2>/dev/null)
+contains mcp_bad_compile_timeout "$mcp_bad_limits_out" 'compile_timeout_ms'
+contains mcp_bad_output_cap "$mcp_bad_limits_out" 'max_output_bytes'
+# Output cap: a chatty program is truncated per stream (flag + total
+# byte count reported), the response stays bounded, exit code survives.
+mcp_cap_out=$(cd "$MCP_WS" && printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ail_run","arguments":{"source":"fn main() { let mut i = 0; while i < 20000 { println(123456789); i = i + 1; } }","max_output_bytes":1024}}}' \
+    | "$ABS_BIN" mcp 2>/dev/null)
+contains mcp_output_cap_flag "$mcp_cap_out" '\"stdout_truncated\":true'
+contains mcp_output_cap_bytes "$mcp_cap_out" '\"stdout_bytes\":200000'
+contains mcp_output_cap_exit "$mcp_cap_out" '\"exit_code\":0'
+_mcp_cap_len=$(printf '%s' "$mcp_cap_out" | wc -c | tr -d ' ')
+[ "$_mcp_cap_len" -lt 20000 ] && ok mcp_output_cap_bounded || \
+    bad mcp_output_cap_bounded "response was $_mcp_cap_len bytes"
+# Env-configured output cap applies when no param is given.
+mcp_env_cap_out=$(cd "$MCP_WS" && printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ail_run","arguments":{"source":"fn main() { let mut i = 0; while i < 20000 { println(123456789); i = i + 1; } }"}}}' \
+    | AIL_MCP_MAX_OUTPUT_BYTES=1024 "$ABS_BIN" mcp 2>/dev/null)
+contains mcp_env_output_cap "$mcp_env_cap_out" '\"stdout_truncated\":true'
+# Process-group kill (Unix): a grandchild spawned by the program must
+# not outlive the ail_run timeout. The grandchild would touch a marker
+# after 2 s; the parent loops forever and is killed at 300 ms.
+case "$(uname -s 2>/dev/null)" in
+Linux|Darwin|*BSD)
+    printf '@proc fn main() { proc_run("sh -c %ssleep 2; touch grandchild_marker%s &"); let mut i = 0; while true { i = i + 1; } }\n' "'" "'" > "$MCP_WS/spawn.ail"
+    rm -f "$MCP_WS/grandchild_marker"
+    mcp_group_out=$(cd "$MCP_WS" && printf '%s\n' \
+        '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ail_run","arguments":{"path":"spawn.ail","timeout_ms":300}}}' \
+        | "$ABS_BIN" mcp 2>/dev/null)
+    contains mcp_group_timeout "$mcp_group_out" 'timed out after 300 ms'
+    sleep 3
+    [ ! -e "$MCP_WS/grandchild_marker" ] && ok mcp_group_grandchild_killed || \
+        bad mcp_group_grandchild_killed "grandchild survived the timeout and touched its marker"
+    # Compile timeout: a fake compiler that hangs (and spawns a
+    # grandchild) is killed as a process tree at compile_timeout_ms.
+    printf '#!/bin/sh\nsh -c %ssleep 2; touch %s/cc_grandchild_marker%s &\nsleep 30\n' "'" "$MCP_WS" "'" > "$TMP/fake_cc.sh"
+    chmod +x "$TMP/fake_cc.sh"
+    rm -f "$MCP_WS/cc_grandchild_marker"
+    _mcp_t0=$(date +%s)
+    mcp_cc_timeout_out=$(cd "$MCP_WS" && printf '%s\n' \
+        '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ail_run","arguments":{"source":"fn main() { println(1); }","compile_timeout_ms":300}}}' \
+        '{"jsonrpc":"2.0","id":2,"method":"ping"}' \
+        | AIL_CC="$TMP/fake_cc.sh" "$ABS_BIN" mcp 2>/dev/null)
+    _mcp_elapsed=$(( $(date +%s) - _mcp_t0 ))
+    contains mcp_compile_timeout_error "$mcp_cc_timeout_out" 'C compile timed out after 300 ms'
+    contains mcp_compile_timeout_server_alive "$mcp_cc_timeout_out" '"id":2'
+    [ "$_mcp_elapsed" -lt 25 ] && ok mcp_compile_timeout_prompt || \
+        bad mcp_compile_timeout_prompt "took ${_mcp_elapsed}s (300ms compile timeout expected)"
+    sleep 3
+    [ ! -e "$MCP_WS/cc_grandchild_marker" ] && ok mcp_compile_group_killed || \
+        bad mcp_compile_group_killed "compiler grandchild survived the compile timeout"
+    ;;
+esac
 
 # --- undefined variables are E0202 (v2 Phase 2 slice 4) ---
 printf 'fn main() -> i64 {\n    println(y);\n    return 0;\n}\n' > "$TMP/undef_expr.ail"

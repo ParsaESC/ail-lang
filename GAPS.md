@@ -848,3 +848,28 @@ This document separates what is **implemented & verified by execution**, **emitt
   promotes to the wider operand type (C-like) rather than being a
   type error; `@prop` parameters still cannot be narrow integers
   (runner generation is i64-based, rejected with a clear error).
+
+## MCP bounded child processes (2027-01-01)
+
+- **Resolved**: MCP child processes (C compiler/linker for
+  `ail_build`/`ail_run`, executed program for `ail_run`) now run
+  under a timeout, a per-stream output cap, and process-tree
+  teardown. Compile+link share one deadline (`compile_timeout_ms` /
+  `AIL_MCP_COMPILE_TIMEOUT_MS`, default 120 s); run timeout unchanged
+  (`timeout_ms` / `AIL_MCP_RUN_TIMEOUT_MS`, default 30 s); output cap
+  `max_output_bytes` / `AIL_MCP_MAX_OUTPUT_BYTES`, default 1 MiB per
+  stream, excess drained/discarded with `stdout_truncated`/
+  `stderr_truncated` + total byte counts in the result. On Unix the
+  child leads its own process group (`process_group(0)` + `kill(-pid,
+  SIGKILL)` via direct `kill(2)` declaration, zero dependencies), so
+  grandchildren are killed on timeout and cannot hang the server by
+  holding inherited pipes (500 ms grace, then group kill).
+  Regression tests in `tests-rs/check_toolchain.sh` (grandchild
+  marker, fake-compiler hang + grandchild, cap flag/bytes/bounded
+  response, env cap, invalid-limit rejection).
+- **Remaining gaps**: a grandchild that calls `setsid()` escapes the
+  process group; on Windows only the direct child is killed (no
+  job-object wrapper); the in-process frontend (check/codegen) has
+  no timeout (bounded by recursion caps only); output beyond the cap
+  is discarded, not spooled to a file; the CLI `run`/`build` compile
+  path is still unbounded (interactive use, Ctrl-C).
