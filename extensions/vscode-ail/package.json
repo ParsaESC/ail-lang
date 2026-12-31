@@ -2,7 +2,7 @@
   "name": "ail-lang",
   "displayName": "AIL Language Support",
   "description": "Syntax highlighting and native LSP 3.17 language server (`ailc-rs lsp`) for AIL (.ail) files in VS Code and Cursor.",
-  "version": "1.0.0",
+  "version": "2.0.1",
   "publisher": "ail-lang",
   "license": "MIT OR Apache-2.0",
   "engines": {
@@ -20,8 +20,13 @@
     "languages": [
       {
         "id": "ail",
-        "aliases": ["AIL", "ail"],
-        "extensions": [".ail"],
+        "aliases": [
+          "AIL",
+          "ail"
+        ],
+        "extensions": [
+          ".ail"
+        ],
         "configuration": "./language-configuration.json"
       }
     ],
@@ -42,11 +47,27 @@
         },
         "ail.server.args": {
           "type": "array",
-          "items": { "type": "string" },
-          "default": ["lsp"],
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "lsp"
+          ],
           "description": "Arguments passed to ailc-rs when starting the stdio language server."
         }
       }
     }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ParsaESC/ail-lang.git",
+    "directory": "extensions/vscode-ail"
+  },
+  "homepage": "https://github.com/ParsaESC/ail-lang",
+  "bugs": {
+    "url": "https://github.com/ParsaESC/ail-lang/issues"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
   }
 }

@@ -1,0 +1,8 @@
+.git
+ailc-rs/target
+benchmarks
+archive
+apps
+playground
+*.md
+!AIL_SPEC_MINI.md

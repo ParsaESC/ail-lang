@@ -1,0 +1,32 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.ParsaESC/ail-lang",
+  "title": "AIL Language Tools",
+  "description": "Check, fix, build and run AIL code with compact diagnostics for AI agents.",
+  "version": "2.0.1",
+  "repository": {
+    "url": "https://github.com/ParsaESC/ail-lang",
+    "source": "github"
+  },
+  "websiteUrl": "https://github.com/ParsaESC/ail-lang/blob/main/docs/MCP_SETUP.md",
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/parsaesc/ail-lang:2.0.1",
+      "runtimeHint": "docker",
+      "runtimeArguments": [
+        {
+          "type": "named",
+          "name": "-v",
+          "description": "Mount your AIL project into the container (host_path:/workspace)",
+          "format": "string",
+          "isRequired": false,
+          "placeholder": "/path/to/project:/workspace"
+        }
+      ],
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
