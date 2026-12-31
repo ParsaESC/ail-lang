@@ -2202,10 +2202,46 @@ fn repl_eval(src: &str) -> Result<String, String> {
 
 pub const AIL_VERSION: &str = "2.0.1";
 
+const USAGE: &str = "Usage: ailc-rs <init|lock|publish|lex|parse|ast|hir|check|fix|emit-c|build|run|bench|test|fmt|lint|explain|index|context|query|refactor|verify|repl|doc|map|mcp|lsp|fuzz-gen|fuzz-batch> [options] [file]";
+
+/// One-line usage for the subcommands a new user meets first; anything
+/// else falls back to the top-level usage line. Printed for
+/// `ailc-rs --help`, `ailc-rs help [cmd]`, and `ailc-rs <cmd> --help`
+/// (which previously treated `--help` as a project/file path, and for
+/// `mcp`/`lsp` silently started the stdio server).
+fn print_help(cmd: Option<&str>) {
+    let line = match cmd {
+        Some("init") => "Usage: ailc-rs init <name> [--template cli|lib]",
+        Some("lock") => "Usage: ailc-rs lock [project-dir]",
+        Some("check") => "Usage: ailc-rs check [--compact-json] [--locked] [file|project-dir]",
+        Some("fix") => "Usage: ailc-rs fix <file> [--all] [--json]",
+        Some("build") => "Usage: ailc-rs build [--locked] [--release] [file|project-dir] [-o <output>]",
+        Some("run") => "Usage: ailc-rs run [--locked] [file|project-dir] [-- <program-args>...]",
+        Some("test") => "Usage: ailc-rs test [file|dir] [--json] [--repro <seed>]",
+        Some("explain") => "Usage: ailc-rs explain <error-code> [--json]  (e.g. ailc-rs explain E0401)",
+        Some("verify") => "Usage: ailc-rs verify [file|dir]",
+        Some("mcp") => "Usage: ailc-rs mcp [--http [port]]  (stdio MCP server; --http serves 127.0.0.1 only)",
+        Some("lsp") => "Usage: ailc-rs lsp  (stdio LSP 3.17 server)",
+        _ => USAGE,
+    };
+    println!("{}", line);
+    if cmd.is_none() {
+        println!("Run 'ailc-rs <command> --help' for a command's usage; see docs/QUICKSTART.md to get started.");
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() >= 2 && (args[1] == "--version" || args[1] == "-V" || args[1] == "version") {
         println!("ailc-rs {}", AIL_VERSION);
+        return;
+    }
+    if args.len() >= 2 && (args[1] == "--help" || args[1] == "-h" || args[1] == "help") {
+        print_help(args.get(2).map(|a| a.as_str()));
+        return;
+    }
+    if args.len() >= 3 && (args[2] == "--help" || args[2] == "-h") {
+        print_help(Some(args[1].as_str()));
         return;
     }
     if args.len() >= 2 && args[1] == "mcp" {
@@ -2234,7 +2270,7 @@ fn main() {
         process::exit(run_fuzz_gen(&args));
     }
     if args.len() < 2 {
-        eprintln!("Usage: ailc-rs <init|lock|publish|lex|parse|ast|hir|check|fix|emit-c|build|run|bench|test|fmt|lint|explain|index|context|query|refactor|verify|repl|doc|map|mcp|lsp|fuzz-gen|fuzz-batch> [options] [file]");
+        eprintln!("{}", USAGE);
         process::exit(2);
     }
     let mut opts = parse_cli_args(&args);

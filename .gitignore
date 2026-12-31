@@ -30,3 +30,6 @@ Thumbs.db
 *.swo
 .vscode/
 .idea/
+
+# Python benchmark subjects (py_compile bytecode)
+__pycache__/
