@@ -5,7 +5,7 @@ pub struct BumpRegion { capacity: i64, used: i64, align: i64 }
 pub struct PoolAllocator { block_size: i64, total_blocks: i64, free_blocks: i64 }
 pub struct SlabHeader { object_size: i64, active_count: i64, max_objects: i64 }
 
-pub fn make_arena(bytes: i64) -> Arena { return arena_new(bytes); }
+@unsafe pub fn make_arena(bytes: i64) -> Arena { return arena_new(bytes); }
 pub fn align_up(size: i64, align: i64) -> i64 {
     if align <= 1 { return size; }
     let rem = size % align;

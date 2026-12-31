@@ -9,7 +9,7 @@
             return out;
         }
 
-        fn work() -> i64 {
+        @unsafe fn work() -> i64 {
             let mut total: f64 = 0.0;
             for i in 0..10 {
                 let a = tensor_ones(4, 4);
@@ -35,7 +35,7 @@
             return mutex_i64_get(mu) + vec_i64_get(&m, 0) + (t2.sum() as i64);
         }
 
-        fn main() -> i64 {
+        @unsafe fn main() -> i64 {
             alloc_live_reset();
             let res = work();
             let live = alloc_live_count();

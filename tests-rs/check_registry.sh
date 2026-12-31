@@ -152,5 +152,95 @@ else
   echo "ok   traversal_tarball_rejected (skipped: tar refused to create ../ entry)"
 fi
 
+# --- security regressions: version traversal, ext:: git, symlink cycle ---
+# A registry version is joined into the cache path (name-version-sha);
+# "../../../pwned" must be rejected, not escape the registry cache.
+OUT=$("$AILC" publish --dry-run "$TMP/mathlib") || bad republish_mathlib_exit
+SHA=$(echo "$OUT" | sed -n 's/.*"sha256":"\([0-9a-f]*\)".*/\1/p')
+mkdir -p "$TMP/registry2"
+cp "$TMP/mathlib/target/mathlib-0.2.0.tar.gz" "$TMP/registry2/"
+cat > "$TMP/registry2/index.json" <<EOF
+{"packages":{"mathlib":{"versions":{"../../../pwned":{"tarball":"mathlib-0.2.0.tar.gz","sha256":"$SHA"}}}}}
+EOF
+mkdir -p "$TMP/app3/src"
+cat > "$TMP/app3/ail.toml" <<EOF
+[package]
+name = "app3"
+version = "0.1.0"
+edition = "2024"
+
+[registry]
+index = "$TMP/registry2"
+
+[dependencies]
+mathlib = { registry = "mathlib", version = "../../../pwned" }
+
+[build]
+entry = "src/main.ail"
+release = false
+EOF
+printf 'fn main() { println("x"); }\n' > "$TMP/app3/src/main.ail"
+"$AILC" lock "$TMP/app3" >/dev/null 2>&1 && bad version_traversal_rejected || ok version_traversal_rejected
+if find "$TMP" -name '*pwned*' | grep -q .; then bad version_traversal_no_escape; else ok version_traversal_no_escape; fi
+# Package version with traversal must not reach the publish tarball path.
+mkdir -p "$TMP/badver/src"
+cat > "$TMP/badver/ail.toml" <<'EOF'
+[package]
+name = "badver"
+version = "../../evil"
+edition = "2024"
+
+[dependencies]
+
+[build]
+entry = "src/badver.ail"
+release = false
+EOF
+printf 'pub fn badver() -> i64 = 0;\n' > "$TMP/badver/src/badver.ail"
+"$AILC" publish --dry-run "$TMP/badver" >/dev/null 2>&1 && bad package_version_traversal_rejected || ok package_version_traversal_rejected
+
+# git ext:: transport executes a command; it must be rejected outright.
+mkdir -p "$TMP/app4/src"
+cat > "$TMP/app4/ail.toml" <<EOF
+[package]
+name = "app4"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+x = { git = "ext::touch $TMP/ext_pwned", rev = "main" }
+
+[build]
+entry = "src/main.ail"
+release = false
+EOF
+printf 'fn main() { println("x"); }\n' > "$TMP/app4/src/main.ail"
+"$AILC" lock "$TMP/app4" >/dev/null 2>&1 && bad git_ext_rejected || ok git_ext_rejected
+[ -e "$TMP/ext_pwned" ] && bad git_ext_not_executed || ok git_ext_not_executed
+
+# Symlink cycle / symlinked dir must not be walked: lock hashes exactly
+# ail.toml + src/main.ail (files = 2), not the looped tree.
+mkdir -p "$TMP/app5/src"
+cat > "$TMP/app5/ail.toml" <<'EOF'
+[package]
+name = "app5"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+
+[build]
+entry = "src/main.ail"
+release = false
+EOF
+printf 'fn main() { println("x"); }\n' > "$TMP/app5/src/main.ail"
+if ln -s "$TMP/app5" "$TMP/app5/loop" 2>/dev/null && ln -s "$TMP/mathlib" "$TMP/app5/linked" 2>/dev/null; then
+  "$AILC" lock "$TMP/app5" >/dev/null 2>&1 && ok symlink_cycle_lock || bad symlink_cycle_lock
+  grep -q '^files = 2$' "$TMP/app5/ail.lock" && ok symlink_dirs_not_walked || bad symlink_dirs_not_walked
+else
+  echo "ok   symlink_cycle_lock (skipped: cannot create symlinks)"
+  echo "ok   symlink_dirs_not_walked (skipped: cannot create symlinks)"
+fi
+
 [ "$FAIL" = 0 ] && echo "ALL REGISTRY TESTS PASSED" || echo "REGISTRY TESTS FAILED"
 exit "$FAIL"

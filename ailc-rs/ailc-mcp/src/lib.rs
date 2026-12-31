@@ -229,13 +229,45 @@ impl<'a> JsonParser<'a> {
                 }
             } else if b < 0x20 {
                 return Err(format!("unescaped control byte 0x{:02x}", b));
-            } else {
-                // Decode full UTF-8 char
-                let rest = std::str::from_utf8(&self.bytes[self.pos..])
+            } else if b < 0x80 {
+                // Bulk-copy the ASCII run. Validating the whole remaining
+                // input per char (the old code) made parsing O(n^2): a
+                // 1 MiB string took ~18 s.
+                let start = self.pos;
+                while self.pos < self.bytes.len() {
+                    let c = self.bytes[self.pos];
+                    if !(0x20..0x80).contains(&c) || c == b'"' || c == b'\\' {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                let chunk = std::str::from_utf8(&self.bytes[start..self.pos])
                     .map_err(|_| "invalid UTF-8 in string".to_string())?;
-                let ch = rest.chars().next().ok_or_else(|| "unexpected EOF".to_string())?;
+                out.push_str(chunk);
+            } else {
+                // Decode one multi-byte UTF-8 char from a bounded slice
+                // (at most 4 bytes), keeping the scan linear.
+                let width = if b >= 0xF0 {
+                    4
+                } else if b >= 0xE0 {
+                    3
+                } else if b >= 0xC0 {
+                    2
+                } else {
+                    return Err("invalid UTF-8 in string".to_string());
+                };
+                let end = self.pos + width;
+                if end > self.bytes.len() {
+                    return Err("invalid UTF-8 in string".to_string());
+                }
+                let s = std::str::from_utf8(&self.bytes[self.pos..end])
+                    .map_err(|_| "invalid UTF-8 in string".to_string())?;
+                let ch = s.chars().next().ok_or_else(|| "unexpected EOF".to_string())?;
+                if ch.len_utf8() != width {
+                    return Err("invalid UTF-8 in string".to_string());
+                }
                 out.push(ch);
-                self.pos += ch.len_utf8();
+                self.pos = end;
             }
         }
         Err("unterminated JSON string".to_string())
@@ -1156,18 +1188,43 @@ fn collect_sources_mcp(target: &Path) -> Vec<(String, String)> {
     out
 }
 
+const MAX_COLLECT_DEPTH: usize = 32;
+
 fn collect_ail_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    collect_ail_files_depth(dir, out, 0);
+}
+
+fn collect_ail_files_depth(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    if depth > MAX_COLLECT_DEPTH {
+        return;
+    }
     if let Ok(rd) = fs::read_dir(dir) {
-        let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+        // Keep each entry's file_type: it does not follow symlinks, so a
+        // symlinked directory (e.g. a cycle back to an ancestor) is never
+        // descended into. The explicitly named root may still be a symlink.
+        let mut entries: Vec<(PathBuf, bool, bool)> = rd
+            .filter_map(|e| e.ok())
+            .map(|x| {
+                let ft = x.file_type().ok();
+                (
+                    x.path(),
+                    ft.map(|f| f.is_dir()).unwrap_or(false),
+                    ft.map(|f| f.is_symlink()).unwrap_or(false),
+                )
+            })
+            .collect();
         entries.sort();
-        for p in entries {
-            if p.is_dir() {
+        for (p, is_dir, is_symlink) in entries {
+            if is_dir {
                 if let Some(nm) = p.file_name().and_then(|n| n.to_str()) {
                     if matches!(nm, "target" | ".ail_cache" | "__pycache__") {
                         continue;
                     }
                 }
-                collect_ail_files(&p, out);
+                collect_ail_files_depth(&p, out, depth + 1);
+            } else if is_symlink && p.is_dir() {
+                // Symlinked directory: do not follow (cycle / escape risk).
+                continue;
             } else if p.extension().and_then(|e| e.to_str()) == Some("ail") {
                 out.push(p);
             }
@@ -1254,6 +1311,92 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
 // Binds 127.0.0.1 only and has NO authentication: local-only by design,
 // never expose this port. Stdio remains the primary transport. One
 // request per connection (`Connection: close`), 1 MiB body cap.
+//
+// Binding loopback alone does not stop a web page in the user's browser
+// from POSTing here (CSRF / DNS rebinding into tools like ail_run), so
+// every request must also carry a loopback `Host` header and, when an
+// `Origin` header is present (browsers always send one on POST fetches),
+// a loopback Origin. Non-browser local clients send no Origin and a
+// 127.0.0.1/localhost Host, so they keep working unchanged.
+
+/// True for a `Host` header value (or Origin authority) naming loopback:
+/// `127.0.0.1`, `localhost`, or `[::1]`, each with an optional `:port`.
+fn is_loopback_authority(authority: &str) -> bool {
+    let a = authority.trim().to_ascii_lowercase();
+    if a.is_empty() || a.chars().any(|c| c.is_whitespace() || c == '@' || c == '/') {
+        return false;
+    }
+    let host: &str = if let Some(rest) = a.strip_prefix('[') {
+        // Bracketed IPv6 literal: only ::1, then optional :port.
+        match rest.split_once(']') {
+            Some((h, "")) => h,
+            Some((h, tail))
+                if tail.starts_with(':')
+                    && tail[1..].chars().all(|c| c.is_ascii_digit())
+                    && tail.len() > 1 =>
+            {
+                h
+            }
+            _ => return false,
+        }
+    } else {
+        match a.rsplit_once(':') {
+            Some((h, port))
+                if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) =>
+            {
+                h
+            }
+            _ => a.as_str(),
+        }
+    };
+    let host = host.strip_suffix('.').unwrap_or(host);
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// True only for an `Origin` value of the form `http(s)://<loopback>`.
+/// `null` (sandboxed frames), other schemes, and any non-loopback host
+/// are rejected.
+fn is_loopback_origin(origin: &str) -> bool {
+    let o = origin.trim();
+    let authority = match o
+        .strip_prefix("http://")
+        .or_else(|| o.strip_prefix("https://"))
+    {
+        Some(rest) => rest,
+        None => return false,
+    };
+    // Origin is scheme + authority only; tolerate a lone trailing slash.
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    !authority.contains(['/', '?', '#']) && is_loopback_authority(authority)
+}
+
+/// Validate Host/Origin of one HTTP request head. Returns Err(reason)
+/// when the request must be rejected with 403 before any tool runs.
+fn check_http_host_origin(headers: &str) -> Result<(), &'static str> {
+    let mut seen_host = false;
+    for line in headers.lines().skip(1) {
+        let (name, value) = match line.split_once(':') {
+            Some(kv) => kv,
+            None => continue,
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("host") {
+            seen_host = true;
+            if !is_loopback_authority(value) {
+                return Err("forbidden Host header (loopback only)");
+            }
+        } else if name.eq_ignore_ascii_case("origin") {
+            if !is_loopback_origin(value) {
+                return Err("forbidden Origin header (loopback only)");
+            }
+        }
+    }
+    if !seen_host {
+        return Err("missing Host header (loopback only)");
+    }
+    Ok(())
+}
 
 pub fn run_mcp_http(port: u16) {
     use std::io::{Read, Write};
@@ -1296,6 +1439,19 @@ pub fn run_mcp_http(port: u16) {
             None => continue,
         };
         let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        // CSRF / DNS-rebinding guard: reject non-loopback Host/Origin
+        // before reading the body or dispatching any tool.
+        if let Err(reason) = check_http_host_origin(&headers) {
+            let payload = format!("{{\"error\":\"{}\"}}", reason);
+            let response = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            continue;
+        }
         let mut lines = headers.lines();
         let request_line = lines.next().unwrap_or("");
         let method = request_line.split_whitespace().next().unwrap_or("");
@@ -1347,16 +1503,27 @@ pub fn run_mcp_http(port: u16) {
 pub fn run_mcp_stdio() {
     let stdin = io::stdin();
     let stdout = io::stdout();
+    let mut input = io::BufReader::new(stdin.lock());
     let mut out = io::BufWriter::new(stdout.lock());
-    for line_res in stdin.lock().lines() {
-        let line = match line_res {
-            Ok(l) => l,
+    // Read raw bytes line by line: `BufRead::lines` errors on invalid
+    // UTF-8 and used to kill the server, dropping every later request.
+    // A bad line now gets a JSON-RPC parse error and serving continues.
+    let mut raw: Vec<u8> = Vec::new();
+    loop {
+        raw.clear();
+        match input.read_until(b'\n', &mut raw) {
+            Ok(0) => break, // EOF
+            Ok(_) => {}
             Err(e) => {
                 eprintln!("ailc-rs mcp stdin error: {}", e);
                 break;
             }
+        }
+        let resp = match std::str::from_utf8(&raw) {
+            Ok(line) => handle_jsonrpc_line(line),
+            Err(_) => Some(jsonrpc_err("null", -32700, "Parse error: invalid UTF-8")),
         };
-        if let Some(resp) = handle_jsonrpc_line(&line) {
+        if let Some(resp) = resp {
             if let Err(e) = writeln!(out, "{}", resp).and_then(|_| out.flush()) {
                 eprintln!("ailc-rs mcp stdout error: {}", e);
                 break;

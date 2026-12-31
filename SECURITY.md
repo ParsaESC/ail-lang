@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| `1.0.x` (current GA release) | Yes |
-| `< 1.0.0` | Upgrade to `1.0.0` |
+| `2.0.x` (current release) | Yes |
+| `< 2.0.0` | Upgrade to latest `2.0.x` |
 
 ## Reporting a Vulnerability
 

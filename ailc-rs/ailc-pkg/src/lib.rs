@@ -329,6 +329,111 @@ fn parse_inline_table(val: &str, line_no: usize) -> Result<BTreeMap<String, Stri
     Ok(map)
 }
 
+/// A version string ends up in filesystem paths (registry cache dir
+/// `name-version-sha`, publish tarball `name-version.tar.gz`), so it must
+/// never carry path separators or traversal: charset `[A-Za-z0-9._+-]`
+/// only (covers semver prerelease/build metadata), no `..`, and it must
+/// start with an alphanumeric.
+pub fn validate_version(version: &str) -> Result<(), String> {
+    let ok = !version.is_empty()
+        && version.len() <= 128
+        && version
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_alphanumeric())
+            .unwrap_or(false)
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+        && !version.contains("..");
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid version '{}': use [A-Za-z0-9._+-] with no '..'",
+            version
+        ))
+    }
+}
+
+/// Allowlist for git dependency URLs. Anything else — above all
+/// `ext::command`, which makes git execute an arbitrary command, plus
+/// `fd::`, plaintext `http://`/`git://`, and option-like `-...` values —
+/// is rejected before git ever sees it. Allowed: `https://`, `ssh://`,
+/// scp-like `git@host:path`, `file://`, and local filesystem paths
+/// (absolute, `./`, `../`, `~/`, Windows drive, or a plain relative path
+/// with no scheme-like `:` before the first `/`).
+pub fn validate_git_url(url: &str) -> Result<(), String> {
+    let reject = || {
+        Err(format!(
+            "unsafe git dependency url '{}': allowed forms are https://, ssh://, git@host:path, file://, or a local path",
+            url
+        ))
+    };
+    if url.is_empty()
+        || url.starts_with('-')
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return reject();
+    }
+    for scheme in ["https://", "ssh://", "file://"] {
+        if let Some(rest) = url.strip_prefix(scheme) {
+            // Require a non-empty authority/path and no option-like host.
+            let authority = rest.split('/').next().unwrap_or("");
+            if rest.is_empty()
+                || authority.starts_with('-')
+                || (scheme != "file://" && authority.is_empty())
+            {
+                return reject();
+            }
+            return Ok(());
+        }
+    }
+    if let Some(rest) = url.strip_prefix("git@") {
+        // scp-like syntax: git@host:path
+        return match rest.split_once(':') {
+            Some((host, path))
+                if !host.is_empty()
+                    && host
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                    && !path.is_empty()
+                    && !path.starts_with('-') =>
+            {
+                Ok(())
+            }
+            _ => reject(),
+        };
+    }
+    // Windows drive path, e.g. C:\repos\lib or C:/repos/lib.
+    let bytes = url.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\')
+    {
+        return Ok(());
+    }
+    // Local paths: absolute, explicitly relative, or home-relative.
+    if url.starts_with('/')
+        || url.starts_with("./")
+        || url.starts_with("../")
+        || url.starts_with("~/")
+        || url == "."
+        || url == ".."
+    {
+        return Ok(());
+    }
+    // Plain relative path (e.g. `vendor/lib`, `lib.git`): allowed only
+    // when no `:` appears before the first `/`, since `scheme:...`
+    // (ext::, fd::, http:...) is how git transports are selected.
+    let first_slash = url.find('/').unwrap_or(url.len());
+    if !url[..first_slash].contains(':') {
+        return Ok(());
+    }
+    reject()
+}
+
 pub fn parse_manifest_str(content: &str) -> Result<Manifest, (usize, String)> {
     let mut section = String::new();
     let mut name: Option<String> = None;
@@ -526,6 +631,8 @@ pub fn parse_manifest_str(content: &str) -> Result<Manifest, (usize, String)> {
     {
         return Err((1, format!("invalid 'package.name': '{}' (use [A-Za-z0-9_-])", pkg_name)));
     }
+    validate_version(&version)
+        .map_err(|m| (1, format!("invalid 'package.version': {}", m)))?;
     if entry.contains('\0')
         || Path::new(&entry).is_absolute()
         || entry.split(|c| c == '/' || c == '\\').any(|seg| seg == "..")
@@ -533,6 +640,8 @@ pub fn parse_manifest_str(content: &str) -> Result<Manifest, (usize, String)> {
         return Err((1, format!("unsafe 'build.entry' path '{}': must stay inside project directory", entry)));
     }
     for (dep_k, dep_v) in dependencies.iter_mut() {
+        validate_version(&dep_v.version)
+            .map_err(|m| (1, format!("dependency '{}': {}", dep_k, m)))?;
         match &mut dep_v.source {
             DepSource::Path => {
                 if dep_v.path.contains('\0') || Path::new(&dep_v.path).is_absolute() {
@@ -544,8 +653,13 @@ pub fn parse_manifest_str(content: &str) -> Result<Manifest, (usize, String)> {
                 }
             }
             DepSource::Git { url, rev } => {
-                if url.is_empty() || url.starts_with('-') || url.contains('\0') || rev.is_empty() || rev.starts_with('-') || rev.contains('\0') {
-                    return Err((1, format!("unsafe git dependency '{}': url/rev must be non-empty and not start with '-'", dep_k)));
+                validate_git_url(url)
+                    .map_err(|m| (1, format!("dependency '{}': {}", dep_k, m)))?;
+                if rev.is_empty()
+                    || rev.starts_with('-')
+                    || rev.chars().any(|c| c.is_whitespace() || c.is_control())
+                {
+                    return Err((1, format!("unsafe git dependency '{}': rev must be non-empty and not start with '-'", dep_k)));
                 }
             }
             DepSource::Registry { package, index } => {
@@ -588,15 +702,41 @@ pub fn parse_manifest(manifest_path: &Path) -> Result<Manifest, (usize, String)>
 
 // ── Reproducible `ail.lock` (Canonical Transitive SHA-256) ──────────────
 
+const MAX_COLLECT_DEPTH: usize = 32;
+
 fn collect_pkg_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let mut entries: Vec<PathBuf> = Vec::new();
+    collect_pkg_files_depth(root, dir, out, 0)
+}
+
+fn collect_pkg_files_depth(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > MAX_COLLECT_DEPTH {
+        return Err(format!(
+            "directory nesting deeper than {} levels at {} (symlink cycle?)",
+            MAX_COLLECT_DEPTH,
+            dir.display()
+        ));
+    }
+    // file_type() does not follow symlinks: symlinked directories are
+    // never descended into, so a cycle back to an ancestor cannot make
+    // hashing/publishing walk (and hash) the tree over and over.
+    let mut entries: Vec<(PathBuf, bool, bool)> = Vec::new();
     let rd = fs::read_dir(dir)
         .map_err(|e| format!("failed to read directory {}: {}", dir.display(), e))?;
     for entry in rd.flatten() {
-        entries.push(entry.path());
+        let ft = entry.file_type().ok();
+        entries.push((
+            entry.path(),
+            ft.map(|f| f.is_dir()).unwrap_or(false),
+            ft.map(|f| f.is_symlink()).unwrap_or(false),
+        ));
     }
     entries.sort();
-    for p in entries {
+    for (p, is_dir, is_symlink) in entries {
         if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
             if matches!(
                 fname,
@@ -605,8 +745,10 @@ fn collect_pkg_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<
                 continue;
             }
         }
-        if p.is_dir() {
-            collect_pkg_files(root, &p, out)?;
+        if is_dir {
+            collect_pkg_files_depth(root, &p, out, depth + 1)?;
+        } else if is_symlink && p.is_dir() {
+            continue;
         } else if p.is_file() {
             let is_ail = p.extension().and_then(|s| s.to_str()) == Some("ail");
             let is_manifest = p == root.join("ail.toml");
@@ -697,6 +839,16 @@ fn run_cmd(prog: &str, args: &[&str], what: &str) -> Result<String, String> {
 /// The checked-out tree is exported with `git archive`, so the cache copy
 /// has no `.git` and content hashing covers exactly the locked tree.
 fn fetch_git_dep(url: &str, rev: &str) -> Result<(PathBuf, String), String> {
+    // Defense in depth: the manifest parser already allowlists the URL,
+    // but never hand git an unvalidated transport (`ext::` = command
+    // execution) even if a caller bypasses manifest parsing.
+    validate_git_url(url)?;
+    if rev.is_empty()
+        || rev.starts_with('-')
+        || rev.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!("unsafe git dependency rev '{}'", rev));
+    }
     let key = &sha256_hex(url.as_bytes())[..16];
     let root = cache_root().join("git");
     let repo = root.join(format!("{}.git", key));
@@ -704,7 +856,18 @@ fn fetch_git_dep(url: &str, rev: &str) -> Result<(PathBuf, String), String> {
     if !repo.is_dir() {
         run_cmd(
             "git",
-            &["clone", "--bare", "--quiet", url, &repo.to_string_lossy()],
+            &[
+                "-c",
+                "protocol.ext.allow=never",
+                "-c",
+                "protocol.fd.allow=never",
+                "clone",
+                "--bare",
+                "--quiet",
+                "--",
+                url,
+                &repo.to_string_lossy(),
+            ],
             "git dependency clone",
         )?;
     }
@@ -722,7 +885,18 @@ fn fetch_git_dep(url: &str, rev: &str) -> Result<(PathBuf, String), String> {
             // Unknown rev locally: fetch once, then resolve or fail loudly.
             run_cmd(
                 "git",
-                &["-C", &repo_s, "fetch", "--quiet", "--tags", "origin"],
+                &[
+                    "-c",
+                    "protocol.ext.allow=never",
+                    "-c",
+                    "protocol.fd.allow=never",
+                    "-C",
+                    &repo_s,
+                    "fetch",
+                    "--quiet",
+                    "--tags",
+                    "origin",
+                ],
                 "git dependency fetch",
             )?;
             resolve(&repo_s).map_err(|e| format!("git dependency rev '{}' not found in {}: {}", rev, url, e))?
@@ -778,7 +952,7 @@ fn fetch_git_dep(url: &str, rev: &str) -> Result<(PathBuf, String), String> {
 fn fetch_bytes(location: &str, what: &str) -> Result<Vec<u8>, String> {
     if location.starts_with("https://") || location.starts_with("http://") {
         let out = Command::new("curl")
-            .args(["-fsSL", "--max-time", "60", location])
+            .args(["-fsSL", "--max-time", "60", "--", location])
             .output()
             .map_err(|e| {
                 format!(
@@ -925,6 +1099,17 @@ fn fetch_registry_dep(
     version: &str,
     index: &str,
 ) -> Result<(PathBuf, String), String> {
+    // Package and version become path components under the registry
+    // cache (`name-version-sha`); validate before any join so a version
+    // like `../../../pwned` cannot escape the cache directory.
+    if package.is_empty()
+        || !package
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(format!("invalid registry package name '{}'", package));
+    }
+    validate_version(version)?;
     let index_bytes = fetch_bytes(index, "registry index")?;
     let index_text = String::from_utf8_lossy(&index_bytes).to_string();
     let entry = index_entry(&index_text, package, version).ok_or_else(|| {
@@ -1009,17 +1194,34 @@ fn fetch_registry_dep(
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    copy_dir_recursive_depth(src, dst, 0)
+}
+
+fn copy_dir_recursive_depth(src: &Path, dst: &Path, depth: usize) -> Result<(), String> {
+    if depth > MAX_COLLECT_DEPTH {
+        return Err(format!(
+            "directory nesting deeper than {} levels at {} (symlink cycle?)",
+            MAX_COLLECT_DEPTH,
+            src.display()
+        ));
+    }
     for entry in fs::read_dir(src)
         .map_err(|e| format!("failed to read {}: {}", src.display(), e))?
         .flatten()
     {
         let from = entry.path();
         let to = dst.join(entry.file_name());
-        if from.is_dir() {
+        let ft = entry.file_type().ok();
+        if ft.map(|f| f.is_symlink()).unwrap_or(false) {
+            // Registry tarballs with link entries are already rejected;
+            // never follow a symlink out of the unpack tree regardless.
+            continue;
+        }
+        if ft.map(|f| f.is_dir()).unwrap_or(false) {
             fs::create_dir_all(&to)
                 .map_err(|e| format!("failed to create {}: {}", to.display(), e))?;
-            copy_dir_recursive(&from, &to)?;
-        } else if from.is_file() {
+            copy_dir_recursive_depth(&from, &to, depth + 1)?;
+        } else if ft.map(|f| f.is_file()).unwrap_or(false) {
             fs::copy(&from, &to)
                 .map_err(|e| format!("failed to copy {}: {}", from.display(), e))?;
         }

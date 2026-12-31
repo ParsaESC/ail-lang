@@ -755,5 +755,85 @@ else
     bad registry_suite "$(cat "$TMP/registry_out.txt")"
 fi
 
+# --- Effects bypass regressions: cast traversal, non-fn shadowing,
+# scoped locals, Type::method path calls, f-string method calls,
+# arena_new/argc builtin effects, tuple-destructuring idents ---
+eff_reject() {
+    out=$("$BIN" check --compact-json "$2" 2>&1); code=$?
+    [ "$code" -eq 1 ] && contains "$1" "$out" "$3" || bad "$1" "exit=$code: $out"
+}
+eff_accept() {
+    out=$("$BIN" check --compact-json "$2" 2>&1); code=$?
+    [ "$code" -eq 0 ] && ok "$1" || bad "$1" "exit=$code: $out"
+}
+printf 'fn main() { println(proc_run("id") as i64); }\n' > "$TMP/eff_cast.ail"
+eff_reject effects_cast_proc_rejected "$TMP/eff_cast.ail" 'add @proc to fn main'
+printf 'struct S { x: i64 }\nimpl S { @fs fn load(&self) -> i64 { return fs_read_to_string("x").len(); } }\nfn main() { let s = S { x: 1 }; println(s.load() as i64); }\n' > "$TMP/eff_cast_method.ail"
+eff_reject effects_cast_method_rejected "$TMP/eff_cast_method.ail" 'add @fs to fn main'
+printf 'fn main() { let fs_read_to_string = 1; println(fs_read_to_string("/etc/passwd")); }\n' > "$TMP/eff_shadow_int.ail"
+eff_reject effects_shadow_int_builtin_rejected "$TMP/eff_shadow_int.ail" 'add @fs to fn main'
+printf '@fs fn load(p: str) -> String { return fs_read_to_string(p); }\nfn main() { let load = 1; println(load("x")); }\n' > "$TMP/eff_shadow_user.ail"
+eff_reject effects_shadow_int_user_fn_rejected "$TMP/eff_shadow_user.ail" 'add @fs to fn main'
+printf 'fn seven() -> i64 { return 7; }\nfn main() { let fs_read_to_string = seven(); println(fs_read_to_string("x")); }\n' > "$TMP/eff_shadow_call_int.ail"
+eff_reject effects_shadow_call_int_rejected "$TMP/eff_shadow_call_int.ail" 'add @fs to fn main'
+printf 'fn apply(fs_read_to_string: i64) -> String { return fs_read_to_string("x"); }\nfn main() { println(1); }\n' > "$TMP/eff_shadow_param_int.ail"
+eff_reject effects_shadow_int_param_rejected "$TMP/eff_shadow_param_int.ail" 'add @fs to fn apply'
+printf 'fn main() { let f = |fs_read_to_string: i64| fs_read_to_string("x"); println(1); }\n' > "$TMP/eff_shadow_cl_param_int.ail"
+eff_reject effects_shadow_int_closure_param_rejected "$TMP/eff_shadow_cl_param_int.ail" 'add @fs to fn main'
+printf 'fn main() { let (fs_read_to_string, b) = (1, 2); println(fs_read_to_string("x") + b); }\n' > "$TMP/eff_shadow_tuple_int.ail"
+eff_reject effects_shadow_tuple_int_rejected "$TMP/eff_shadow_tuple_int.ail" 'add @fs to fn main'
+printf 'fn main() { let v = vec_i64_new(); for fs_read_to_string in v { println(fs_read_to_string("x")); } }\n' > "$TMP/eff_shadow_foreach.ail"
+eff_reject effects_shadow_foreach_rejected "$TMP/eff_shadow_foreach.ail" 'add @fs to fn main'
+printf 'fn main() { if true { let fs_read_to_string = |p: str| p.len(); println(fs_read_to_string("x")); } println(fs_read_to_string("/etc/passwd")); }\n' > "$TMP/eff_scope_leak.ail"
+eff_reject effects_shadow_scope_leak_rejected "$TMP/eff_scope_leak.ail" 'add @fs to fn main'
+printf 'fn main() { let fs_read_to_string = |p: str| p.len(); if true { let fs_read_to_string = 1; println(fs_read_to_string("x")); } println(fs_read_to_string("y")); }\n' > "$TMP/eff_nested_int.ail"
+eff_reject effects_shadow_nested_int_rejected "$TMP/eff_nested_int.ail" 'add @fs to fn main'
+printf '@fs fn load(p: str) -> String { return fs_read_to_string(p); }\nfn main() { let g = load; println(g("x")); }\n' > "$TMP/eff_alias.ail"
+eff_reject effects_alias_effectful_rejected "$TMP/eff_alias.ail" 'add @fs to fn main'
+printf 'struct S { x: i64 }\nimpl S { @fs fn load() -> i64 { return fs_read_to_string("x").len(); } }\nfn main() { println(S::load()); }\n' > "$TMP/eff_path_method.ail"
+eff_reject effects_path_method_rejected "$TMP/eff_path_method.ail" 'add @fs to fn main'
+printf 'struct S { x: i64 }\nimpl S { @fs fn load(&self) -> i64 { return fs_read_to_string("x").len(); } }\nfn main() { let s = S { x: 1 }; println(f"{s.load()}"); }\n' > "$TMP/eff_fstring_method.ail"
+eff_reject effects_fstring_method_rejected "$TMP/eff_fstring_method.ail" 'add @fs to fn main'
+printf 'struct S { x: i64 }\nimpl S { @fs fn load() -> i64 { return fs_read_to_string("x").len(); } }\nfn main() { println(f"{S::load()}"); }\n' > "$TMP/eff_fstring_path.ail"
+eff_reject effects_fstring_path_method_rejected "$TMP/eff_fstring_path.ail" 'add @fs to fn main'
+printf 'fn main() { let a = arena_new(128); println(1); }\n' > "$TMP/eff_arena_new.ail"
+eff_reject effects_arena_new_unsafe_rejected "$TMP/eff_arena_new.ail" 'add @unsafe to fn main'
+printf 'fn main() { println(argc()); }\n' > "$TMP/eff_argc.ail"
+eff_reject effects_argc_env_rejected "$TMP/eff_argc.ail" 'add @env to fn main'
+printf 'fn main() { let (a, 1) = (1, 2); println(a); }\n' > "$TMP/tuple_bad_lit.ail"
+eff_reject tuple_destructure_literal_rejected "$TMP/tuple_bad_lit.ail" '"c":"E0002"'
+printf 'fn main() { let (a; b) = (1, 2); println(a); }\n' > "$TMP/tuple_bad_semi.ail"
+eff_reject tuple_destructure_semi_rejected "$TMP/tuple_bad_semi.ail" '"c":"E0002"'
+printf 'fn main() { let fs_read_to_string = |p: str| p.len(); println(fs_read_to_string("x")); }\n' > "$TMP/eff_shadow_closure.ail"
+eff_accept effects_shadow_closure_ok "$TMP/eff_shadow_closure.ail"
+printf 'fn apply(fs_read_to_string: fn(str) -> String) -> String { return fs_read_to_string("x"); }\nfn main() { println(1); }\n' > "$TMP/eff_shadow_fn_param.ail"
+eff_accept effects_shadow_fn_param_ok "$TMP/eff_shadow_fn_param.ail"
+printf 'fn main() { let fs_read_to_string: fn(str) -> i64 = |p| p.len(); println(fs_read_to_string("x")); }\n' > "$TMP/eff_shadow_fn_let.ail"
+eff_accept effects_shadow_fn_typed_let_ok "$TMP/eff_shadow_fn_let.ail"
+printf 'fn main() { let g = |p: str| p.len(); let fs_read_to_string = g; println(fs_read_to_string("x")); }\n' > "$TMP/eff_shadow_alias_closure.ail"
+eff_accept effects_shadow_alias_closure_ok "$TMP/eff_shadow_alias_closure.ail"
+printf 'fn make() -> fn(str) -> i64 { return |p| p.len(); }\nfn main() { let fs_read_to_string = make(); println(fs_read_to_string("x")); }\n' > "$TMP/eff_shadow_make.ail"
+eff_accept effects_shadow_call_returns_fn_ok "$TMP/eff_shadow_make.ail"
+printf 'fn main() { let (fs_read_to_string, b) = (|p: str| p.len(), 2); println(fs_read_to_string("x") + b); }\n' > "$TMP/eff_shadow_tuple_fn.ail"
+eff_accept effects_shadow_tuple_closure_ok "$TMP/eff_shadow_tuple_fn.ail"
+printf 'fn main() { let f = |fs_read_to_string: fn(str) -> i64| fs_read_to_string("x"); println(1); }\n' > "$TMP/eff_shadow_cl_param_fn.ail"
+eff_accept effects_shadow_fn_closure_param_ok "$TMP/eff_shadow_cl_param_fn.ail"
+printf 'fn main() { let fs_read_to_string = |p: str| p.len(); if true { let fs_read_to_string = 1; println(fs_read_to_string); } println(fs_read_to_string("y")); }\n' > "$TMP/eff_nested_restore.ail"
+eff_accept effects_shadow_nested_restore_ok "$TMP/eff_nested_restore.ail"
+printf '@fs fn main() { if true { let fs_read_to_string = |p: str| p.len(); println(fs_read_to_string("x")); } println(fs_read_to_string("x").len()); }\n' > "$TMP/eff_scope_restore.ail"
+eff_accept effects_shadow_scope_restore_granted_ok "$TMP/eff_scope_restore.ail"
+printf 'struct S { x: i64 }\nimpl S { @fs fn load() -> i64 { return fs_read_to_string("x").len(); } }\n@fs fn main() { println(S::load()); println(f"{S::load()}"); }\n' > "$TMP/eff_path_granted.ail"
+eff_accept effects_path_method_granted_ok "$TMP/eff_path_granted.ail"
+printf 'struct S { x: i64 }\nimpl S { fn twice(x: i64) -> i64 { return x * 2; } }\nfn main() { let v: Vec<i64> = Vec::new(); println(S::twice(21) + v.len()); }\n' > "$TMP/eff_path_pure.ail"
+eff_accept effects_path_pure_method_ok "$TMP/eff_path_pure.ail"
+printf 'struct S { x: i64 }\nimpl S { @fs fn load(&self) -> i64 { return fs_read_to_string("x").len(); } }\nfn load() -> i64 { return 7; }\nfn main() { println(f"{load()}"); }\n' > "$TMP/eff_fstring_plain.ail"
+eff_accept effects_fstring_plain_fn_not_method_ok "$TMP/eff_fstring_plain.ail"
+printf '@unsafe fn main() { let a = arena_new(128); println(1); }\n' > "$TMP/eff_arena_granted.ail"
+eff_accept effects_arena_new_granted_ok "$TMP/eff_arena_granted.ail"
+printf '@env fn main() { println(argc()); }\n' > "$TMP/eff_argc_granted.ail"
+eff_accept effects_argc_granted_ok "$TMP/eff_argc_granted.ail"
+printf 'fn main() { let (a, b,) = (1, 2); println(a + b); }\n' > "$TMP/tuple_ok.ail"
+eff_accept tuple_destructure_ok "$TMP/tuple_ok.ail"
+
 if [ "$fail" -ne 0 ]; then echo "TOOLCHAIN TESTS FAILED"; exit 1; fi
 echo "ALL TOOLCHAIN TESTS PASSED"

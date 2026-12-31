@@ -4,6 +4,7 @@
 #include "ail_runtime.h"
 
 #include <time.h>
+#include <limits.h>
 #include <stdatomic.h>
 #include <errno.h>
 #include <ctype.h>
@@ -47,9 +48,10 @@ static _Atomic int64_t g_alloc_count = 0;
 static _Atomic int64_t g_live_allocs = 0;
 
 static void* ail_aligned_alloc64(size_t bytes) {
+    if (bytes > SIZE_MAX - 63U) ail_panic("aligned_alloc64 size overflow");
     atomic_fetch_add_explicit(&g_alloc_count, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_live_allocs, 1, memory_order_relaxed);
-    size_t sz = (bytes + 63U) & ~63U;
+    size_t sz = (bytes + 63U) & ~(size_t)63U;
     if (sz == 0) sz = 64;
     void* ptr = NULL;
 #ifdef _WIN32
@@ -100,6 +102,17 @@ void ail_panic(const char* msg) {
     fprintf(stderr, "AIL PANIC: %s\n", msg ? msg : "unknown error");
     exit(1);
 }
+/* Bounds violations abort with a diagnostic, mirroring the existing
+ * ail_ad_check_same_shape / ail_ad_mse abort style. */
+#if defined(__GNUC__) || defined(__clang__)
+static void __attribute__((noreturn)) ail_index_abort(const char* fn, int64_t idx, int64_t len) {
+#else
+static void ail_index_abort(const char* fn, int64_t idx, int64_t len) {
+#endif
+    fprintf(stderr, "AIL runtime error: %s index %lld out of bounds (len %lld)\n",
+            fn, (long long)idx, (long long)len);
+    abort();
+}
 void ail_assert(bool cond, const char* msg) {
     if (!cond) { fprintf(stderr, "AIL ASSERTION FAILED: %s\n", msg ? msg : ""); exit(1); }
 }
@@ -145,17 +158,23 @@ AilArena ail_arena_new(size_t capacity) {
     return a;
 }
 void* ail_arena_alloc(AilArena* arena, size_t size) {
-    size_t aligned = (size + 7U) & ~7U;
-    if (arena->offset + aligned > arena->capacity) ail_panic("arena capacity exceeded");
+    if (!arena || !arena->base) ail_panic("arena_alloc on invalid arena");
+    if (size > SIZE_MAX - 7U) ail_panic("arena_alloc size overflow");
+    size_t aligned = (size + 7U) & ~(size_t)7U;
+    if (arena->offset > arena->capacity || aligned > arena->capacity - arena->offset) {
+        ail_panic("arena capacity exceeded");
+    }
     void* ptr = arena->base + arena->offset;
     arena->offset += aligned;
     return ptr;
 }
-void ail_arena_reset(AilArena* arena) { arena->offset = 0; }
+void ail_arena_reset(AilArena* arena) { if (arena) arena->offset = 0; }
 void ail_arena_free(AilArena* arena) { if (!arena) return; ail_aligned_free(arena->base); arena->base = NULL; arena->capacity = arena->offset = 0; }
 
 AilSlab ail_slab_new(size_t obj_size, size_t count) {
-    size_t stride = obj_size < sizeof(void*) ? sizeof(void*) : ((obj_size + 7U) & ~7U);
+    if (obj_size > SIZE_MAX - 7U) ail_panic("slab obj_size overflow");
+    size_t stride = obj_size < sizeof(void*) ? sizeof(void*) : ((obj_size + 7U) & ~(size_t)7U);
+    if (count > 0 && stride > SIZE_MAX / count) ail_panic("slab size overflow");
     uint8_t* base = (uint8_t*)ail_aligned_alloc64(stride * count);
     void* head = NULL;
     for (size_t i = count; i > 0; i--) {
@@ -167,16 +186,24 @@ AilSlab ail_slab_new(size_t obj_size, size_t count) {
     return s;
 }
 void* ail_slab_alloc(AilSlab* slab) {
-    if (!slab->free_list) ail_panic("slab exhausted");
+    if (!slab || !slab->free_list) ail_panic("slab exhausted");
     void* obj = slab->free_list;
     slab->free_list = *(void**)obj;
     slab->used++;
     return obj;
 }
 void ail_slab_free_obj(AilSlab* slab, void* ptr) {
+    if (!slab || !ptr) return;
+    if (!slab->base || slab->obj_size == 0 || (uint8_t*)ptr < slab->base) {
+        ail_panic("slab_free_obj invalid pointer");
+    }
+    size_t offset = (size_t)((uint8_t*)ptr - slab->base);
+    if (offset % slab->obj_size != 0 || offset / slab->obj_size >= slab->capacity) {
+        ail_panic("slab_free_obj invalid pointer");
+    }
     *(void**)ptr = slab->free_list;
     slab->free_list = ptr;
-    slab->used--;
+    if (slab->used > 0) slab->used--;
 }
 void ail_slab_destroy(AilSlab* slab) { if (!slab) return; ail_aligned_free(slab->base); slab->base = NULL; slab->free_list = NULL; }
 
@@ -199,10 +226,19 @@ void ail_vec_i64_push(AilVecI64* v, int64_t val) {
     }
     v->data[v->len++] = val;
 }
-int64_t ail_vec_i64_get(const AilVecI64* v, int64_t idx) { return v->data[idx]; }
-void ail_vec_i64_set(AilVecI64* v, int64_t idx, int64_t val) { v->data[idx] = val; }
-int64_t ail_vec_i64_len(const AilVecI64* v) { return v->len; }
-int64_t ail_vec_i64_pop(AilVecI64* v) { return v->data[--v->len]; }
+int64_t ail_vec_i64_get(const AilVecI64* v, int64_t idx) {
+    if (!v || !v->data || idx < 0 || idx >= v->len) ail_index_abort("ail_vec_i64_get", idx, v ? v->len : 0);
+    return v->data[idx];
+}
+void ail_vec_i64_set(AilVecI64* v, int64_t idx, int64_t val) {
+    if (!v || !v->data || idx < 0 || idx >= v->len) ail_index_abort("ail_vec_i64_set", idx, v ? v->len : 0);
+    v->data[idx] = val;
+}
+int64_t ail_vec_i64_len(const AilVecI64* v) { return v ? v->len : 0; }
+int64_t ail_vec_i64_pop(AilVecI64* v) {
+    if (!v || !v->data || v->len <= 0) ail_index_abort("ail_vec_i64_pop", v ? v->len - 1 : -1, v ? v->len : 0);
+    return v->data[--v->len];
+}
 void ail_vec_i64_clear(AilVecI64* v) { if (v) v->len = 0; }
 void ail_vec_i64_free(AilVecI64* v) { if (!v) return; if (v->data) { atomic_fetch_sub_explicit(&g_live_allocs, 1, memory_order_relaxed); free(v->data); } v->data = NULL; v->len = v->cap = 0; }
 AilVecI64 ail_vec_i64_clone(const AilVecI64* v) {
@@ -230,9 +266,15 @@ void ail_vec_f64_push(AilVecF64* v, double val) {
     }
     v->data[v->len++] = val;
 }
-double ail_vec_f64_get(const AilVecF64* v, int64_t idx) { return v->data[idx]; }
-void ail_vec_f64_set(AilVecF64* v, int64_t idx, double val) { v->data[idx] = val; }
-int64_t ail_vec_f64_len(const AilVecF64* v) { return v->len; }
+double ail_vec_f64_get(const AilVecF64* v, int64_t idx) {
+    if (!v || !v->data || idx < 0 || idx >= v->len) ail_index_abort("ail_vec_f64_get", idx, v ? v->len : 0);
+    return v->data[idx];
+}
+void ail_vec_f64_set(AilVecF64* v, int64_t idx, double val) {
+    if (!v || !v->data || idx < 0 || idx >= v->len) ail_index_abort("ail_vec_f64_set", idx, v ? v->len : 0);
+    v->data[idx] = val;
+}
+int64_t ail_vec_f64_len(const AilVecF64* v) { return v ? v->len : 0; }
 void ail_vec_f64_clear(AilVecF64* v) { if (v) v->len = 0; }
 void ail_vec_f64_free(AilVecF64* v) { if (!v) return; if (v->data) { atomic_fetch_sub_explicit(&g_live_allocs, 1, memory_order_relaxed); free(v->data); } v->data = NULL; v->len = v->cap = 0; }
 AilVecF64 ail_vec_f64_clone(const AilVecF64* v) {
@@ -304,11 +346,10 @@ int64_t ail_count_words(const char* s) {
 /* ── Synchronization, Threads, Lock-Free Channels & Map-Reduce ─────── */
 AilMutexI64* ail_mutex_i64_new(int64_t initial) {
     AilMutexI64* m = (AilMutexI64*)malloc(sizeof(AilMutexI64));
-    if (m) {
-        atomic_fetch_add_explicit(&g_alloc_count, 1, memory_order_relaxed);
-        atomic_fetch_add_explicit(&g_live_allocs, 1, memory_order_relaxed);
-    }
-    pthread_mutex_init(&m->mu, NULL);
+    if (!m) ail_panic("mutex_i64 OOM");
+    atomic_fetch_add_explicit(&g_alloc_count, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_live_allocs, 1, memory_order_relaxed);
+    if (pthread_mutex_init(&m->mu, NULL) != 0) { free(m); ail_panic("mutex_i64 init failed"); }
     m->value = initial;
     return m;
 }
@@ -530,6 +571,31 @@ static void set_nonblocking(int fd) {
     if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
+/* Send the full buffer on a nonblocking socket: loop over partial sends,
+ * wait for writability on EAGAIN, retry on EINTR. */
+static bool ail_http_send_all(int fd, const char* buf, size_t len) {
+#ifdef MSG_NOSIGNAL
+    const int flags = MSG_NOSIGNAL;
+#else
+    const int flags = 0;
+#endif
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, buf + sent, len - sent, flags);
+        if (n > 0) { sent += (size_t)n; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pfd = { fd, POLLOUT, 0 };
+            int pr = poll(&pfd, 1, 5000);
+            if (pr > 0 && (pfd.revents & POLLOUT)) continue;
+            if (pr < 0 && errno == EINTR) continue;
+            return false;
+        }
+        return false;
+    }
+    return true;
+}
+
 int64_t ail_http_serve(int64_t port, int64_t max_requests, AilHttpHandler handler) {
     int srv = socket(AF_INET, SOCK_STREAM, 0);
     if (srv < 0) return -1;
@@ -586,14 +652,20 @@ int64_t ail_http_serve(int64_t port, int64_t max_requests, AilHttpHandler handle
                     char path[256] = "/";
                     sscanf(req_buf, "%15s %255s", method, path);
                     const char* body = handler ? handler(method, path) : "OK";
+                    if (!body) body = "";
                     size_t body_len = strlen(body);
+                    /* Header only in resp_buf; body is sent separately in
+                     * full, so bodies larger than resp_buf are neither
+                     * truncated nor read out of bounds (snprintf returns
+                     * the would-be length, not bytes written). */
                     int rlen = snprintf(
                         resp_buf, sizeof(resp_buf),
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
-                        body_len, body);
-                    if (rlen > 0) {
-                        ssize_t _w = send(fd, resp_buf, (size_t)rlen, 0);
-                        (void)_w;
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                        body_len);
+                    if (rlen > 0 && (size_t)rlen < sizeof(resp_buf)) {
+                        if (ail_http_send_all(fd, resp_buf, (size_t)rlen)) {
+                            (void)ail_http_send_all(fd, body, body_len);
+                        }
                     }
                     served++;
                 }
@@ -625,7 +697,11 @@ int64_t ail_json_count_objects(const char* json, int64_t len) {
 }
 
 double ail_fft_1d_bench(int64_t n) {
+    /* Radix-2 FFT requires a positive power of two; anything else would
+     * index out of bounds in the bit-reversal / butterfly loops. */
+    if (n <= 0 || (n & (n - 1)) != 0 || (uint64_t)n > (uint64_t)(SIZE_MAX / sizeof(double))) return 0.0;
 #ifdef AIL_USE_FFTW3
+    if (n > INT_MAX) return 0.0; /* fftw_plan_dft_1d takes int */
     fftw_complex* in = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * (size_t)n);
     fftw_complex* out_c = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * (size_t)n);
     #pragma omp parallel for schedule(static)
@@ -738,8 +814,22 @@ AilTensor ail_tensor_from_array(int64_t rows, int64_t cols, const double* vals) 
 }
 AilTensor ail_tensor_clone(const AilTensor* t) { return ail_tensor_from_array(t->rows, t->cols, t->data); }
 void ail_tensor_free(AilTensor* t) { if (!t) return; ail_aligned_free(t->data); t->data = NULL; t->rows = t->cols = t->size = 0; }
-double ail_tensor_get(const AilTensor* t, int64_t r, int64_t c) { return t->data[r * t->cols + c]; }
-void ail_tensor_set(AilTensor* t, int64_t r, int64_t c, double val) { t->data[r * t->cols + c] = val; }
+static int64_t ail_tensor_checked_index(const AilTensor* t, int64_t r, int64_t c, const char* fn) {
+    if (!t || !t->data || r < 0 || c < 0 || r >= t->rows || c >= t->cols ||
+        r > (INT64_MAX - c) / t->cols || r * t->cols + c >= t->size) {
+        fprintf(stderr, "AIL runtime error: %s index (%lld,%lld) out of bounds for tensor %lldx%lld\n",
+                fn, (long long)r, (long long)c,
+                (long long)(t ? t->rows : 0), (long long)(t ? t->cols : 0));
+        abort();
+    }
+    return r * t->cols + c;
+}
+double ail_tensor_get(const AilTensor* t, int64_t r, int64_t c) {
+    return t->data[ail_tensor_checked_index(t, r, c, "ail_tensor_get")];
+}
+void ail_tensor_set(AilTensor* t, int64_t r, int64_t c, double val) {
+    t->data[ail_tensor_checked_index(t, r, c, "ail_tensor_set")] = val;
+}
 
 AilTensor ail_tensor_add(const AilTensor* a, const AilTensor* b) {
     if (!a || !b || a->rows != b->rows || a->cols != b->cols || a->size != b->size) ail_panic("tensor_add shape mismatch");
@@ -988,16 +1078,32 @@ void ail_tensor_print(const AilTensor* t) {
 /* ── Reverse-Mode Automatic Differentiation ────────────────────────── */
 AilTape* ail_tape_new(void) {
     AilTape* t = (AilTape*)calloc(1, sizeof(AilTape));
-    if (t) {
-        atomic_fetch_add_explicit(&g_alloc_count, 1, memory_order_relaxed);
-        atomic_fetch_add_explicit(&g_live_allocs, 1, memory_order_relaxed);
-    }
+    if (!t) ail_panic("tape OOM");
+    atomic_fetch_add_explicit(&g_alloc_count, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_live_allocs, 1, memory_order_relaxed);
     return t;
 }
+static void ail_ad_check_id(const AilTape* tape, int64_t id, const char* fn) {
+    if (!tape || !tape->nodes || id < 0 || id >= tape->len) {
+        fprintf(stderr, "AIL runtime error: %s node id %lld out of bounds (tape len %lld)\n",
+                fn, (long long)id, (long long)(tape ? tape->len : 0));
+        abort();
+    }
+}
 static int64_t tape_push(AilTape* tape, AilTensor val, AilAutodiffOp op, int64_t p0, int64_t p1, bool rg) {
+    if (!tape) {
+        fprintf(stderr, "AIL runtime error: tape_push called with NULL tape\n");
+        abort();
+    }
+    if (tape->len < 0 || tape->cap < 0 || tape->len > tape->cap) ail_panic("tape corrupt len/cap");
     if (tape->len >= tape->cap) {
+        if (tape->cap > INT64_MAX / 2 || (size_t)tape->cap > (SIZE_MAX / sizeof(AilAdNode)) / 2) {
+            ail_panic("tape capacity overflow");
+        }
         int64_t ncap = tape->cap == 0 ? 64 : tape->cap * 2;
-        tape->nodes = (AilAdNode*)realloc(tape->nodes, (size_t)ncap * sizeof(AilAdNode));
+        AilAdNode* nnodes = (AilAdNode*)realloc(tape->nodes, (size_t)ncap * sizeof(AilAdNode));
+        if (!nnodes) ail_panic("tape OOM");
+        tape->nodes = nnodes;
         tape->cap = ncap;
     }
     int64_t id = tape->len++;
@@ -1005,6 +1111,7 @@ static int64_t tape_push(AilTape* tape, AilTensor val, AilAutodiffOp op, int64_t
     return id;
 }
 void ail_tape_reset(AilTape* tape) {
+    if (!tape) return;
     for (int64_t i = 0; i < tape->len; i++) {
         ail_tensor_free(&tape->nodes[i].val);
         ail_tensor_free(&tape->nodes[i].grad);
@@ -1012,8 +1119,13 @@ void ail_tape_reset(AilTape* tape) {
     tape->len = 0;
 }
 void ail_tape_free(AilTape* tape) { if (!tape) return; atomic_fetch_sub_explicit(&g_live_allocs, 1, memory_order_relaxed); ail_tape_reset(tape); free(tape->nodes); free(tape); }
-int64_t ail_ad_var(AilTape* tape, AilTensor val, bool rg) { return tape_push(tape, ail_tensor_clone(&val), AIL_OP_LEAF, -1, -1, rg); }
+int64_t ail_ad_var(AilTape* tape, AilTensor val, bool rg) {
+    if (!tape) { fprintf(stderr, "AIL runtime error: ail_ad_var called with NULL tape\n"); abort(); }
+    return tape_push(tape, ail_tensor_clone(&val), AIL_OP_LEAF, -1, -1, rg);
+}
 int64_t ail_ad_matmul(AilTape* tape, int64_t a, int64_t b) {
+    ail_ad_check_id(tape, a, "ail_ad_matmul");
+    ail_ad_check_id(tape, b, "ail_ad_matmul");
     return tape_push(tape, ail_tensor_matmul(&tape->nodes[a].val, &tape->nodes[b].val),
                      AIL_OP_MATMUL, a, b, tape->nodes[a].requires_grad || tape->nodes[b].requires_grad);
 }
@@ -1025,26 +1137,40 @@ static void ail_ad_check_same_shape(const char* op_name, const AilTensor* a, con
     }
 }
 int64_t ail_ad_add(AilTape* tape, int64_t a, int64_t b) {
+    ail_ad_check_id(tape, a, "ail_ad_add");
+    ail_ad_check_id(tape, b, "ail_ad_add");
     ail_ad_check_same_shape("ail_ad_add", &tape->nodes[a].val, &tape->nodes[b].val);
     return tape_push(tape, ail_tensor_add(&tape->nodes[a].val, &tape->nodes[b].val),
                      AIL_OP_ADD, a, b, tape->nodes[a].requires_grad || tape->nodes[b].requires_grad);
 }
 int64_t ail_ad_sub(AilTape* tape, int64_t a, int64_t b) {
+    ail_ad_check_id(tape, a, "ail_ad_sub");
+    ail_ad_check_id(tape, b, "ail_ad_sub");
     ail_ad_check_same_shape("ail_ad_sub", &tape->nodes[a].val, &tape->nodes[b].val);
     return tape_push(tape, ail_tensor_sub(&tape->nodes[a].val, &tape->nodes[b].val),
                      AIL_OP_SUB, a, b, tape->nodes[a].requires_grad || tape->nodes[b].requires_grad);
 }
 int64_t ail_ad_mul(AilTape* tape, int64_t a, int64_t b) {
+    ail_ad_check_id(tape, a, "ail_ad_mul");
+    ail_ad_check_id(tape, b, "ail_ad_mul");
     ail_ad_check_same_shape("ail_ad_mul", &tape->nodes[a].val, &tape->nodes[b].val);
     return tape_push(tape, ail_tensor_mul(&tape->nodes[a].val, &tape->nodes[b].val),
                      AIL_OP_MUL, a, b, tape->nodes[a].requires_grad || tape->nodes[b].requires_grad);
 }
 int64_t ail_ad_sum(AilTape* tape, int64_t a) {
+    ail_ad_check_id(tape, a, "ail_ad_sum");
     return tape_push(tape, ail_tensor_fill(1, 1, ail_tensor_sum(&tape->nodes[a].val)),
                      AIL_OP_SUM, a, -1, tape->nodes[a].requires_grad);
 }
 int64_t ail_ad_add_bias(AilTape* tape, int64_t x, int64_t b) {
+    ail_ad_check_id(tape, x, "ail_ad_add_bias");
+    ail_ad_check_id(tape, b, "ail_ad_add_bias");
     const AilTensor* xt = &tape->nodes[x].val; const AilTensor* bt = &tape->nodes[b].val;
+    if (!bt->data || bt->size < xt->cols) {
+        fprintf(stderr, "AIL runtime error: ail_ad_add_bias bias size %lld smaller than cols %lld\n",
+                (long long)bt->size, (long long)xt->cols);
+        abort();
+    }
     AilTensor out = ail_tensor_zeros(xt->rows, xt->cols);
     for (int64_t r = 0; r < xt->rows; r++)
         for (int64_t c = 0; c < xt->cols; c++)
@@ -1052,24 +1178,29 @@ int64_t ail_ad_add_bias(AilTape* tape, int64_t x, int64_t b) {
     return tape_push(tape, out, AIL_OP_ADD_BIAS, x, b, tape->nodes[x].requires_grad || tape->nodes[b].requires_grad);
 }
 int64_t ail_ad_tanh(AilTape* tape, int64_t a) {
+    ail_ad_check_id(tape, a, "ail_ad_tanh");
     const AilTensor* at = &tape->nodes[a].val;
     AilTensor out = ail_tensor_zeros(at->rows, at->cols);
     for (int64_t i = 0; i < at->size; i++) out.data[i] = tanh(at->data[i]);
     return tape_push(tape, out, AIL_OP_TANH, a, -1, tape->nodes[a].requires_grad);
 }
 int64_t ail_ad_relu(AilTape* tape, int64_t a) {
+    ail_ad_check_id(tape, a, "ail_ad_relu");
     const AilTensor* at = &tape->nodes[a].val;
     AilTensor out = ail_tensor_zeros(at->rows, at->cols);
     for (int64_t i = 0; i < at->size; i++) out.data[i] = at->data[i] > 0.0 ? at->data[i] : 0.0;
     return tape_push(tape, out, AIL_OP_RELU, a, -1, tape->nodes[a].requires_grad);
 }
 int64_t ail_ad_sigmoid(AilTape* tape, int64_t a) {
+    ail_ad_check_id(tape, a, "ail_ad_sigmoid");
     const AilTensor* at = &tape->nodes[a].val;
     AilTensor out = ail_tensor_zeros(at->rows, at->cols);
     for (int64_t i = 0; i < at->size; i++) out.data[i] = 1.0 / (1.0 + exp(-at->data[i]));
     return tape_push(tape, out, AIL_OP_SIGMOID, a, -1, tape->nodes[a].requires_grad);
 }
 int64_t ail_ad_mse(AilTape* tape, int64_t pred, int64_t target) {
+    ail_ad_check_id(tape, pred, "ail_ad_mse");
+    ail_ad_check_id(tape, target, "ail_ad_mse");
     const AilTensor* pt = &tape->nodes[pred].val; const AilTensor* tt = &tape->nodes[target].val;
     ail_ad_check_same_shape("ail_ad_mse", pt, tt);
     if (pt->size <= 0) {
@@ -1081,14 +1212,24 @@ int64_t ail_ad_mse(AilTape* tape, int64_t pred, int64_t target) {
     return tape_push(tape, ail_tensor_fill(1, 1, sum / (double)pt->size), AIL_OP_MSE, pred, target, tape->nodes[pred].requires_grad || tape->nodes[target].requires_grad);
 }
 void ail_ad_zero_grad(AilTape* tape) {
+    if (!tape) return;
     for (int64_t i = 0; i < tape->len; i++) memset(tape->nodes[i].grad.data, 0, (size_t)tape->nodes[i].grad.size * sizeof(double));
 }
 void ail_ad_backward(AilTape* tape, int64_t loss_id) {
-    if (loss_id < 0 || loss_id >= tape->len) return;
+    ail_ad_check_id(tape, loss_id, "ail_ad_backward");
     for (int64_t i = 0; i < tape->nodes[loss_id].grad.size; i++) tape->nodes[loss_id].grad.data[i] = 1.0;
     for (int64_t i = loss_id; i >= 0; i--) {
         AilAdNode* n = &tape->nodes[i];
         if (!n->requires_grad) continue;
+        /* Parent ids are validated before any dereference below. */
+        if (n->op == AIL_OP_ADD || n->op == AIL_OP_SUB || n->op == AIL_OP_MUL ||
+            n->op == AIL_OP_MATMUL || n->op == AIL_OP_ADD_BIAS || n->op == AIL_OP_MSE) {
+            ail_ad_check_id(tape, n->p0, "ail_ad_backward");
+            ail_ad_check_id(tape, n->p1, "ail_ad_backward");
+        } else if (n->op == AIL_OP_SUM || n->op == AIL_OP_TANH ||
+                   n->op == AIL_OP_RELU || n->op == AIL_OP_SIGMOID) {
+            ail_ad_check_id(tape, n->p0, "ail_ad_backward");
+        }
         switch (n->op) {
             case AIL_OP_ADD: {
                 AilAdNode *a = &tape->nodes[n->p0], *b = &tape->nodes[n->p1];
@@ -1181,10 +1322,24 @@ void ail_ad_backward(AilTape* tape, int64_t loss_id) {
         }
     }
 }
-double ail_ad_scalar(AilTape* tape, int64_t id) { return tape->nodes[id].val.data[0]; }
-AilTensor ail_ad_value(AilTape* tape, int64_t id) { return ail_tensor_clone(&tape->nodes[id].val); }
-AilTensor ail_ad_grad(AilTape* tape, int64_t id) { return ail_tensor_clone(&tape->nodes[id].grad); }
+double ail_ad_scalar(AilTape* tape, int64_t id) {
+    ail_ad_check_id(tape, id, "ail_ad_scalar");
+    if (!tape->nodes[id].val.data || tape->nodes[id].val.size <= 0) {
+        fprintf(stderr, "AIL runtime error: ail_ad_scalar called on empty tensor (size == 0)\n");
+        abort();
+    }
+    return tape->nodes[id].val.data[0];
+}
+AilTensor ail_ad_value(AilTape* tape, int64_t id) {
+    ail_ad_check_id(tape, id, "ail_ad_value");
+    return ail_tensor_clone(&tape->nodes[id].val);
+}
+AilTensor ail_ad_grad(AilTape* tape, int64_t id) {
+    ail_ad_check_id(tape, id, "ail_ad_grad");
+    return ail_tensor_clone(&tape->nodes[id].grad);
+}
 void ail_ad_sgd_step(AilTape* tape, int64_t param_id, double lr) {
+    ail_ad_check_id(tape, param_id, "ail_ad_sgd_step");
     AilAdNode* p = &tape->nodes[param_id];
     for (int64_t i = 0; i < p->val.size; i++) p->val.data[i] -= lr * p->grad.data[i];
 }

@@ -1628,13 +1628,18 @@ fn parse_enum(&mut self, is_pub: bool) -> Result<EnumDecl, String> {
                 let is_mut = self.eat("MUT");
                 let name = if self.cur().kind == "LPAREN" {
                     // Tuple destructuring: let (a, b) = ...
+                    // Binding names reach C codegen verbatim, so each
+                    // must be a plain IDENT token — never arbitrary
+                    // token text (C injection via crafted bindings).
                     self.advance();
                     let mut names = Vec::new();
-                    while self.cur().kind != "RPAREN" && self.cur().kind != "EOF" {
-                        names.push(self.advance().value.clone());
-                        self.eat("COMMA");
+                    while self.cur().kind != "RPAREN" {
+                        names.push(self.expect("IDENT")?.value);
+                        if !self.eat("COMMA") {
+                            break;
+                        }
                     }
-                    self.eat("RPAREN");
+                    self.expect("RPAREN")?;
                     format!("({})", names.join(","))
                 } else {
                     self.expect("IDENT")?.value
@@ -2686,7 +2691,13 @@ impl<'a> SymbolChecker<'a> {
 // points calling effectful code are E0701 with the missing annotation in
 // the fix hint. `print`/`println` and time reads are ambient (no
 // capability in the set). Calling a closure handle value carries no
-// effect row yet (documented hole in GAPS.md).
+// effect row yet (documented hole in GAPS.md). A local only shadows a
+// builtin/fn name for this check when it is provably fn-typed (closure
+// literal, `fn(..) -> ..` annotation/param, alias of a callable): a
+// non-fn local (`let fs_read_to_string = 1;`) does not stop codegen
+// emitting the builtin call, so it must not suppress E0701 either.
+// Locals are scoped like the language: a shadow inside a block ends
+// with the block.
 
 pub const KNOWN_EFFECTS: &[&str] = &["fs", "net", "proc", "env", "unsafe"];
 
@@ -2700,23 +2711,76 @@ pub fn builtin_effect(name: &str) -> Option<&'static str> {
         || matches!(name, "py_exec" | "py_eval_f64" | "numpy_eval")
     {
         Some("proc")
-    } else if name.starts_with("env_") || name == "argv" {
+    } else if name.starts_with("env_") || name == "argv" || name == "argc" {
         Some("env")
-    } else if matches!(name, "arena_alloc" | "arena_reset" | "arena_free") {
+    } else if matches!(name, "arena_new" | "arena_alloc" | "arena_reset" | "arena_free") {
         Some("unsafe")
     } else {
         None
     }
 }
 
+/// What a local binding is, for effect-shadowing purposes.
+#[derive(Clone)]
+enum LocalKind {
+    /// Provably not callable (i64/str/struct/...). A call through this
+    /// name still reaches the same-named builtin/fn in codegen, so it
+    /// must not shadow the effect check.
+    NonFn,
+    /// Callable handle. Carries the statically known effects when it
+    /// aliases a named effectful fn/method/builtin; empty for closure
+    /// literals and fn-typed params (no effect row yet).
+    Fn(HashSet<String>),
+    /// Type not inferable here (foreach/match binding, field/index,
+    /// untyped param, ...). Only a provably fn-typed local suppresses
+    /// the check, so this behaves like `NonFn` for shadowing.
+    Unknown,
+}
+
+fn is_fn_type(raw: &str) -> bool {
+    let mut s = raw.trim();
+    loop {
+        let stripped = s
+            .strip_prefix("mut ")
+            .or_else(|| s.strip_prefix("&mut "))
+            .or_else(|| s.strip_prefix("&mut"))
+            .or_else(|| s.strip_prefix('&'))
+            .or_else(|| s.strip_prefix("*mut "))
+            .or_else(|| s.strip_prefix("*const "))
+            .or_else(|| s.strip_prefix('*'))
+            .or_else(|| s.strip_prefix('(').and_then(|r| r.strip_suffix(')')));
+        match stripped {
+            Some(rest) => s = rest.trim(),
+            None => break,
+        }
+    }
+    s.starts_with("fn(")
+}
+
+fn kind_of_type(raw: &str) -> LocalKind {
+    if raw.trim().is_empty() {
+        LocalKind::Unknown
+    } else if is_fn_type(raw) {
+        LocalKind::Fn(HashSet::new())
+    } else {
+        LocalKind::NonFn
+    }
+}
+
 struct EffectChecker<'a> {
     fn_effects: &'a HashMap<String, HashSet<String>>,
     method_effects: &'a HashMap<String, HashSet<String>>,
+    qualified_method_effects: &'a HashMap<String, HashSet<String>>,
+    fn_returns: &'a HashMap<String, String>,
+    /// Method return type by bare name; `None` = conflicting returns.
+    method_returns: &'a HashMap<String, Option<String>>,
+    qualified_method_returns: &'a HashMap<String, String>,
     caller: String,
     declared: HashSet<String>,
-    locals: HashSet<String>,
+    scopes: Vec<HashMap<String, LocalKind>>,
     seen: HashSet<(String, String)>,
     diags: Vec<Diag>,
+    fstring_depth: usize,
 }
 
 impl<'a> EffectChecker<'a> {
@@ -2739,10 +2803,34 @@ impl<'a> EffectChecker<'a> {
         }
     }
 
-    fn check_call_name(&mut self, name: &str, line: usize, col: usize) {
-        if self.locals.contains(name) {
-            return; // closure handle / shadowed local: no effect row yet
+    fn lookup_local(&self, name: &str) -> Option<LocalKind> {
+        self.scopes.iter().rev().find_map(|s| s.get(name).cloned())
+    }
+
+    fn define_local(&mut self, name: &str, kind: LocalKind) {
+        if let Some(top) = self.scopes.last_mut() {
+            top.insert(name.to_string(), kind);
         }
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        if self.scopes.len() > 1 {
+            self.scopes.pop();
+        }
+    }
+
+    fn check_call_name(&mut self, name: &str, line: usize, col: usize) {
+        if let Some(LocalKind::Fn(effs)) = self.lookup_local(name) {
+            // Provably fn-typed local/closure handle: no effect row
+            // beyond any statically known aliased effects.
+            self.require(name, &effs, line, col);
+            return;
+        }
+        // Non-fn or unknown-typed local: does not shadow (see LocalKind).
         if let Some(eff) = builtin_effect(name) {
             let needed: HashSet<String> = [eff.to_string()].into_iter().collect();
             self.require(name, &needed, line, col);
@@ -2754,16 +2842,116 @@ impl<'a> EffectChecker<'a> {
         }
     }
 
+    /// `Type::method(..)` (or `mod::fn(..)`) path call. A local cannot
+    /// shadow a path, so locals are not consulted. Method effects use
+    /// the qualified `Type::method` entry when present, else the same
+    /// by-name union dot-method calls use.
+    fn check_path_call(&mut self, segs: &[String], line: usize, col: usize) {
+        let full = segs.join("::");
+        let Some(last) = segs.last() else { return };
+        if let Some(effs) = self
+            .qualified_method_effects
+            .get(&full)
+            .or_else(|| self.method_effects.get(last))
+        {
+            let effs = effs.clone();
+            self.require(&full, &effs, line, col);
+        }
+        if let Some(eff) = builtin_effect(last) {
+            let needed: HashSet<String> = [eff.to_string()].into_iter().collect();
+            self.require(&full, &needed, line, col);
+        } else if let Some(effs) = self.fn_effects.get(last) {
+            let effs = effs.clone();
+            self.require(&full, &effs, line, col);
+        }
+    }
+
+    /// Callable-ness of an expression's value, for `let`/assign binding
+    /// kinds. Conservative: only provably fn-typed values are `Fn`.
+    fn expr_kind(&self, e: &Expr) -> LocalKind {
+        match e {
+            Expr::Closure { .. } => LocalKind::Fn(HashSet::new()),
+            Expr::Cast { ty, .. } => kind_of_type(ty),
+            Expr::Ident(name) => {
+                if let Some(kind) = self.lookup_local(name) {
+                    kind
+                } else if let Some(effs) = self.fn_effects.get(name) {
+                    LocalKind::Fn(effs.clone())
+                } else if let Some(eff) = builtin_effect(name) {
+                    LocalKind::Fn([eff.to_string()].into_iter().collect())
+                } else {
+                    LocalKind::Unknown
+                }
+            }
+            Expr::Path(segs) => {
+                let full = segs.join("::");
+                let last = segs.last().map(|s| s.as_str()).unwrap_or("");
+                if let Some(effs) = self
+                    .qualified_method_effects
+                    .get(&full)
+                    .or_else(|| self.method_effects.get(last))
+                {
+                    LocalKind::Fn(effs.clone())
+                } else if let Some(effs) = self.fn_effects.get(last) {
+                    LocalKind::Fn(effs.clone())
+                } else {
+                    LocalKind::Unknown
+                }
+            }
+            Expr::Call { callee, .. } => match &**callee {
+                Expr::Ident(name) => match self.fn_returns.get(name) {
+                    Some(ret) => kind_of_type(ret),
+                    None => LocalKind::Unknown,
+                },
+                Expr::Path(segs) => {
+                    let full = segs.join("::");
+                    let last = segs.last().map(|s| s.as_str()).unwrap_or("");
+                    if let Some(ret) = self.qualified_method_returns.get(&full) {
+                        kind_of_type(ret)
+                    } else if let Some(Some(ret)) = self.method_returns.get(last) {
+                        kind_of_type(ret)
+                    } else {
+                        LocalKind::Unknown
+                    }
+                }
+                _ => LocalKind::Unknown,
+            },
+            Expr::MethodCall { method, .. } => match self.method_returns.get(method) {
+                Some(Some(ret)) => kind_of_type(ret),
+                _ => LocalKind::Unknown,
+            },
+            Expr::IfExpr { then_e, else_e, .. } => {
+                match (self.expr_kind(then_e), self.expr_kind(else_e)) {
+                    (LocalKind::Fn(mut a), LocalKind::Fn(b)) => {
+                        a.extend(b);
+                        LocalKind::Fn(a)
+                    }
+                    (LocalKind::NonFn, LocalKind::NonFn) => LocalKind::NonFn,
+                    _ => LocalKind::Unknown,
+                }
+            }
+            Expr::Unary { op, .. } if matches!(op.as_str(), "-" | "!" | "~") => {
+                LocalKind::NonFn
+            }
+            Expr::Int(_)
+            | Expr::Float(_)
+            | Expr::Bool(_)
+            | Expr::Str(_)
+            | Expr::FString(_)
+            | Expr::Binary { .. }
+            | Expr::StructLit { .. }
+            | Expr::ArrayLit(_)
+            | Expr::TupleLit(_) => LocalKind::NonFn,
+            _ => LocalKind::Unknown,
+        }
+    }
+
     fn expr(&mut self, e: &Expr) {
         match e {
             Expr::Call { callee, args, line, col } => {
                 match &**callee {
                     Expr::Ident(n) => self.check_call_name(n, *line, *col),
-                    Expr::Path(p) => {
-                        if let Some(last) = p.last() {
-                            self.check_call_name(last, *line, *col);
-                        }
-                    }
+                    Expr::Path(p) => self.check_path_call(p, *line, *col),
                     other => self.expr(other),
                 }
                 for a in args {
@@ -2789,6 +2977,7 @@ impl<'a> EffectChecker<'a> {
                 }
             }
             Expr::Unary { operand, .. } | Expr::Try(operand) => self.expr(operand),
+            Expr::Cast { expr, .. } => self.expr(expr),
             Expr::Binary { left, right, .. } => {
                 self.expr(left);
                 self.expr(right);
@@ -2813,48 +3002,171 @@ impl<'a> EffectChecker<'a> {
                 self.expr(then_e);
                 self.expr(else_e);
             }
-            Expr::Match { scrutinee, arm_bodies, .. } => {
+            Expr::Match { scrutinee, arm_patterns, arm_bodies, .. } => {
                 self.expr(scrutinee);
-                for body in arm_bodies {
+                for (i, body) in arm_bodies.iter().enumerate() {
+                    self.push_scope();
+                    if let Some(pat) = arm_patterns.get(i) {
+                        for b in &pat.bindings {
+                            self.define_local(b, LocalKind::Unknown);
+                        }
+                    }
                     self.stmts(body);
+                    self.pop_scope();
                 }
             }
-            Expr::Closure { params, body, .. } => {
-                let saved: Vec<String> = params
-                    .iter()
-                    .filter(|p| self.locals.insert((*p).clone()))
-                    .cloned()
-                    .collect();
+            Expr::Closure { params, param_types, body, .. } => {
+                self.push_scope();
+                for p in params {
+                    let ty = param_types
+                        .iter()
+                        .find(|(n, _)| n == p)
+                        .map(|(_, t)| t.as_str())
+                        .unwrap_or("");
+                    self.define_local(p, kind_of_type(ty));
+                }
                 self.stmts(body);
-                for p in saved {
-                    self.locals.remove(&p);
-                }
+                self.pop_scope();
             }
-            Expr::FString(raw) => {
-                // Interpolations are raw text; scan for capability calls.
-                for name in fstring_call_names(raw) {
-                    self.check_call_name(&name, 1, 1);
-                }
-            }
+            Expr::FString(raw) => self.fstring(raw),
             _ => {}
         }
+    }
+
+    /// F-string interpolations are raw text in the AST. Re-parse each
+    /// interpolation and check it as a real expression, so plain,
+    /// method (`{s.load()}`), path (`{S::load()}`), and cast calls all
+    /// get the same effect check as ordinary code. Falls back to a
+    /// name scan if an interpolation does not re-parse (the parser's
+    /// validate_fstring normally rejects those first).
+    fn fstring(&mut self, raw: &str) {
+        if self.fstring_depth >= MAX_FSTRING_DEPTH {
+            return;
+        }
+        for inner in fstring_interpolations(raw) {
+            let parsed = ailc_lexer::tokenize(inner.trim()).ok().and_then(|toks| {
+                let mut sub = Parser::new_with_fstring_depth(&toks, self.fstring_depth + 1);
+                match sub.parse_expr() {
+                    Ok(e) if sub.cur().kind == "EOF" => Some(e),
+                    _ => None,
+                }
+            });
+            match parsed {
+                Some(e) => {
+                    let mark = self.diags.len();
+                    self.fstring_depth += 1;
+                    self.expr(&e);
+                    self.fstring_depth -= 1;
+                    // Spans are relative to the interpolation text;
+                    // re-anchor at the caller decl like method calls.
+                    for d in &mut self.diags[mark..] {
+                        d.line = 1;
+                        d.col = 1;
+                    }
+                }
+                None => {
+                    for name in fstring_call_names(inner) {
+                        self.check_call_name(&name, 1, 1);
+                        if let Some(effs) = self.method_effects.get(&name) {
+                            let effs = effs.clone();
+                            self.require(&format!(".{}", name), &effs, 1, 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn scoped_stmts(&mut self, stmts: &[Stmt]) {
+        self.push_scope();
+        self.stmts(stmts);
+        self.pop_scope();
     }
 
     fn stmts(&mut self, stmts: &[Stmt]) {
         for s in stmts {
             match s {
-                Stmt::Let { name, value, .. } => {
+                Stmt::Let { name, ty, value, .. } => {
                     self.expr(value);
-                    for n in name.trim_matches(|c| c == '(' || c == ')').split(',') {
-                        let n = n.trim();
-                        if !n.is_empty() {
-                            self.locals.insert(n.to_string());
+                    if name.starts_with('(') && name.ends_with(')') {
+                        // Tuple destructuring: kind per element when
+                        // the value is a tuple literal or annotated.
+                        let names: Vec<&str> = name[1..name.len() - 1]
+                            .split(',')
+                            .map(|n| n.trim())
+                            .filter(|n| !n.is_empty())
+                            .collect();
+                        let elem_kinds: Vec<LocalKind> = match value {
+                            Expr::TupleLit(elems) if elems.len() == names.len() => {
+                                elems.iter().map(|e| self.expr_kind(e)).collect()
+                            }
+                            _ => match ty {
+                                Some(t)
+                                    if t.trim().starts_with('(')
+                                        && t.trim().ends_with(')') =>
+                                {
+                                    let parts =
+                                        split_simple_args(&t.trim()[1..t.trim().len() - 1]);
+                                    if parts.len() == names.len() {
+                                        parts.iter().map(|t| kind_of_type(t)).collect()
+                                    } else {
+                                        vec![LocalKind::Unknown; names.len()]
+                                    }
+                                }
+                                _ => vec![LocalKind::Unknown; names.len()],
+                            },
+                        };
+                        for (n, kind) in names.into_iter().zip(elem_kinds) {
+                            self.define_local(n, kind);
                         }
+                    } else {
+                        let kind = match ty {
+                            Some(t) if !t.trim().is_empty() => {
+                                if is_fn_type(t) {
+                                    // Keep known aliased effects:
+                                    // `let g: fn(..) -> .. = load;`
+                                    match self.expr_kind(value) {
+                                        LocalKind::Fn(effs) => LocalKind::Fn(effs),
+                                        _ => LocalKind::Fn(HashSet::new()),
+                                    }
+                                } else {
+                                    LocalKind::NonFn
+                                }
+                            }
+                            _ => self.expr_kind(value),
+                        };
+                        self.define_local(name, kind);
                     }
                 }
-                Stmt::Assign { target_expr, value, .. } => {
+                Stmt::Assign { target, target_expr, op, value, .. } => {
                     self.expr(target_expr);
                     self.expr(value);
+                    if matches!(target_expr, Expr::Ident(n) if n == target) {
+                        let kind = if op == "=" {
+                            match self.expr_kind(value) {
+                                // Assignment cannot change a binding's
+                                // type; keep a known kind over Unknown.
+                                LocalKind::Unknown => self
+                                    .lookup_local(target)
+                                    .unwrap_or(LocalKind::Unknown),
+                                kind => kind,
+                            }
+                        } else {
+                            LocalKind::NonFn
+                        };
+                        // Update the scope that defined the binding.
+                        let mut updated = false;
+                        for scope in self.scopes.iter_mut().rev() {
+                            if scope.contains_key(target) {
+                                scope.insert(target.clone(), kind.clone());
+                                updated = true;
+                                break;
+                            }
+                        }
+                        if !updated {
+                            self.define_local(target, kind);
+                        }
+                    }
                 }
                 Stmt::Return { value, .. } => {
                     if let Some(v) = value {
@@ -2863,40 +3175,90 @@ impl<'a> EffectChecker<'a> {
                 }
                 Stmt::If { cond, then_body, else_body } => {
                     self.expr(cond);
-                    self.stmts(then_body);
-                    self.stmts(else_body);
+                    self.scoped_stmts(then_body);
+                    self.scoped_stmts(else_body);
                 }
                 Stmt::While { cond, body } => {
                     self.expr(cond);
-                    self.stmts(body);
+                    self.scoped_stmts(body);
                 }
                 Stmt::For { start, end, body, var, .. } => {
                     self.expr(start);
                     self.expr(end);
-                    let fresh = self.locals.insert(var.clone());
+                    self.push_scope();
+                    self.define_local(var, LocalKind::NonFn);
                     self.stmts(body);
-                    if fresh {
-                        self.locals.remove(var);
-                    }
+                    self.pop_scope();
                 }
                 Stmt::ForEach { vars, iter, body, .. } => {
                     self.expr(iter);
-                    let saved: Vec<String> = vars
-                        .iter()
-                        .filter(|v| self.locals.insert((*v).clone()))
-                        .cloned()
-                        .collect();
-                    self.stmts(body);
-                    for v in saved {
-                        self.locals.remove(&v);
+                    self.push_scope();
+                    for v in vars {
+                        self.define_local(v, LocalKind::Unknown);
                     }
+                    self.stmts(body);
+                    self.pop_scope();
                 }
-                Stmt::Loop { body } | Stmt::Spawn { body } => self.stmts(body),
+                Stmt::Loop { body } | Stmt::Spawn { body } => self.scoped_stmts(body),
                 Stmt::Expr(e) => self.expr(e),
                 Stmt::Break | Stmt::Continue => {}
             }
         }
     }
+}
+
+/// Interpolation bodies (`{...}` contents) of an f-string template,
+/// mirroring `validate_fstring`: `{{`/`}}` are literal braces and
+/// braces inside quoted strings do not nest.
+fn fstring_interpolations(raw: &str) -> Vec<&str> {
+    let bytes = raw.as_bytes();
+    let n = bytes.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        if bytes[i] == b'{' && i + 1 < n && bytes[i + 1] == b'{' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'}' && i + 1 < n && bytes[i + 1] == b'}' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'{' {
+            let mut depth = 1usize;
+            let mut j = i + 1;
+            let mut in_quote: Option<u8> = None;
+            while j < n && depth > 0 {
+                let ch = bytes[j];
+                if let Some(q) = in_quote {
+                    if ch == b'\\' && j + 1 < n {
+                        j += 2;
+                        continue;
+                    }
+                    if ch == q {
+                        in_quote = None;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if ch == b'"' || ch == b'\'' {
+                    in_quote = Some(ch);
+                } else if ch == b'{' {
+                    depth += 1;
+                } else if ch == b'}' {
+                    depth -= 1;
+                }
+                j += 1;
+            }
+            if depth == 0 && j > i + 1 {
+                out.push(&raw[i + 1..j - 1]);
+            }
+            i = j.max(i + 1);
+            continue;
+        }
+        i += 1;
+    }
+    out
 }
 
 /// Identifiers immediately followed by `(` inside f-string interpolations.
@@ -2928,14 +3290,17 @@ fn fstring_call_names(raw: &str) -> Vec<String> {
 /// `check_symbols_and_arity` so CLI, LSP, and MCP all surface it.
 pub fn check_effects(prog: &ProgramSummary) -> Vec<Diag> {
     let mut fn_effects: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut fn_returns: HashMap<String, String> = HashMap::new();
     for f in &prog.functions {
         fn_effects.insert(f.name.clone(), f.effects.iter().cloned().collect());
+        fn_returns.insert(f.name.clone(), f.return_type.clone());
         if f.is_diff {
             // Generated derivative fns inherit the source fn's effects.
             fn_effects.insert(
                 format!("{}_grad", f.name),
                 f.effects.iter().cloned().collect(),
             );
+            fn_returns.insert(format!("{}_grad", f.name), f.return_type.clone());
         }
     }
     for ef in &prog.extern_fns {
@@ -2946,35 +3311,82 @@ pub fn check_effects(prog: &ProgramSummary) -> Vec<Diag> {
             ef.effects.iter().cloned().collect()
         };
         fn_effects.insert(ef.name.clone(), effs);
+        fn_returns.insert(ef.name.clone(), ef.return_type.clone());
     }
     let mut method_effects: HashMap<String, HashSet<String>> = HashMap::new();
-    for imp in &prog.impls {
-        for m in &imp.methods {
-            method_effects
-                .entry(m.name.clone())
+    let mut qualified_method_effects: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut method_returns: HashMap<String, Option<String>> = HashMap::new();
+    let mut qualified_method_returns: HashMap<String, String> = HashMap::new();
+    let mut register_method = |prefixes: &[&str], m: &FnDecl| {
+        method_effects
+            .entry(m.name.clone())
+            .or_default()
+            .extend(m.effects.iter().cloned());
+        match method_returns.get(&m.name) {
+            None => {
+                method_returns.insert(m.name.clone(), Some(m.return_type.clone()));
+            }
+            Some(Some(prev)) if *prev != m.return_type => {
+                method_returns.insert(m.name.clone(), None);
+            }
+            _ => {}
+        }
+        for prefix in prefixes {
+            let qualified = format!("{}::{}", prefix, m.name);
+            qualified_method_effects
+                .entry(qualified.clone())
                 .or_default()
                 .extend(m.effects.iter().cloned());
+            match qualified_method_returns.get(&qualified) {
+                None => {
+                    qualified_method_returns.insert(qualified, m.return_type.clone());
+                }
+                Some(prev) if *prev != m.return_type => {
+                    // Conflicting returns: kind_of_type("") is Unknown.
+                    qualified_method_returns.insert(qualified, String::new());
+                }
+                _ => {}
+            }
+        }
+    };
+    for imp in &prog.impls {
+        for m in &imp.methods {
+            let mut prefixes = vec![imp.target.as_str()];
+            if let Some(tr) = &imp.trait_name {
+                prefixes.push(tr.as_str());
+            }
+            register_method(&prefixes, m);
         }
     }
     for tr in &prog.traits {
         for m in &tr.methods {
-            method_effects
-                .entry(m.name.clone())
-                .or_default()
-                .extend(m.effects.iter().cloned());
+            register_method(&[tr.name.as_str()], m);
         }
     }
 
     let mut diags = Vec::new();
     let check_one = |f: &FnDecl, diags: &mut Vec<Diag>| {
+        let mut params: HashMap<String, LocalKind> = f
+            .param_types
+            .iter()
+            .map(|(n, t)| (n.clone(), kind_of_type(t)))
+            .collect();
+        for p in &f.params {
+            params.entry(p.clone()).or_insert(LocalKind::Unknown);
+        }
         let mut ck = EffectChecker {
             fn_effects: &fn_effects,
             method_effects: &method_effects,
+            qualified_method_effects: &qualified_method_effects,
+            fn_returns: &fn_returns,
+            method_returns: &method_returns,
+            qualified_method_returns: &qualified_method_returns,
             caller: f.name.clone(),
             declared: f.effects.iter().cloned().collect(),
-            locals: f.params.iter().cloned().collect(),
+            scopes: vec![params],
             seen: HashSet::new(),
             diags: Vec::new(),
+            fstring_depth: 0,
         };
         for (cond, _, _) in f.pre_conds.iter().chain(f.post_conds.iter()) {
             ck.expr(cond);
@@ -3008,11 +3420,16 @@ pub fn check_effects(prog: &ProgramSummary) -> Vec<Diag> {
         let mut ck = EffectChecker {
             fn_effects: &fn_effects,
             method_effects: &method_effects,
+            qualified_method_effects: &qualified_method_effects,
+            fn_returns: &fn_returns,
+            method_returns: &method_returns,
+            qualified_method_returns: &qualified_method_returns,
             caller: c.name.clone(),
             declared: HashSet::new(),
-            locals: HashSet::new(),
+            scopes: vec![HashMap::new()],
             seen: HashSet::new(),
             diags: Vec::new(),
+            fstring_depth: 0,
         };
         ck.expr(&c.value);
         diags.extend(ck.diags);
