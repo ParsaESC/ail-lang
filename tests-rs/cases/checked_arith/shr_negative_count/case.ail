@@ -1,0 +1,7 @@
+fn main() -> i64 {
+    let a = 256;
+    let n = 0 - 1;
+    println(a >> n);
+    println("unreachable");
+    return 0;
+}

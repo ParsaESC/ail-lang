@@ -1,0 +1,6 @@
+const X: i64 = -8 >> 64;
+fn main() -> i64 {
+    println(X);
+    println("unreachable");
+    return 0;
+}

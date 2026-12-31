@@ -1,0 +1,20 @@
+const K: i64 = 1 << 62;
+fn main() -> i64 {
+    assert_eq(K, 4611686018427387904);
+    assert_eq(1 << 0, 1);
+    assert_eq(1 << 62, 4611686018427387904);
+    assert_eq(256 >> 8, 1);
+    assert_eq(-8 >> 2, -2);
+    assert_eq(-1 >> 63, -1);
+    let a32: i32 = 1;
+    let b32: i32 = a32 << 30;
+    assert_eq(b32 >> 30, a32);
+    let au: u32 = 1;
+    let bu: u32 = au << 31;
+    assert_eq(bu >> 31, au);
+    let a64: u64 = 1;
+    let b64: u64 = a64 << 63;
+    assert_eq(b64 >> 63, a64);
+    println("normal_shifts_ok");
+    return 0;
+}

@@ -1,0 +1,11 @@
+fn main() -> i64 {
+    let mx = 9223372036854775807;
+    let mn = -9223372036854775808;
+    assert_eq(wrapping_sub(mn, 1), mx);
+    assert_eq(wrapping_sub(40, 2), 38);
+    let au: u32 = 0;
+    let bu: u32 = wrapping_sub(au, 1);
+    assert_eq(bu, 4294967295);
+    println("wrapping_sub_ok");
+    return 0;
+}

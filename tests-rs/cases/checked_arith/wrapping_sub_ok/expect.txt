@@ -1,0 +1,6 @@
+# Checked shifts / wrapping regression (autonomous week Day 1, workstream 1)
+source=checked-shifts-day1
+mode=run
+expect=ok
+stdout_contains=wrapping_sub_ok
+xfail=wrapping_* builtins not implemented yet (Day 2 slice)

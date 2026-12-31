@@ -1,0 +1,8 @@
+# Checked shifts regression (autonomous week Day 1, workstream 1):
+# bad shift counts trap, never C UB / masked counts
+source=checked-shifts-day1
+mode=run
+expect=error
+stderr_contains=integer shift out of range
+stdout_not_contains=unreachable
+xfail=compound shift-assign <<= >>= not implemented yet (Day 2 slice)
