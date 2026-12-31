@@ -16,6 +16,21 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Lexer/parser errors are strings prefixed with their diagnostic code
+/// (`"E0002: ... at L:C"`). Preserve that code (so e.g. an unknown
+/// `@derive` stays E0101, not generic E0002) and attach the catalogued
+/// fix hint for it; `fallback` applies when there is no known prefix.
+fn frontend_diag(msg: String, fallback: &'static str) -> Diag {
+    let (code, fix): (&'static str, &'static str) = match msg.get(..6) {
+        Some("E0001:") => ("E0001", "close the string/comment/char literal or remove the invalid character at the reported span; see `ailc-rs explain E0001`"),
+        Some("E0101:") => ("E0101", "use only @derive(Debug, Clone, Eq, Serialize); see `ailc-rs explain E0101`"),
+        Some("E0002:") => ("E0002", "fix the token/attribute at the reported span; see `ailc-rs explain E0002`"),
+        _ if fallback == "E0001" => ("E0001", "close the string/comment/char literal or remove the invalid character at the reported span; see `ailc-rs explain E0001`"),
+        _ => ("E0002", "fix the token/attribute at the reported span; see `ailc-rs explain E0002`"),
+    };
+    Diag { code, line: 1, col: 1, msg, fix: fix.to_string() }
+}
+
 #[derive(Debug, Clone)]
 pub struct HirLoadOptions {
     pub search_paths: Vec<PathBuf>,
@@ -376,24 +391,10 @@ impl Loader {
             }]
         })?;
         let source = String::from_utf8_lossy(&bytes).to_string();
-        let tokens = ailc_lexer::tokenize(&source).map_err(|e| {
-            vec![Diag {
-                code: "E0001",
-                line: 1,
-                col: 1,
-                msg: e,
-                fix: "Fix invalid token or escape sequence".to_string(),
-            }]
-        })?;
-        let prog = ailc_parser::parse(&tokens).map_err(|e| {
-            vec![Diag {
-                code: "E0002",
-                line: 1,
-                col: 1,
-                msg: e,
-                fix: "Fix syntax error".to_string(),
-            }]
-        })?;
+        let tokens = ailc_lexer::tokenize(&source)
+            .map_err(|e| vec![frontend_diag(e, "E0001")])?;
+        let prog = ailc_parser::parse(&tokens)
+            .map_err(|e| vec![frontend_diag(e, "E0002")])?;
 
         self.visiting.push(canon.clone());
         let cur_dir = Path::new(&canon).parent().unwrap_or_else(|| Path::new("."));

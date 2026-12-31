@@ -206,6 +206,32 @@ contains explain_suggestion "$out" '"suggestion":"E0401"'
 out=$("$BIN" explain ZZZZ 2>&1); code=$?
 [ "$code" -eq 1 ] && contains explain_unknown_human "$out" "Unknown error code 'ZZZZ'" || bad explain_unknown_human "exit=$code: $out"
 
+# explain: every catalogued code resolves with title/explanation/examples/fix
+for _c in E0001 E0002 E0101 E0201 E0202 E0203 E0204 E0205 E0301 E0302 \
+          E0401 E0402 E0403 E0501 E0601 E0603 E0701 \
+          W0001 W0002 W0003 W0004 W0403 W0601 W0602; do
+    out=$("$BIN" explain "$_c" --json 2>&1); code=$?
+    if [ "$code" -eq 0 ]; then
+        case "$out" in
+            *'"ok":true'*'"title":"'*'"explanation":"'*'"failing":"'*'"passing":"'*'"fix":"'*)
+                case "$out" in
+                    *'"fix":""'*|*'"title":""'*|*'"explanation":""'*)
+                        bad "explain_catalog_$_c" "empty field: $out" ;;
+                    *) ok "explain_catalog_$_c" ;;
+                esac ;;
+            *) bad "explain_catalog_$_c" "missing field: $out" ;;
+        esac
+    else
+        bad "explain_catalog_$_c" "exit=$code: $out"
+    fi
+done
+
+# unknown @derive is E0101 (not generic E0002) with a derive-specific fix hint
+printf '@derive(Frobnicate)\nstruct P { x: i64 }\nfn main() -> i64 { return 0; }\n' > "$TMP/derive_unknown.ail"
+out=$("$BIN" check --compact-json "$TMP/derive_unknown.ail" 2>&1); code=$?
+[ "$code" -eq 1 ] && contains derive_unknown_code "$out" '"c":"E0101"' || bad derive_unknown_code "exit=$code: $out"
+contains derive_unknown_fix "$out" 'use only @derive(Debug, Clone, Eq, Serialize)'
+
 # index: multi-file project, call edge, HIR graph
 out=$("$BIN" index tests-rs/fixtures/agentproj --json 2>&1); code=$?
 [ "$code" -eq 0 ] && ok index_exit || bad index_exit "exit=$code: $out"
@@ -308,6 +334,11 @@ contains mcp_explain_result "$mcp_out" 'Non-Exhaustive Match'
 contains mcp_index_result "$mcp_out" 'util.ail::helper_plus'
 contains mcp_verify_result "$mcp_out" '\"ok\":true,\"files_checked\":2'
 contains mcp_context_result "$mcp_out" 'AIL Agent Context'
+# tools/list advertises exactly the 13 documented tools
+for _tool in ail_check ail_fix ail_hir ail_map ail_query ail_emit_c ail_build \
+             ail_run ail_explain ail_index ail_verify ail_context ail_spec_mini; do
+    contains "mcp_list_$_tool" "$mcp_out" "\"name\":\"$_tool\""
+done
 
 # --- undefined variables are E0202 (v2 Phase 2 slice 4) ---
 printf 'fn main() -> i64 {\n    println(y);\n    return 0;\n}\n' > "$TMP/undef_expr.ail"

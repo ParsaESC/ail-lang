@@ -1120,7 +1120,7 @@ impl<'a> Parser<'a> {
                         let dname = self.advance().value.clone();
                         if !KNOWN_DERIVES.contains(&dname.as_str()) {
                             return Err(format!(
-                                "E0002: unknown derive '{}' in @derive (known: {}) at {}:{}",
+                                "E0101: unknown derive '{}' in @derive (known: {}) at {}:{}",
                                 dname,
                                 KNOWN_DERIVES.join(", "),
                                 at_span.line, at_span.col
@@ -3326,7 +3326,7 @@ impl<'a> Stage4Checker<'a> {
                     let vname = &segs[1];
                     if let Some(vmap) = self.enum_variants.get(ename) {
                         if !vmap.contains_key(vname) {
-                            self.err("E0202", line, col, format!("{} has no variant {}", ename, vname), "fix variant");
+                            self.err("E0202", line, col, format!("{} has no variant {}", ename, vname), &format!("use a declared {} variant or add {}", ename, vname));
                         }
                         return SimpleTy::Enum(ename.clone());
                     }
@@ -3342,7 +3342,7 @@ impl<'a> Stage4Checker<'a> {
                 match op.as_str() {
                     "!" => {
                         if !ot.compat_with(&SimpleTy::Bool, self.c_like_enums) {
-                            self.err("E0201", line, col, format!("! expected bool, got {}", ot.label()), "use bool");
+                            self.err("E0201", line, col, format!("! expected bool, got {}", ot.label()), "apply ! to a bool");
                         }
                         SimpleTy::Bool
                     }
@@ -3357,16 +3357,16 @@ impl<'a> Stage4Checker<'a> {
                     "==" | "!=" | "<" | "<=" | ">" | ">=" => SimpleTy::Bool,
                     "&&" | "||" => {
                         if !lt.compat_with(&SimpleTy::Bool, self.c_like_enums) {
-                            self.err("E0201", line, col, format!("{} lhs expected bool, got {}", op, lt.label()), "use bool");
+                            self.err("E0201", line, col, format!("{} lhs expected bool, got {}", op, lt.label()), &format!("make the {} lhs a bool", op));
                         }
                         if !rt.compat_with(&SimpleTy::Bool, self.c_like_enums) {
-                            self.err("E0201", line, col, format!("{} rhs expected bool, got {}", op, rt.label()), "use bool");
+                            self.err("E0201", line, col, format!("{} rhs expected bool, got {}", op, rt.label()), &format!("make the {} rhs a bool", op));
                         }
                         SimpleTy::Bool
                     }
                     "+" | "-" | "*" | "/" | "%" => {
                         if lt == SimpleTy::Str || rt == SimpleTy::Str || lt == SimpleTy::Bool || rt == SimpleTy::Bool {
-                            self.err("E0201", line, col, format!("invalid op {} on {}, {}", op, lt.label(), rt.label()), "fix types");
+                            self.err("E0201", line, col, format!("invalid op {} on {}, {}", op, lt.label(), rt.label()), "use numeric operands (convert str/bool first)");
                             return SimpleTy::Any;
                         }
                         if lt == SimpleTy::Float || rt == SimpleTy::Float {
@@ -3387,7 +3387,7 @@ impl<'a> Stage4Checker<'a> {
                         if let Some(fty) = fmap.get(field) {
                             return fty.clone();
                         } else {
-                            self.err("E0202", line, col, format!("{} has no field {}", sname, field), "fix field");
+                            self.err("E0202", line, col, format!("{} has no field {}", sname, field), &format!("use a declared {} field or add {}", sname, field));
                             return SimpleTy::Any;
                         }
                     }
@@ -3405,10 +3405,10 @@ impl<'a> Stage4Checker<'a> {
                 if let Some(fmap) = self.struct_fields.get(name) {
                     for (fname, got_ty) in &fvals {
                         match fmap.get(fname) {
-                            None => self.err("E0202", line, col, format!("{} has no field {}", name, fname), "fix field"),
+                            None => self.err("E0202", line, col, format!("{} has no field {}", name, fname), &format!("use a declared {} field or add {}", name, fname)),
                             Some(exp_ty) => {
                                 if !exp_ty.compat_with(got_ty, self.c_like_enums) {
-                                    self.err("E0201", line, col, format!("field {} expected {}, got {}", fname, exp_ty.label(), got_ty.label()), "fix type");
+                                    self.err("E0201", line, col, format!("field {} expected {}, got {}", fname, exp_ty.label(), got_ty.label()), &format!("give {} type {}", fname, exp_ty.label()));
                                 }
                             }
                         }
@@ -3430,7 +3430,7 @@ impl<'a> Stage4Checker<'a> {
                             if ptys.len() == arg_tys.len() {
                                 for (idx, (pt, at)) in ptys.iter().zip(arg_tys.iter()).enumerate() {
                                     if !pt.compat_with(at, self.c_like_enums) {
-                                        self.err("E0201", *cl, *cc, format!("{} arg {} expected {}, got {}", fname, idx, pt.label(), at.label()), "fix arg");
+                                        self.err("E0201", *cl, *cc, format!("{} arg {} expected {}, got {}", fname, idx, pt.label(), at.label()), &format!("give arg {} type {}", idx, pt.label()));
                                     }
                                 }
                             }
@@ -3443,12 +3443,12 @@ impl<'a> Stage4Checker<'a> {
                         let vname = &segs[1];
                         if let Some(vmap) = self.enum_variants.get(ename) {
                             match vmap.get(vname) {
-                                None => self.err("E0202", *cl, *cc, format!("{} has no variant {}", ename, vname), "fix variant"),
+                                None => self.err("E0202", *cl, *cc, format!("{} has no variant {}", ename, vname), &format!("use a declared {} variant or add {}", ename, vname)),
                                 Some(ptys) => {
                                     if ptys.len() == arg_tys.len() {
                                         for (idx, (pt, at)) in ptys.iter().zip(arg_tys.iter()).enumerate() {
                                             if !pt.compat_with(at, self.c_like_enums) {
-                                                self.err("E0201", *cl, *cc, format!("{}::{} arg {} expected {}, got {}", ename, vname, idx, pt.label(), at.label()), "fix arg");
+                                                self.err("E0201", *cl, *cc, format!("{}::{} arg {} expected {}, got {}", ename, vname, idx, pt.label(), at.label()), &format!("give arg {} type {}", idx, pt.label()));
                                             }
                                         }
                                     }
@@ -3572,7 +3572,7 @@ impl<'a> Stage4Checker<'a> {
             Expr::IfExpr { cond, then_e, else_e } => {
                 let ct = self.infer_expr(cond, line, col);
                 if !ct.compat_with(&SimpleTy::Bool, self.c_like_enums) {
-                    self.err("E0201", line, col, format!("if cond expected bool, got {}", ct.label()), "use bool");
+                    self.err("E0201", line, col, format!("if cond expected bool, got {}", ct.label()), "make the if condition a bool");
                 }
                 let tt = self.infer_expr(then_e, line, col);
                 let _et = self.infer_expr(else_e, line, col);
@@ -3651,7 +3651,7 @@ impl<'a> Stage4Checker<'a> {
                     let final_ty = if let Some(ref raw_ty) = ty {
                         let ann = parse_simple_ty(raw_ty, self.struct_names, self.enum_names, self.cur_self.as_deref());
                         if !ann.compat_with(&vt, self.c_like_enums) {
-                            self.err("E0201", *line, *col, format!("let {} expected {}, got {}", name, ann.label(), vt.label()), "fix type");
+                            self.err("E0201", *line, *col, format!("let {} expected {}, got {}", name, ann.label(), vt.label()), &format!("give {} type {} or change its annotation", name, ann.label()));
                         }
                         if ann != SimpleTy::Any { ann } else { vt }
                     } else {
@@ -3675,13 +3675,13 @@ impl<'a> Stage4Checker<'a> {
                         None => SimpleTy::Void,
                     };
                     if !self.cur_ret.compat_with(&got, self.c_like_enums) {
-                        self.err("E0201", *line, *col, format!("return expected {}, got {}", self.cur_ret.label(), got.label()), "fix return");
+                        self.err("E0201", *line, *col, format!("return expected {}, got {}", self.cur_ret.label(), got.label()), &format!("return a {}", self.cur_ret.label()));
                     }
                 }
                 Stmt::If { cond, then_body, else_body } => {
                     let ct = self.infer_expr(cond, fn_line, fn_col);
                     if !ct.compat_with(&SimpleTy::Bool, self.c_like_enums) {
-                        self.err("E0201", fn_line, fn_col, format!("if cond expected bool, got {}", ct.label()), "use bool");
+                        self.err("E0201", fn_line, fn_col, format!("if cond expected bool, got {}", ct.label()), "make the if condition a bool");
                     }
                     self.push_scope();
                     self.check_stmts(then_body, false, fn_line, fn_col);
@@ -3693,7 +3693,7 @@ impl<'a> Stage4Checker<'a> {
                 Stmt::While { cond, body } => {
                     let ct = self.infer_expr(cond, fn_line, fn_col);
                     if !ct.compat_with(&SimpleTy::Bool, self.c_like_enums) {
-                        self.err("E0201", fn_line, fn_col, format!("while cond expected bool, got {}", ct.label()), "use bool");
+                        self.err("E0201", fn_line, fn_col, format!("while cond expected bool, got {}", ct.label()), "make the while condition a bool");
                     }
                     self.push_scope();
                     self.check_stmts(body, false, fn_line, fn_col);
@@ -3726,7 +3726,7 @@ impl<'a> Stage4Checker<'a> {
                     let et = self.infer_expr(e, fn_line, fn_col);
                     if is_tail && self.cur_ret != SimpleTy::Void && self.cur_ret != SimpleTy::Any {
                         if !self.cur_ret.compat_with(&et, self.c_like_enums) {
-                            self.err("E0201", fn_line, fn_col, format!("return expected {}, got {}", self.cur_ret.label(), et.label()), "fix return");
+                            self.err("E0201", fn_line, fn_col, format!("return expected {}, got {}", self.cur_ret.label(), et.label()), &format!("return a {}", self.cur_ret.label()));
                         }
                     }
                 }

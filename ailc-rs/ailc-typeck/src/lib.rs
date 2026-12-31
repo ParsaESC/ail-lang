@@ -1112,7 +1112,7 @@ impl<'a> TypeChecker<'a> {
             let tdecl = match self.trait_defs.get(tname) {
                 Some(td) => *td,
                 None => {
-                    self.err("E0202", imp.line, imp.col, format!("undefined trait {}", tname), "define trait");
+                    self.err("E0202", imp.line, imp.col, format!("undefined trait {}", tname), &format!("define or import trait {}", tname));
                     continue;
                 }
             };
@@ -1256,7 +1256,7 @@ impl<'a> TypeChecker<'a> {
             if !expected.compat_with(&at, &self.c_like_enums) {
                 self.err("E0201", line, col,
                     format!("{} expected {}, got {}", what, expected.label(), at.label()),
-                    "fix element type");
+                    &format!("give {} type {}", what, expected.label()));
             }
             return at;
         }
@@ -1357,9 +1357,9 @@ impl<'a> TypeChecker<'a> {
                     let mut seen_fields = HashSet::new();
                     for (fnm, _) in fields {
                         if !seen_fields.insert(fnm.clone()) {
-                            self.err("E0201", line, col, format!("duplicate field {} in {} literal", fnm, name), "remove duplicate");
+                            self.err("E0201", line, col, format!("duplicate field {} in {} literal", fnm, name), &format!("keep one {} field", fnm));
                         } else if !sdecl.fields.iter().any(|(f, _)| f == fnm) {
-                            self.err("E0201", line, col, format!("unknown field {} in {} literal", fnm, name), "fix field name");
+                            self.err("E0201", line, col, format!("unknown field {} in {} literal", fnm, name), &format!("use a declared {} field or add {}", name, fnm));
                         }
                     }
                     if !sdecl.type_params.is_empty() {
@@ -1369,7 +1369,7 @@ impl<'a> TypeChecker<'a> {
                             let pt = parse_ty(fty, &self.struct_names, &self.enum_names, &stp, Some(name));
                             if let Some((_, at)) = fvals.iter().find(|(k, _)| k == fnm) {
                                 if !unify(&pt, at, &mut env, &self.c_like_enums) {
-                                    self.err("E0201", line, col, format!("{} field {} type mismatch", name, fnm), "fix field type");
+                                    self.err("E0201", line, col, format!("{} field {} type mismatch", name, fnm), &format!("make {} match the declared {} field type", fnm, name));
                                 }
                             }
                         }
@@ -2078,7 +2078,7 @@ impl<'a> TypeChecker<'a> {
                                     *line,
                                     *col,
                                     format!("let {} expected {}, got {}", name, ann.label(), vt.label()),
-                                    "fix type",
+                                    &format!("give {} type {} or change its annotation", name, ann.label()),
                                 );
                             }
                         }
@@ -2143,7 +2143,7 @@ impl<'a> TypeChecker<'a> {
                                 *line,
                                 *col,
                                 format!("assign {} expected {}, got {}", target, lhs_ty.label(), rhs_ty.label()),
-                                "fix assigned type",
+                                &format!("assign a {} to {}", lhs_ty.label(), target),
                             );
                         }
                     }

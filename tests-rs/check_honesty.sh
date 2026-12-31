@@ -15,13 +15,14 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 fail=0
 
-# expect_fail <name> <file> <substring>
+# expect_fail <name> <file> <substring> [code=E0002]
 expect_fail() {
+    _want=${4:-E0002}
     out=$("$BIN" check --compact-json "$2" 2>"$TMP/err"); code=$?
     if [ "$code" -ne 1 ]; then echo "FAIL $1: exit=$code want 1: $out"; fail=1; return; fi
     case "$out" in
-        *'"c":"E0002"'*"$3"*) echo "ok   $1" ;;
-        *) echo "FAIL $1: missing E0002/$3 in: $out"; fail=1 ;;
+        *'"c":"'"$_want"'"'*"$3"*) echo "ok   $1" ;;
+        *) echo "FAIL $1: missing $_want/$3 in: $out"; fail=1 ;;
     esac
 }
 # expect_ok <name> <file> [stderr-substring]
@@ -52,7 +53,7 @@ printf 'async fn h() -> i64 { return 1; }\nfn main() -> i64 { return h().await; 
 
 expect_fail unknown_attr   "$TMP/unknown.ail"      'unknown attribute @frobnicate'
 expect_ok   derive_attr    "$TMP/derive.ail"
-expect_fail derive_unknown "$TMP/derive_unknown.ail" "unknown derive 'Frobnicate'"
+expect_fail derive_unknown "$TMP/derive_unknown.ail" "unknown derive 'Frobnicate'" E0101
 expect_fail derive_on_fn   "$TMP/derive_on_fn.ail"  '@derive is only valid on struct'
 expect_fail bench_args     "$TMP/bench_args.ail"    '@bench function'
 expect_ok   test_attr      "$TMP/test.ail"
