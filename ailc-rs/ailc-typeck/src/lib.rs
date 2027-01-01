@@ -617,6 +617,83 @@ fn shape_label(shape: &[String]) -> String {
     format!("[{}]", shape.join(", "))
 }
 
+/// Builtin method table for receivers with a fixed method set:
+/// `Some(arity)` for a known builtin method, `None` for an unknown
+/// one. Returns `None` for every method on builtin receivers that
+/// have no builtin methods at all (i64/f64/bool/Arena/Mutex/Channel/
+/// fn handles/pointers/void). Only call for builtin receiver types;
+/// struct/enum/dyn/generic receivers are checked elsewhere, and
+/// `any`/type-parameter receivers cannot be checked statically.
+/// Keep in sync with the codegen table in ailc-codegen
+/// (`builtin_method_arity`), which re-checks at lowering time so a
+/// receiver whose type only becomes concrete there cannot fall
+/// through to a silent `0`.
+fn builtin_method_arity(rty: &Ty, method: &str) -> Option<usize> {
+    let table: &[(&str, usize)] = match rty {
+        Ty::Str => &[
+            ("as_str", 0), ("clone", 0), ("to_string", 0), ("len", 0),
+            ("is_empty", 0), ("eq", 1), ("starts_with", 1), ("find", 1),
+            ("slice", 2),
+        ],
+        Ty::OwnedString => &[
+            ("len", 0), ("is_empty", 0), ("as_str", 0), ("clear", 0),
+            ("clone", 0), ("push_str", 1), ("eq", 1), ("free", 0),
+        ],
+        Ty::VecI64 | Ty::VecF64 => &[
+            ("len", 0), ("is_empty", 0), ("push", 1), ("pop", 0),
+            ("get", 1), ("set", 2), ("clear", 0), ("sum", 0),
+            ("min", 0), ("max", 0), ("contains", 1), ("clone", 0),
+            ("free", 0), ("map", 1), ("filter", 1), ("fold", 2),
+        ],
+        // VecStr has no sum/min/max/contains/map/filter/fold runtime
+        // backing; those used to emit undeclared C or silent `0`.
+        Ty::VecStr => &[
+            ("len", 0), ("is_empty", 0), ("push", 1), ("pop", 0),
+            ("get", 1), ("set", 2), ("clear", 0), ("clone", 0),
+            ("free", 0),
+        ],
+        Ty::MapI64 => &[
+            ("len", 0), ("is_empty", 0), ("set", 2), ("get", 1),
+            ("has", 1), ("del", 1), ("clear", 0), ("keys", 0),
+            ("clone", 0), ("free", 0),
+        ],
+        Ty::Tensor => &[
+            ("sum", 0), ("mean", 0), ("clone", 0), ("relu", 0),
+            ("tanh", 0), ("sigmoid", 0), ("transpose", 0),
+            ("print", 0), ("get", 2), ("set", 3), ("free", 0),
+        ],
+        _ => &[],
+    };
+    table.iter().find(|(m, _)| *m == method).map(|(_, a)| *a)
+}
+
+/// Receiver types whose method set is fixed by the compiler (the
+/// table above, possibly empty). `any` and type parameters are
+/// deliberately excluded: their method set is not known statically.
+fn is_builtin_receiver(rty: &Ty) -> bool {
+    matches!(
+        rty,
+        Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::OwnedString
+            | Ty::Void | Ty::VecI64 | Ty::VecF64 | Ty::VecStr
+            | Ty::MapI64 | Ty::Tensor | Ty::Arena | Ty::Mutex
+            | Ty::Channel | Ty::Fn(..) | Ty::Ptr(_)
+    )
+}
+
+/// Builtin receivers with a dedicated codegen dispatch arm. A user
+/// `impl` method on one of these is shadowed by that arm and never
+/// dispatched, so it does not make an unknown method known. On the
+/// remaining builtin receivers (i64/f64/bool/Arena/...) codegen
+/// falls through to the user-impl lookup, so `impl i64` methods
+/// are real and must stay callable.
+fn has_builtin_dispatch(rty: &Ty) -> bool {
+    matches!(
+        rty,
+        Ty::Str | Ty::OwnedString | Ty::VecI64 | Ty::VecF64
+            | Ty::VecStr | Ty::MapI64 | Ty::Tensor
+    )
+}
+
 struct FnSig {
     type_params: Vec<GenericParam>,
     params: Vec<Ty>,
@@ -1538,6 +1615,14 @@ impl<'a> TypeChecker<'a> {
                     for a in args { self.infer_expr(a, line, col); }
                     if let Some(td) = self.trait_defs.get(&tname).copied() {
                         if let Some(m) = td.methods.iter().find(|m| m.name == *method) {
+                            let has_self = m.param_types.first().map_or(false, |(pn, _)| pn == "self");
+                            let exp = m.param_types.len() - usize::from(has_self);
+                            if args.len() != exp {
+                                self.err("E0203", line, col,
+                                    format!("dyn {}.{} expects {} args, got {}", tname, method, exp, args.len()),
+                                    &format!("pass {} args", exp));
+                                return Ty::Any;
+                            }
                             let tp: HashSet<String> = td.type_params.iter().map(|g| g.name.clone()).collect();
                             return parse_ty(&m.return_type, &self.struct_names, &self.enum_names, &tp, None);
                         }
@@ -1551,6 +1636,24 @@ impl<'a> TypeChecker<'a> {
                 // get yields &T / Option<&V> (ref-erased in Ty, as with
                 // &T params); pop moves out as Option<T>.
                 if let Some(elem) = rty.vec_elem() {
+                    // Known method, wrong arity is E0203 (not the
+                    // E0202 unknown-method fallthrough below); len/
+                    // is_empty previously accepted any arity.
+                    let known_arity = match method.as_str() {
+                        "len" | "is_empty" | "pop" | "clear" | "sort" | "clone" => Some(0),
+                        "push" | "get" | "contains" | "map" | "filter" => Some(1),
+                        "set" | "fold" => Some(2),
+                        _ => None,
+                    };
+                    if let Some(exp) = known_arity {
+                        if args.len() != exp {
+                            for a in args { self.infer_expr(a, line, col); }
+                            self.err("E0203", line, col,
+                                format!("{}.{} expects {} args, got {}", rty.label(), method, exp, args.len()),
+                                &format!("pass {} args", exp));
+                            return Ty::Any;
+                        }
+                    }
                     match method.as_str() {
                         "len" => return Ty::Int,
                         "is_empty" => return Ty::Bool,
@@ -1643,6 +1746,21 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 if let Some((kty, vty)) = rty.map_kv() {
+                    let known_arity = match method.as_str() {
+                        "len" | "is_empty" | "keys" | "clear" | "clone" => Some(0),
+                        "get" | "has" | "del" => Some(1),
+                        "insert" | "set" => Some(2),
+                        _ => None,
+                    };
+                    if let Some(exp) = known_arity {
+                        if args.len() != exp {
+                            for a in args { self.infer_expr(a, line, col); }
+                            self.err("E0203", line, col,
+                                format!("{}.{} expects {} args, got {}", rty.label(), method, exp, args.len()),
+                                &format!("pass {} args", exp));
+                            return Ty::Any;
+                        }
+                    }
                     match method.as_str() {
                         "len" => return Ty::Int,
                         "is_empty" => return Ty::Bool,
@@ -1684,10 +1802,12 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 // Contextual closure parameter inference for `.map` / `.filter` / `.fold`
+                // VecStr map/filter/fold have no runtime backing
+                // (they lowered to silent `0`); they are rejected
+                // as unknown methods by the builtin table below.
                 let elem_ty = match rty {
                     Ty::VecI64 => Some(Ty::Int),
                     Ty::VecF64 => Some(Ty::Float),
-                    Ty::VecStr => Some(Ty::Str),
                     _ => None,
                 };
                 if let Some(et) = elem_ty {
@@ -1719,22 +1839,62 @@ impl<'a> TypeChecker<'a> {
                 for a in args {
                     self.infer_expr(a, line, col);
                 }
+                // Unknown method / wrong arity on a builtin receiver
+                // is a compile error (E0202/E0203), never silent `0`
+                // with unevaluated arguments. `any`/type-parameter
+                // receivers skip this: not statically checkable.
+                if is_builtin_receiver(&rty) {
+                    match builtin_method_arity(&rty, method) {
+                        Some(exp) if args.len() != exp => {
+                            self.err("E0203", line, col,
+                                format!("{}.{} expects {} args, got {}", rty.label(), method, exp, args.len()),
+                                &format!("pass {} args", exp));
+                            return Ty::Any;
+                        }
+                        Some(_) => {}
+                        None => {
+                            if !has_builtin_dispatch(&rty) {
+                                if let Some(sig) = self
+                                    .method_sigs
+                                    .get(&(rty.label(), method.clone()))
+                                {
+                                    return sig.ret.clone();
+                                }
+                            }
+                            if matches!(method.as_str(), "enumerate" | "skip" | "take" | "zip")
+                                && matches!(rty, Ty::VecI64 | Ty::VecF64 | Ty::VecStr)
+                            {
+                                self.err("E0202", line, col,
+                                    format!("iterator adapter {} on {} is only usable directly in a for loop", method, rty.label()),
+                                    "use it in a for-each head");
+                            } else {
+                                self.err("E0202", line, col,
+                                    format!("unknown method {} on {}", method, rty.label()),
+                                    "fix the method name");
+                            }
+                            return Ty::Any;
+                        }
+                    }
+                }
                 match rty {
                     Ty::VecI64 => match method.as_str() {
                         "len" | "get" | "pop" | "sum" | "min" | "max" | "fold" => Ty::Int,
-                        "map" | "filter" => Ty::VecI64,
+                        "is_empty" | "contains" => Ty::Bool,
+                        "map" | "filter" | "clone" => Ty::VecI64,
                         "push" | "set" | "clear" | "free" => Ty::Void,
                         _ => Ty::Any,
                     },
                     Ty::VecF64 => match method.as_str() {
                         "len" => Ty::Int,
-                        "get" | "sum" | "min" | "max" | "fold" => Ty::Float,
-                        "map" | "filter" => Ty::VecF64,
+                        "get" | "pop" | "sum" | "min" | "max" | "fold" => Ty::Float,
+                        "is_empty" | "contains" => Ty::Bool,
+                        "map" | "filter" | "clone" => Ty::VecF64,
                         "push" | "set" | "clear" | "free" => Ty::Void,
                         _ => Ty::Any,
                     },
                     Ty::VecStr => match method.as_str() {
                         "len" => Ty::Int,
+                        "is_empty" => Ty::Bool,
                         "get" | "pop" => Ty::Str,
                         "clone" => Ty::VecStr,
                         "push" | "set" | "clear" | "free" => Ty::Void,
@@ -1742,7 +1902,7 @@ impl<'a> TypeChecker<'a> {
                     },
                     Ty::MapI64 => match method.as_str() {
                         "len" | "get" => Ty::Int,
-                        "set" | "has" | "del" => Ty::Bool,
+                        "set" | "has" | "del" | "is_empty" => Ty::Bool,
                         "clone" => Ty::MapI64,
                         "keys" => Ty::VecStr,
                         "clear" | "free" => Ty::Void,
@@ -1754,6 +1914,19 @@ impl<'a> TypeChecker<'a> {
                         "as_str" => Ty::Str,
                         "clone" => Ty::OwnedString,
                         "push_str" | "clear" | "free" => Ty::Void,
+                        _ => Ty::Any,
+                    },
+                    Ty::Str => match method.as_str() {
+                        "len" | "find" => Ty::Int,
+                        "is_empty" | "eq" | "starts_with" => Ty::Bool,
+                        "as_str" | "slice" => Ty::Str,
+                        "clone" | "to_string" => Ty::OwnedString,
+                        _ => Ty::Any,
+                    },
+                    Ty::Tensor => match method.as_str() {
+                        "sum" | "mean" | "get" => Ty::Float,
+                        "clone" | "relu" | "tanh" | "sigmoid" | "transpose" => Ty::Tensor,
+                        "print" | "set" | "free" => Ty::Void,
                         _ => Ty::Any,
                     },
                     Ty::Struct(ref sname, ref targs) => {
@@ -1787,8 +1960,29 @@ impl<'a> TypeChecker<'a> {
                             Ty::Any
                         }
                     }
-                    Ty::Enum(ref sname, _) => {
-                        if let Some(sig) = self.method_sigs.get(&(sname.clone(), method.clone())) {
+                    Ty::Enum(ref sname, ref targs) => {
+                        // Builtin Option/Result methods (codegen has
+                        // always lowered these; typeck used to reject
+                        // them all as unknown). Wrong arity is E0203.
+                        let builtin_arity = match (sname.as_str(), method.as_str()) {
+                            ("Option", "is_some" | "is_none" | "unwrap") => Some(0),
+                            ("Option", "unwrap_or") => Some(1),
+                            ("Result", "is_ok" | "is_err" | "unwrap") => Some(0),
+                            ("Result", "unwrap_or") => Some(1),
+                            _ => None,
+                        };
+                        if let Some(exp) = builtin_arity {
+                            if args.len() != exp {
+                                self.err("E0203", line, col,
+                                    format!("{}.{} expects {} args, got {}", sname, method, exp, args.len()),
+                                    &format!("pass {} args", exp));
+                                Ty::Any
+                            } else if method.starts_with("is_") {
+                                Ty::Bool
+                            } else {
+                                targs.first().cloned().unwrap_or(Ty::Any)
+                            }
+                        } else if let Some(sig) = self.method_sigs.get(&(sname.clone(), method.clone())) {
                             sig.ret.clone()
                         } else if self.struct_names.contains(sname) || self.enum_names.contains(sname) {
                             self.err(

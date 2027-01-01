@@ -1060,19 +1060,35 @@ This document separates what is **implemented & verified by execution**, **emitt
   f-string results — it is identity, returning the receiver
   unchanged (case `as_str_on_str`: `f"{x}".as_str()` prints the
   interpolated text, never `0`). The former silent-0 was codegen's
-  unknown-method fallback, and that fallback still exists for
-  genuinely unknown methods on builtin receivers: `s.bogus()` on a
-  `str`, `String`, or Vec type-checks with no diagnostic code or
-  message, runs as `0`, and its arguments are not evaluated
-  (verified by probe 2027-01-01; deliberately not pinned by a case,
-  so a future fix flips this note, not a test expectation).
-  Unknown-method diagnosis for builtin receivers therefore remains
-  an open gap — unlike struct/enum/`dyn`/generic `Vec<T>`/`HashMap`
-  receivers, which do get E0202 "unknown method". `ailc-rs fix
-  --all` neither reports nor repairs it (probe: `changed:false`,
-  `remaining_diagnostics:[]`). Method arity on builtin receivers is
-  likewise unchecked: `s.as_str(1, 2)` on a `str` is accepted,
-  returns `s`, and does not evaluate the extra arguments. Identity
+  unknown-method fallback. **Resolved (slice/ail-unknown-builtin-method)**:
+  unknown methods on builtin receivers (`str`, `String`, `VecI64`,
+  `VecF64`, `VecStr`, `MapI64`, `Tensor`, `Option`/`Result`, and
+  scalars/handles with no builtin methods such as `i64`/`bool`) are
+  now E0202 "unknown method … on …" at check, and wrong-arity calls
+  to known builtin methods (including generic `Vec<T>`/`HashMap`
+  and `dyn` dispatch) are E0203 "….… expects N args, got M";
+  codegen re-checks both at lowering, and its former silent-`0`
+  fallbacks are errors, so arguments are never silently dropped.
+  Cases: `tests-rs/cases/builtin_method_diag/` (17). Adjacent
+  silent-0s fixed in the same slice: `VecI64`/`VecF64.contains`
+  emitted an undeclared C function (runtime helpers added, native
+  + WASI headers), `.free()` on `String`/`VecI64`/`VecF64`/
+  `VecStr`/`MapI64` was silent-0 (now really frees and consumes
+  the receiver), `Option`/`Result` builtin methods
+  (`is_some`/`unwrap`/`unwrap_or`/…) were rejected by typeck as
+  unknown despite codegen support (now typed), and `VecStr`
+  `sum`/`min`/`max`/`contains`/`map`/`filter`/`fold` — no runtime
+  backing — are E0202 instead of undeclared-C/silent-0. Iterator
+  adapters (`enumerate`/`skip`/`take`/`zip`) outside a for-each
+  head are E0202 with an explicit message. Remaining, by design:
+  `any`/type-parameter receivers cannot be checked statically at
+  check time (codegen still errors E0202 if the concrete receiver
+  has no such method); user `impl` methods on receivers with a
+  builtin dispatch arm (`impl String { fn shout }`) are shadowed
+  by that arm and now diagnosed E0202 rather than dispatched,
+  while `impl i64` methods remain callable; user-defined method
+  arity on struct/enum receivers is still not checked in typeck.
+  Identity
   masks nothing else: undefined names inside an interpolation still
   error E0202 (case `as_str_undefined_interp`), capability calls
   inside an interpolation still require their effect annotation

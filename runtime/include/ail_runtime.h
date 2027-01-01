@@ -961,6 +961,15 @@ static inline double ail_vec_f64_max(const AilVecF64* v) {
 }
 
 
+static inline bool ail_vec_i64_contains(const AilVecI64* v, int64_t val) {
+    if (v && v->data) { for (int64_t i = 0; i < v->len; ++i) if (v->data[i] == val) return true; }
+    return false;
+}
+static inline bool ail_vec_f64_contains(const AilVecF64* v, double val) {
+    if (v && v->data) { for (int64_t i = 0; i < v->len; ++i) if (v->data[i] == val) return true; }
+    return false;
+}
+
 static inline AilVecI64 ail_vec_i64_map(const AilVecI64* v, int64_t (*fn)(void*, int64_t), void* env) {
     AilVecI64 out = ail_vec_i64_new();
     if (!v || !fn) return out;

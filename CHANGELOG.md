@@ -5,6 +5,18 @@ historical record from the Python-compiler era and are kept verbatim.
 
 ## [Unreleased] — integration branch (local, not a release)
 
+- Diagnostics: unknown method on a builtin receiver (`s.bogus()` on
+  `str`/`String`/`VecI64`/`MapI64`/`Tensor`/`i64`/…) is now E0202
+  and wrong-arity builtin method calls (`s.as_str(1, 2)`,
+  `v.push(1, 2)`, generic `Vec<T>`/`HashMap` and `dyn` included)
+  are E0203, at check and again at codegen lowering — previously
+  silent `0` with unevaluated arguments. `VecI64`/`VecF64.contains`
+  gained runtime helpers (was undeclared C), `.free()` on
+  `String`/vecs/`MapI64` really frees, `Option`/`Result` builtin
+  methods are typed in typeck, and iterator adapters outside a
+  for-each head error explicitly. Cases:
+  `tests-rs/cases/builtin_method_diag/` (17).
+
 - LSP: `textDocument/codeLens` (`codeLensProvider`,
   `resolveProvider: false`) — "Run file" above top-level `fn main`
   and "Run tests in file" above `@test`/`@prop` fns only (plain fns,

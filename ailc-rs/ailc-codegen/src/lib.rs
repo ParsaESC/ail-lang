@@ -824,6 +824,70 @@ fn is_tensor_ty(ty: &str) -> bool {
     inner == "Tensor" || inner.starts_with("Tensor<")
 }
 
+/// Builtin method table by receiver type string: `Some(arity)` for a
+/// known builtin method on a builtin receiver, `None` otherwise.
+/// Mirrors `builtin_method_arity` in ailc-typeck; codegen re-checks
+/// so an unknown/wrong-arity builtin method call is an error at
+/// lowering too, never a silent `0` with unevaluated arguments
+/// (and never an index-past-args panic on a missing argument).
+fn builtin_method_arity(inner: &str, method: &str) -> Option<usize> {
+    let table: &[(&str, usize)] = if is_tensor_ty(inner) {
+        &[
+            ("sum", 0), ("mean", 0), ("clone", 0), ("relu", 0),
+            ("tanh", 0), ("sigmoid", 0), ("transpose", 0),
+            ("print", 0), ("get", 2), ("set", 3), ("free", 0),
+        ]
+    } else {
+        match inner {
+            "str" => &[
+                ("as_str", 0), ("clone", 0), ("to_string", 0),
+                ("len", 0), ("is_empty", 0), ("eq", 1),
+                ("starts_with", 1), ("find", 1), ("slice", 2),
+            ],
+            "String" => &[
+                ("len", 0), ("is_empty", 0), ("as_str", 0),
+                ("clear", 0), ("clone", 0), ("push_str", 1),
+                ("eq", 1), ("free", 0),
+            ],
+            "VecI64" | "VecF64" => &[
+                ("len", 0), ("is_empty", 0), ("push", 1), ("pop", 0),
+                ("get", 1), ("set", 2), ("clear", 0), ("sum", 0),
+                ("min", 0), ("max", 0), ("contains", 1), ("clone", 0),
+                ("free", 0), ("map", 1), ("filter", 1), ("fold", 2),
+            ],
+            "VecStr" => &[
+                ("len", 0), ("is_empty", 0), ("push", 1), ("pop", 0),
+                ("get", 1), ("set", 2), ("clear", 0), ("clone", 0),
+                ("free", 0),
+            ],
+            "MapI64" => &[
+                ("len", 0), ("is_empty", 0), ("set", 2), ("get", 1),
+                ("has", 1), ("del", 1), ("clear", 0), ("keys", 0),
+                ("clone", 0), ("free", 0),
+            ],
+            _ => return None,
+        }
+    };
+    table.iter().find(|(m, _)| *m == method).map(|(_, a)| *a)
+}
+
+/// Receiver type strings with a fixed builtin method set (possibly
+/// empty, e.g. scalars). User `impl` methods on the scalar/handle
+/// types stay reachable through the user-impl lookup below.
+fn is_builtin_receiver_ty(inner: &str) -> bool {
+    is_tensor_ty(inner)
+        || matches!(
+            inner,
+            "str" | "String" | "VecI64" | "VecF64" | "VecStr"
+                | "MapI64" | "Arena" | "Mutex" | "Channel" | "bool"
+                | "char" | "void" | "i8" | "i16" | "i32" | "i64"
+                | "isize" | "u8" | "u16" | "u32" | "u64" | "usize"
+                | "f32" | "f64"
+        )
+        || inner.starts_with('*')
+        || inner.starts_with("fn(")
+}
+
 fn split_generic(ty: &str) -> Option<(String, Vec<String>)> {
     // Erase effect rows first: `Vec<@fs fn(i64) -> i64>` splits like the
     // rowless form, and `@fs fn(..) -> ..` is not mistaken for a generic.
@@ -7205,6 +7269,16 @@ impl<'a> Codegen<'a> {
                 self.stmts_buf
                     .push(format!("{}{} {} = {};\n", pad, hct, handle, rc));
             }
+            {
+                let has_self = m.param_types.first().map_or(false, |(pn, _)| pn == "self");
+                let exp = m.param_types.len() - usize::from(has_self);
+                if args.len() != exp {
+                    return Err(format!(
+                        "E0203: dyn {}.{} expects {} args, got {}",
+                        tname, method, exp, args.len()
+                    ));
+                }
+            }
             let self_kind = match m.param_types.first() {
                 Some((pn, pt)) if pn == "self" && pt.starts_with("&mut") => "mut",
                 Some((pn, pt)) if pn == "self" && pt.starts_with('&') => "ref",
@@ -7284,6 +7358,45 @@ impl<'a> Codegen<'a> {
             }
         }
 
+        // Unknown method / wrong arity on a builtin receiver is a
+        // compile error, never silent `0`. A user `impl` method on
+        // a receiver without a builtin dispatch arm (i64, bool,
+        // Arena, ...) is real and falls through to the user-impl
+        // lookup; on str/String/Vec/Map/Tensor the builtin arm
+        // shadows it, so it does not make the method known.
+        if is_builtin_receiver_ty(inner) {
+            match builtin_method_arity(inner, method) {
+                Some(exp) if args.len() != exp => {
+                    return Err(format!(
+                        "E0203: {}.{} expects {} args, got {}",
+                        inner, method, exp, args.len()
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    let has_builtin_arm = is_tensor_ty(inner)
+                        || matches!(inner, "str" | "String" | "VecI64" | "VecF64" | "VecStr" | "MapI64");
+                    let user_method = self
+                        .method_defs
+                        .contains_key(&(inner.to_string(), method.to_string()));
+                    if has_builtin_arm || !user_method {
+                        if matches!(method, "enumerate" | "skip" | "take" | "zip")
+                            && matches!(inner, "VecI64" | "VecF64" | "VecStr")
+                        {
+                            return Err(format!(
+                                "E0202: iterator adapter {} on {} is only usable directly in a for loop",
+                                method, inner
+                            ));
+                        }
+                        return Err(format!(
+                            "E0202: unknown method {} on {}",
+                            method, inner
+                        ));
+                    }
+                }
+            }
+        }
+
         // HOF combinators on VecI64 / VecF64: .map(), .filter(), .fold()
         if (inner == "VecI64" || inner == "VecF64") && matches!(method, "map" | "filter" | "fold") {
             return self.emit_vec_hof(&rc, is_ref, inner, method, args);
@@ -7291,6 +7404,30 @@ impl<'a> Codegen<'a> {
 
         // Generic Vec<T> / HashMap<K, V> methods (Phase 3 slice 2)
         if let Some(kind) = coll_parts(inner) {
+            // Known method, wrong arity: E0203 here instead of an
+            // index-past-args panic or silently dropped arguments.
+            let known_arity = match &kind {
+                CollKind::Vec(_) => match method {
+                    "len" | "is_empty" | "pop" | "clear" | "sort" | "clone" => Some(0),
+                    "push" | "get" | "contains" | "map" | "filter" => Some(1),
+                    "set" | "fold" => Some(2),
+                    _ => None,
+                },
+                CollKind::Map(_, _) => match method {
+                    "len" | "is_empty" | "keys" | "clear" | "clone" => Some(0),
+                    "get" | "has" | "del" => Some(1),
+                    "insert" | "set" => Some(2),
+                    _ => None,
+                },
+            };
+            if let Some(exp) = known_arity {
+                if args.len() != exp {
+                    return Err(format!(
+                        "E0203: {}.{} expects {} args, got {}",
+                        inner, method, exp, args.len()
+                    ));
+                }
+            }
             self.ensure_type_registered(inner);
             let p = format!("__ail_coll_{}", mangle_type_name(inner));
             let acc = if is_ref { "->" } else { "." };
@@ -7478,7 +7615,7 @@ impl<'a> Codegen<'a> {
                     self.mark_moved_if_ident(receiver, true);
                     (format!("ail_tensor_free({})", rptr), "void")
                 }
-                _ => (format!("0 /* unknown Tensor.{} */", method), "i64"),
+                _ => return Err(format!("E0202: unknown method {} on Tensor", method)),
             };
             if self.is_owned_type(ret) {
                 let tmp = self.register_owned_tmp(ret, call);
@@ -7495,6 +7632,10 @@ impl<'a> Codegen<'a> {
                 "as_str" => (format!("ail_string_as_str({})", rptr), "str"),
                 "clear" => (format!("ail_string_clear({})", rptr), "void"),
                 "clone" => (format!("ail_string_clone({})", rptr), "String"),
+                "free" => {
+                    self.mark_moved_if_ident(receiver, true);
+                    (format!("ail_string_free({})", rptr), "void")
+                }
                 "push_str" => {
                     let (a0, at0) = self.emit_expr(&args[0], Some("str"))?;
                     let s = if at0 == "String" { format!("ail_string_as_str(&{})", a0) } else { a0 };
@@ -7510,7 +7651,7 @@ impl<'a> Codegen<'a> {
                         (format!("ail_string_eq({}, {})", rptr, aptr), "bool")
                     }
                 }
-                _ => (format!("0 /* unknown String.{} */", method), "i64"),
+                _ => return Err(format!("E0202: unknown method {} on String", method)),
             };
             if self.is_owned_type(ret) {
                 let tmp = self.register_owned_tmp(ret, call);
@@ -7553,7 +7694,11 @@ impl<'a> Codegen<'a> {
                     (format!("{}_contains({}, {})", prefix, rptr, a0), "bool")
                 }
                 "clone" => (format!("{}_clone({})", prefix, rptr), inner),
-                _ => (format!("0 /* unknown {}.{} */", inner, method), "i64"),
+                "free" => {
+                    self.mark_moved_if_ident(receiver, true);
+                    (format!("{}_free({})", prefix, rptr), "void")
+                }
+                _ => return Err(format!("E0202: unknown method {} on {}", method, inner)),
             };
             if self.is_owned_type(ret) {
                 let tmp = self.register_owned_tmp(ret, call);
@@ -7587,7 +7732,11 @@ impl<'a> Codegen<'a> {
                 "clear" => (format!("ail_map_i64_clear({})", rptr), "void"),
                 "keys" => (format!("ail_map_i64_keys({})", rptr), "VecStr"),
                 "clone" => (format!("ail_map_i64_clone({})", rptr), "MapI64"),
-                _ => (format!("0 /* unknown MapI64.{} */", method), "i64"),
+                "free" => {
+                    self.mark_moved_if_ident(receiver, true);
+                    (format!("ail_map_i64_free({})", rptr), "void")
+                }
+                _ => return Err(format!("E0202: unknown method {} on MapI64", method)),
             };
             if self.is_owned_type(ret) {
                 let tmp = self.register_owned_tmp(ret, call);
@@ -7623,7 +7772,7 @@ impl<'a> Codegen<'a> {
                     let (a1, _) = self.emit_expr(&args[1], Some("i64"))?;
                     (format!("ail_str_slice({}, {}, {})", rc, a0, a1), "str")
                 }
-                _ => (format!("0 /* unknown str.{} */", method), "i64"),
+                _ => return Err(format!("E0202: unknown method {} on str", method)),
             };
             if self.is_owned_type(ret) {
                 let tmp = self.register_owned_tmp(ret, call);
@@ -7634,6 +7783,21 @@ impl<'a> Codegen<'a> {
 
         // Option<T> / Result<T, E> methods
         if let Some((base, targs)) = split_generic(inner) {
+            let builtin_arity = match (base.as_str(), method) {
+                ("Option", "is_some" | "is_none" | "unwrap") => Some(0),
+                ("Option", "unwrap_or") => Some(1),
+                ("Result", "is_ok" | "is_err" | "unwrap") => Some(0),
+                ("Result", "unwrap_or") => Some(1),
+                _ => None,
+            };
+            if let Some(exp) = builtin_arity {
+                if args.len() != exp {
+                    return Err(format!(
+                        "E0203: {}.{} expects {} args, got {}",
+                        inner, method, exp, args.len()
+                    ));
+                }
+            }
             let c_enum = mangle_type_name(inner);
             let acc = if is_ref { "->" } else { "." };
             if base == "Option" && !targs.is_empty() {
@@ -7764,7 +7928,17 @@ impl<'a> Codegen<'a> {
         }
 
         let _ = expected_ty;
-        Ok(("0".to_string(), "i64".to_string()))
+        // No dispatch matched: unknown method (on a struct/enum/
+        // Option/Result/any receiver, or an iterator adapter used
+        // outside a for loop). This used to be a silent `0` with
+        // unevaluated arguments.
+        if matches!(method, "enumerate" | "skip" | "take" | "zip") {
+            return Err(format!(
+                "E0202: iterator adapter {} on {} is only usable directly in a for loop",
+                method, inner
+            ));
+        }
+        Err(format!("E0202: unknown method {} on {}", method, inner))
     }
 
     /// map/filter/fold on Vec<T>: closure receives T for Copy elements,
