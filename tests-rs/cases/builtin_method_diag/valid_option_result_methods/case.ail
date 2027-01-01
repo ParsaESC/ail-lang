@@ -1,0 +1,12 @@
+fn main() {
+    let o: Option<i64> = Some(3);
+    println(o.is_some());
+    println(o.is_none());
+    println(o.unwrap());
+    println(o.unwrap_or(9));
+    let r: Result<i64, str> = Ok(4);
+    println(r.is_ok());
+    println(r.is_err());
+    println(r.unwrap());
+    println(r.unwrap_or(9));
+}

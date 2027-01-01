@@ -1,0 +1,5 @@
+source=builtin-method-diag
+mode=check
+expect=error
+code=E0202
+note=unknown method on Tensor receiver was silent-0

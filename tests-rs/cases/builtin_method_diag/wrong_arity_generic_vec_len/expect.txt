@@ -1,0 +1,5 @@
+source=builtin-method-diag
+mode=check
+expect=error
+code=E0203
+note=generic Vec len accepted any arity

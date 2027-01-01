@@ -1,0 +1,5 @@
+source=builtin-method-diag
+mode=check
+expect=error
+code=E0203
+note=missing arg to Tensor.get was accepted at check (codegen would index past args)

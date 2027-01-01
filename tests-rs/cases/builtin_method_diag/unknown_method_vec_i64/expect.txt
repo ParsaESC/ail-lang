@@ -1,0 +1,5 @@
+source=builtin-method-diag
+mode=check
+expect=error
+code=E0202
+note=unknown method on VecI64 receiver was silent-0 (GAPS.md)

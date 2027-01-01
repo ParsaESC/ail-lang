@@ -1,0 +1,5 @@
+source=builtin-method-diag
+mode=run
+expect=ok
+stdout_exact=true\nfalse\n3\n3\ntrue\nfalse\n4\n4
+note=Option/Result builtin methods supported by codegen were rejected by typeck as unknown
