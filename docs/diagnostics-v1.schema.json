@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ParsaESC/ail-lang/blob/main/docs/diagnostics-v1.schema.json",
+  "title": "AIL diagnostics JSON v1",
+  "type": "object",
+  "required": ["schema", "version", "ok", "diagnostics"],
+  "properties": {
+    "schema": { "const": "ail-diagnostics" },
+    "version": { "const": 1 },
+    "ok": { "type": "boolean" },
+    "diagnostics": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["code", "severity", "message", "span", "fix_hint", "example"],
+        "properties": {
+          "code": { "type": "string", "pattern": "^[EW][0-9]{4}$" },
+          "severity": { "enum": ["error", "warning"] },
+          "message": { "type": "string" },
+          "span": {
+            "type": "object",
+            "required": ["file", "start", "end"],
+            "properties": {
+              "file": { "type": "string" },
+              "start": { "$ref": "#/$defs/position" },
+              "end": { "$ref": "#/$defs/position" }
+            }
+          },
+          "fix_hint": { "type": "string" },
+          "example": { "type": ["string", "null"] }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "position": {
+      "type": "object",
+      "required": ["line", "column"],
+      "properties": {
+        "line": { "type": "integer", "minimum": 1 },
+        "column": { "type": "integer", "minimum": 1 }
+      }
+    }
+  }
+}

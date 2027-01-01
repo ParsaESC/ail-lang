@@ -1049,7 +1049,7 @@ fn resolve_input_file(args: &HashMap<String, JsonVal>) -> Result<InputFile, Stri
 
 // ── MCP Tools Catalog & Dispatch ────────────────────────────────────────
 
-const TOOLS_LIST_JSON: &str = r#"{"tools":[{"name":"ail_check","description":"Type, symbol, and borrow check an AIL file or inline source; returns compact JSON diagnostics.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_fix","description":"Apply idempotent deterministic auto-fixes (e.g. missing mut) and re-check an AIL file or inline source.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_hir","description":"Resolve transitive imports and emit HIR JSON + SHA-256 fingerprint.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_map","description":"Return a compact symbol map (structs, enums, traits, consts, functions) for an AIL file or inline source.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"compact":{"type":"boolean"}}}},{"name":"ail_query","description":"Search AIL declarations matching a symbol name in a file, inline source, or across stdlib/tools/examples.","inputSchema":{"type":"object","properties":{"symbol":{"type":"string"},"path":{"type":"string"},"source":{"type":"string"}},"required":["symbol"]}},{"name":"ail_emit_c","description":"Emit strict ISO C11 code for an AIL file or inline source.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"release":{"type":"boolean"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_build","description":"Compile an AIL file or inline source to a native binary via strict ISO C11. Compile+link killed after compile_timeout_ms (default 120000, env AIL_MCP_COMPILE_TIMEOUT_MS); compiler output capped at max_output_bytes per stream (default 1048576, env AIL_MCP_MAX_OUTPUT_BYTES).","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"output":{"type":"string"},"output_path":{"type":"string"},"release":{"type":"boolean"},"compile_timeout_ms":{"type":"integer","minimum":1,"maximum":600000},"max_output_bytes":{"type":"integer","minimum":1024,"maximum":67108864},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_run","description":"Compile and execute an AIL file or inline source in a temp binary, returning exit code and captured stdout/stderr. Program process tree killed after timeout_ms (default 30000, env AIL_MCP_RUN_TIMEOUT_MS); compile+link killed after compile_timeout_ms (default 120000, env AIL_MCP_COMPILE_TIMEOUT_MS); stdout/stderr each capped at max_output_bytes (default 1048576, env AIL_MCP_MAX_OUTPUT_BYTES) with stdout_truncated/stderr_truncated flags and total byte counts. Paths are confined to the MCP workspace root.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"release":{"type":"boolean"},"timeout_ms":{"type":"integer","minimum":1,"maximum":600000},"compile_timeout_ms":{"type":"integer","minimum":1,"maximum":600000},"max_output_bytes":{"type":"integer","minimum":1024,"maximum":67108864},"args":{"type":"array","items":{"type":"string"}},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_explain","description":"Explain a diagnostic code (e.g. E0401, E0701, W0003): title, explanation, failing/passing examples, fix guidance.","inputSchema":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}},{"name":"ail_index","description":"Compact project symbol + call graph index (modules, symbols with signatures, call edges) for a file or directory.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}}}},{"name":"ail_verify","description":"Agent pre-commit gate: fmt check + lint + type/borrow check per file, compact JSON per stage.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_context","description":"Generate deterministic AIL.agent.md project context (graph, entry points, public API, conventions) as markdown text.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}}}},{"name":"ail_spec_mini","description":"Return AIL_SPEC_MINI.md (<650 tokens) to bootstrap agent AIL syntax/type knowledge in 1 call.","inputSchema":{"type":"object","properties":{}}}]}"#;
+const TOOLS_LIST_JSON: &str = r#"{"tools":[{"name":"ail_check","description":"Type, symbol, and borrow check an AIL file or inline source; returns compact JSON diagnostics, or diagnostics JSON schema v1 with diagnostics:\"v1\".","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"diagnostics":{"type":"string","enum":["compact","v1"]},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_fix","description":"Apply idempotent deterministic auto-fixes (e.g. missing mut) and re-check an AIL file or inline source.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_hir","description":"Resolve transitive imports and emit HIR JSON + SHA-256 fingerprint.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_map","description":"Return a compact symbol map (structs, enums, traits, consts, functions) for an AIL file or inline source.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"compact":{"type":"boolean"}}}},{"name":"ail_query","description":"Search AIL declarations matching a symbol name in a file, inline source, or across stdlib/tools/examples.","inputSchema":{"type":"object","properties":{"symbol":{"type":"string"},"path":{"type":"string"},"source":{"type":"string"}},"required":["symbol"]}},{"name":"ail_emit_c","description":"Emit strict ISO C11 code for an AIL file or inline source.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"release":{"type":"boolean"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_build","description":"Compile an AIL file or inline source to a native binary via strict ISO C11. Compile+link killed after compile_timeout_ms (default 120000, env AIL_MCP_COMPILE_TIMEOUT_MS); compiler output capped at max_output_bytes per stream (default 1048576, env AIL_MCP_MAX_OUTPUT_BYTES).","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"output":{"type":"string"},"output_path":{"type":"string"},"release":{"type":"boolean"},"compile_timeout_ms":{"type":"integer","minimum":1,"maximum":600000},"max_output_bytes":{"type":"integer","minimum":1024,"maximum":67108864},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_run","description":"Compile and execute an AIL file or inline source in a temp binary, returning exit code and captured stdout/stderr. Program process tree killed after timeout_ms (default 30000, env AIL_MCP_RUN_TIMEOUT_MS); compile+link killed after compile_timeout_ms (default 120000, env AIL_MCP_COMPILE_TIMEOUT_MS); stdout/stderr each capped at max_output_bytes (default 1048576, env AIL_MCP_MAX_OUTPUT_BYTES) with stdout_truncated/stderr_truncated flags and total byte counts. Paths are confined to the MCP workspace root.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"release":{"type":"boolean"},"timeout_ms":{"type":"integer","minimum":1,"maximum":600000},"compile_timeout_ms":{"type":"integer","minimum":1,"maximum":600000},"max_output_bytes":{"type":"integer","minimum":1024,"maximum":67108864},"args":{"type":"array","items":{"type":"string"}},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_explain","description":"Explain a diagnostic code (e.g. E0401, E0701, W0003): title, explanation, failing/passing examples, fix guidance.","inputSchema":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}},{"name":"ail_index","description":"Compact project symbol + call graph index (modules, symbols with signatures, call edges) for a file or directory.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}}}},{"name":"ail_verify","description":"Agent pre-commit gate: fmt check + lint + type/borrow check per file, compact JSON per stage.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_context","description":"Generate deterministic AIL.agent.md project context (graph, entry points, public API, conventions) as markdown text.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}}}},{"name":"ail_spec_mini","description":"Return AIL_SPEC_MINI.md (<650 tokens) to bootstrap agent AIL syntax/type knowledge in 1 call.","inputSchema":{"type":"object","properties":{}}},{"name":"ail_test","description":"Run @test/@prop cases in an AIL file, directory, or inline source via the native test runner; returns the CLI test JSON {ok,passed,failed,seed,results}. Process tree killed after timeout_ms (default 120000).","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"seed":{"type":"integer","minimum":0},"timeout_ms":{"type":"integer","minimum":1,"maximum":600000},"max_output_bytes":{"type":"integer","minimum":1024,"maximum":67108864}}}},{"name":"ail_fmt","description":"Canonical formatter. With source, returns {ok,changed,formatted}; with path, reports {ok,changed,written,file} and rewrites only with write:true. check:true never writes and ok=false when formatting would change the input.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"check":{"type":"boolean"},"write":{"type":"boolean"}}}},{"name":"ail_lint","description":"Static lint warnings W0001-W0004 for an AIL file, directory, or inline source, returned as diagnostics JSON schema v1 (see docs/DIAGNOSTICS_JSON.md).","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"}}}}]}"#;
 
 fn handle_tool_call(
     id_json: &str,
@@ -1168,6 +1168,210 @@ fn handle_tool_call(
                 .unwrap_or_else(|| EMBEDDED_SPEC_MINI.to_string());
             jsonrpc_ok(id_json, &mcp_tool_result(&text, false))
         }
+        "ail_fmt" => {
+            // Canonical formatter. `source` -> formatted text returned;
+            // `path` -> report only unless write:true (check:true never
+            // writes and ok=false when formatting would change the file).
+            let check = args.get("check").and_then(|v| v.as_bool()).unwrap_or(false);
+            let write = args.get("write").and_then(|v| v.as_bool()).unwrap_or(false);
+            if check && write {
+                return jsonrpc_err(
+                    id_json,
+                    -32602,
+                    "ail_fmt: 'check' and 'write' are mutually exclusive",
+                );
+            }
+            let has_path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(|p| !p.is_empty())
+                .unwrap_or(false);
+            if has_path {
+                let input = match resolve_input_file(args) {
+                    Ok(f) => f,
+                    Err(e) => return jsonrpc_err(id_json, -32602, &e),
+                };
+                let src = match fs::read_to_string(input.as_path()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let txt = format!(
+                            "{{\"ok\":false,\"error\":\"{}\"}}",
+                            esc_json(&e.to_string())
+                        );
+                        return jsonrpc_ok(id_json, &mcp_tool_result(&txt, true));
+                    }
+                };
+                let formatted = ailc_tools::format_source(&src);
+                let changed = formatted != src;
+                let mut written = false;
+                if write && changed {
+                    match fs::write(input.as_path(), &formatted) {
+                        Ok(()) => written = true,
+                        Err(e) => {
+                            let txt = format!(
+                                "{{\"ok\":false,\"error\":\"{}\"}}",
+                                esc_json(&e.to_string())
+                            );
+                            return jsonrpc_ok(id_json, &mcp_tool_result(&txt, true));
+                        }
+                    }
+                }
+                let ok = !check || !changed;
+                let txt = format!(
+                    "{{\"ok\":{},\"changed\":{},\"written\":{},\"file\":\"{}\"}}",
+                    ok,
+                    changed,
+                    written,
+                    esc_json(&input.display_str())
+                );
+                jsonrpc_ok(id_json, &mcp_tool_result(&txt, !ok))
+            } else if let Some(src) = args.get("source").and_then(|v| v.as_str()) {
+                let formatted = ailc_tools::format_source(src);
+                let changed = formatted != src;
+                let ok = !check || !changed;
+                let txt = format!(
+                    "{{\"ok\":{},\"changed\":{},\"formatted\":\"{}\"}}",
+                    ok,
+                    changed,
+                    esc_json(&formatted)
+                );
+                jsonrpc_ok(id_json, &mcp_tool_result(&txt, !ok))
+            } else {
+                jsonrpc_err(id_json, -32602, "missing required parameter 'path' or 'source'")
+            }
+        }
+        "ail_lint" => {
+            // Static lint (W0001-W0004) as diagnostics JSON v1.
+            let has_path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(|p| !p.is_empty())
+                .unwrap_or(false);
+            let sources: Vec<(String, String)> = if !has_path {
+                match args.get("source").and_then(|v| v.as_str()) {
+                    Some(src) => vec![("<source>".to_string(), src.to_string())],
+                    None => {
+                        return jsonrpc_err(
+                            id_json,
+                            -32602,
+                            "missing required parameter 'path' or 'source'",
+                        )
+                    }
+                }
+            } else {
+                let target = match confine_path(Path::new(
+                    args.get("path").and_then(|v| v.as_str()).unwrap_or("."),
+                )) {
+                    Ok(t) => t,
+                    Err(e) => return jsonrpc_err(id_json, -32602, &e),
+                };
+                match collect_sources_mcp(&target) {
+                    Ok(s) => s,
+                    Err(e) => return jsonrpc_err(id_json, -32602, &e),
+                }
+            };
+            let mut owned: Vec<(String, ailc_parser::Diag, String)> = Vec::new();
+            for (rel, src) in &sources {
+                match ailc_tools::lint_source(src) {
+                    Ok(diags) => {
+                        for d in diags {
+                            owned.push((rel.clone(), d, src.clone()));
+                        }
+                    }
+                    Err(e) => owned.push((
+                        rel.clone(),
+                        ailc_parser::Diag {
+                            code: "E0002",
+                            line: 1,
+                            col: 1,
+                            msg: e,
+                            fix: "fix the syntax error, then re-lint".to_string(),
+                        },
+                        src.clone(),
+                    )),
+                }
+            }
+            let items: Vec<(&str, &ailc_parser::Diag, Option<&str>)> = owned
+                .iter()
+                .map(|(f, d, s)| (f.as_str(), d, Some(s.as_str())))
+                .collect();
+            let ok = owned.is_empty();
+            let txt = ailc_tools::diagnostics_json_v1(&items, ok);
+            jsonrpc_ok(id_json, &mcp_tool_result(&txt, !ok))
+        }
+        "ail_test" => {
+            // @test/@prop runner: delegate to this same binary's
+            // `test --json` so MCP and CLI results cannot drift. Bounded
+            // by timeout_ms (default 120s: test compilation is slower
+            // than ail_run) and max_output_bytes, process-group killed
+            // on expiry like ail_run.
+            let timeout = if args.contains_key("timeout_ms") {
+                match run_timeout_ms(args) {
+                    Ok(v) => v,
+                    Err(e) => return jsonrpc_err(id_json, -32602, &e),
+                }
+            } else {
+                120_000
+            };
+            let cap = match max_output_bytes(args) {
+                Ok(v) => v,
+                Err(e) => return jsonrpc_err(id_json, -32602, &e),
+            };
+            let input = match resolve_input_file(args) {
+                Ok(f) => f,
+                Err(e) => return jsonrpc_err(id_json, -32602, &e),
+            };
+            let exe = match env::current_exe() {
+                Ok(e) => e,
+                Err(e) => {
+                    return jsonrpc_err(
+                        id_json,
+                        -32603,
+                        &format!("ail_test: cannot locate own executable: {}", e),
+                    )
+                }
+            };
+            let mut cmd = Command::new(&exe);
+            cmd.arg("test").arg(input.as_path()).arg("--json");
+            if let Some(seed) = args.get("seed").and_then(|v| v.as_u64()) {
+                cmd.arg("--repro").arg(seed.to_string());
+            }
+            if let Ok(root) = workspace_root() {
+                cmd.current_dir(root);
+            }
+            match run_bounded(cmd, Duration::from_millis(timeout), cap) {
+                Ok(outcome) => {
+                    let stdout = String::from_utf8_lossy(&outcome.stdout).trim().to_string();
+                    if outcome.timed_out {
+                        let txt = format!(
+                            "{{\"ok\":false,\"timeout\":true,\"timeout_ms\":{},\"error\":\"ail_test timed out after {} ms; process tree killed\",\"stdout\":\"{}\"}}",
+                            timeout,
+                            timeout,
+                            esc_json(&stdout)
+                        );
+                        return jsonrpc_ok(id_json, &mcp_tool_result(&txt, true));
+                    }
+                    let is_err = outcome.exit_code != Some(0);
+                    if stdout.starts_with('{') {
+                        // The CLI test JSON is the contract; pass it through.
+                        jsonrpc_ok(id_json, &mcp_tool_result(&stdout, is_err))
+                    } else {
+                        let stderr = String::from_utf8_lossy(&outcome.stderr).trim().to_string();
+                        let txt = format!(
+                            "{{\"ok\":false,\"exit_code\":{},\"stdout\":\"{}\",\"stderr\":\"{}\"}}",
+                            outcome
+                                .exit_code
+                                .map(|c| c.to_string())
+                                .unwrap_or_else(|| "null".to_string()),
+                            esc_json(&stdout),
+                            esc_json(&stderr)
+                        );
+                        jsonrpc_ok(id_json, &mcp_tool_result(&txt, true))
+                    }
+                }
+                Err(e) => jsonrpc_err(id_json, -32603, &format!("ail_test: {}", e)),
+            }
+        }
         "ail_check" => {
             let input = match resolve_input_file(args) {
                 Ok(f) => f,
@@ -1177,9 +1381,25 @@ fn handle_tool_call(
                 Ok(o) => o,
                 Err(e) => return jsonrpc_err(id_json, -32602, &e),
             };
+            let diag_v1 = args
+                .get("diagnostics")
+                .and_then(|v| v.as_str())
+                .map(|d| d == "v1")
+                .unwrap_or(false);
             let t0 = Instant::now();
             match run_frontend_checks(input.as_path(), &opts) {
                 Ok(hir) => {
+                    if diag_v1 {
+                        let warnings = ailc_parser::concurrency_warnings(&hir.merged);
+                        let src = fs::read_to_string(input.as_path()).ok();
+                        let file = input.display_str();
+                        let items: Vec<(&str, &ailc_parser::Diag, Option<&str>)> = warnings
+                            .iter()
+                            .map(|d| (file.as_str(), d, src.as_deref()))
+                            .collect();
+                        let txt = ailc_tools::diagnostics_json_v1(&items, true);
+                        return jsonrpc_ok(id_json, &mcp_tool_result(&txt, false));
+                    }
                     let ms = t0.elapsed().as_secs_f64() * 1000.0;
                     let txt = format!(
                         "{{\"ok\":true,\"tok\":{},\"fn\":{},\"st\":{},\"mod\":{},\"fp\":\"{}\",\"ms\":{:.4}}}",
@@ -1193,7 +1413,17 @@ fn handle_tool_call(
                     jsonrpc_ok(id_json, &mcp_tool_result(&txt, false))
                 }
                 Err(diags) => {
-                    let txt = format_diags_compact(&diags);
+                    let txt = if diag_v1 {
+                        let src = fs::read_to_string(input.as_path()).ok();
+                        let file = input.display_str();
+                        let items: Vec<(&str, &ailc_parser::Diag, Option<&str>)> = diags
+                            .iter()
+                            .map(|d| (file.as_str(), d, src.as_deref()))
+                            .collect();
+                        ailc_tools::diagnostics_json_v1(&items, false)
+                    } else {
+                        format_diags_compact(&diags)
+                    };
                     jsonrpc_ok(id_json, &mcp_tool_result(&txt, true))
                 }
             }

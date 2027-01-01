@@ -1,0 +1,7 @@
+use lib;
+
+@fs fn main() -> i64 {
+    let label = load_label();
+    println(label.as_str());
+    return 0;
+}

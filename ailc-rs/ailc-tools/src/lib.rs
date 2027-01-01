@@ -702,6 +702,131 @@ pub fn explain_json(code: &str) -> String {
     }
 }
 
+// ── diagnostics JSON schema v1 ──────────────────────────────────────────
+//
+// Stable, versioned envelope for machine consumers (agents, editors, CI).
+// Contract (docs/DIAGNOSTICS_JSON.md, docs/diagnostics-v1.schema.json):
+//   {"schema":"ail-diagnostics","version":1,"ok":bool,
+//    "diagnostics":[{"code","severity":"error"|"warning","message",
+//      "span":{"file","start":{"line","column"},"end":{"line","column"}},
+//      "fix_hint","example":string|null}]}
+// Lines/columns are 1-based; columns are UTF-8 byte columns (the lexer's
+// native span unit — LSP converts to UTF-16 at its boundary). Within v1,
+// fields are only ever added, never removed or retyped; a breaking change
+// bumps `version`. `example` is the catalog failing example for the code,
+// or null for codes not in the catalog. `fix_hint` falls back to the
+// catalog fix when the diagnostic carries none.
+
+pub const DIAGNOSTICS_SCHEMA: &str = "ail-diagnostics";
+pub const DIAGNOSTICS_VERSION: u32 = 1;
+
+/// Refined span (start_col, end_col_exclusive; 1-based byte columns) for
+/// a diagnostic given its source line. Most diagnostics already point at
+/// their token; E0202 from the type checker points at the enclosing
+/// call/statement (ident expressions carry no span), so when the message
+/// names the identifier (`undefined variable X` / `undefined fn X`) the
+/// span is refined to that identifier's first occurrence at or after the
+/// reported column. Without source, a 1-column span at the reported col.
+pub fn diag_span_refined(d: &Diag, source: Option<&str>) -> (usize, usize) {
+    let start = d.col.max(1);
+    let src = match source {
+        Some(s) => s,
+        None => return (start, start + 1),
+    };
+    let line = match src.lines().nth(d.line.saturating_sub(1)) {
+        Some(l) => l,
+        None => return (start, start + 1),
+    };
+    let bytes = line.as_bytes();
+    let ident_at = |i: usize| -> Option<usize> {
+        if i >= bytes.len() || !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            return None;
+        }
+        let mut end = i;
+        while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+            end += 1;
+        }
+        Some(end)
+    };
+    if let Some(end) = ident_at(start - 1) {
+        return (start, end + 1);
+    }
+    // Named-identifier refinement (E0202): search at/after reported col.
+    for pat in ["undefined variable ", "undefined fn "] {
+        if let Some(rest) = d.msg.strip_prefix(pat) {
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() {
+                let mut i = start - 1;
+                while i + name.len() <= bytes.len() {
+                    if &line[i..i + name.len()] == name.as_str()
+                        && (i == 0
+                            || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+                        && ident_at(i) == Some(i + name.len())
+                    {
+                        return (i + 1, i + name.len() + 1);
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+    (start, start + 1)
+}
+
+/// One diagnostics-v1 entry. `file` may be empty when unknown.
+pub fn diag_json_v1_entry(file: &str, d: &Diag, source: Option<&str>) -> String {
+    let entry = explain_lookup(d.code);
+    let severity = if d.code.starts_with('W') {
+        "warning"
+    } else {
+        "error"
+    };
+    let fix_hint = if !d.fix.is_empty() {
+        d.fix.as_str()
+    } else {
+        entry.map(|e| e.fix).unwrap_or("")
+    };
+    let example = match entry {
+        Some(e) => format!("\"{}\"", escape_json(e.failing)),
+        None => "null".to_string(),
+    };
+    let (start_col, end_col) = diag_span_refined(d, source);
+    format!(
+        "{{\"code\":\"{}\",\"severity\":\"{}\",\"message\":\"{}\",\"span\":{{\"file\":\"{}\",\"start\":{{\"line\":{},\"column\":{}}},\"end\":{{\"line\":{},\"column\":{}}}}},\"fix_hint\":\"{}\",\"example\":{}}}",
+        escape_json(d.code),
+        severity,
+        escape_json(&d.msg),
+        escape_json(file),
+        d.line.max(1),
+        start_col,
+        d.line.max(1),
+        end_col,
+        escape_json(fix_hint),
+        example
+    )
+}
+
+/// Full diagnostics-v1 envelope. `ok` means "no diagnostic that fails
+/// this operation": for `check`, errors fail and warnings (W0602) do
+/// not; for `lint`, warnings are the findings, so any warning makes
+/// `ok` false. Callers pass it explicitly so both share one shape.
+pub fn diagnostics_json_v1(items: &[(&str, &Diag, Option<&str>)], ok: bool) -> String {
+    let entries: Vec<String> = items
+        .iter()
+        .map(|(file, d, src)| diag_json_v1_entry(file, d, *src))
+        .collect();
+    format!(
+        "{{\"schema\":\"{}\",\"version\":{},\"ok\":{},\"diagnostics\":[{}]}}",
+        DIAGNOSTICS_SCHEMA,
+        DIAGNOSTICS_VERSION,
+        ok,
+        entries.join(",")
+    )
+}
+
 // ── index / context / query ─────────────────────────────────────────────
 
 #[derive(Debug, Clone)]

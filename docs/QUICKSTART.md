@@ -157,13 +157,18 @@ instead of starting the server). `mcp --http [port]` serves streamable
 HTTP on `127.0.0.1` only.
 
 - MCP client configuration (Claude Code, Cursor, Windsurf, VS Code)
-  and the tool list (`ail_check`, `ail_fix`, `ail_hir`, `ail_map`,
-  `ail_query`, `ail_emit_c`, `ail_build`, `ail_run`, `ail_spec_mini`):
+  and the tool list (16 tools: `ail_check`, `ail_fix`, `ail_hir`,
+  `ail_map`, `ail_query`, `ail_emit_c`, `ail_build`, `ail_run`,
+  `ail_explain`, `ail_index`, `ail_verify`, `ail_context`,
+  `ail_spec_mini`, `ail_test`, `ail_fmt`, `ail_lint`):
   [MCP_SETUP.md](MCP_SETUP.md).
 - VS Code: a packaged extension lives in `extensions/vscode-ail/`
   (`ail-lang-2.0.1.vsix`); other editors can point any LSP client at
-  `ailc-rs lsp` for diagnostics, hover, completion, go-to-definition,
-  and code actions.
+  `ailc-rs lsp` for diagnostics (errors and warnings), hover,
+  completion, go-to-definition, references, rename, document and
+  workspace symbols, signature help, formatting, semantic tokens,
+  and code actions. Positions are UTF-16, correct after Persian/
+  Arabic text and emoji.
 - Grounding an LLM in the language costs one spec injection:
   [AIL_SPEC_MINI.md](../AIL_SPEC_MINI.md) (< 650 proxy tokens), also
   served by the `ail_spec_mini` MCP tool.

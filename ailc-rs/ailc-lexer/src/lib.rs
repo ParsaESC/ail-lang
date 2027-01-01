@@ -49,6 +49,10 @@ fn keyword_kind(ident: &str) -> Option<&'static str> {
     }
 }
 
+/// Tokenize. Span columns are 1-based UTF-8 **byte** columns on every
+/// path (including inside string/char literals with non-ASCII text), so
+/// consumers can slice source lines by column; the LSP server converts
+/// to UTF-16 at its boundary.
 pub fn tokenize(source: &str) -> Result<Vec<Token>, String> {
     let bytes = source.as_bytes();
     let n = bytes.len();
@@ -164,7 +168,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, String> {
                     buf.push(c as char);
                     i += 1;
                 } else if let Some(ch_u) = source[i..].chars().next() {
-                    col += 1;
+                    col += ch_u.len_utf8();
                     buf.push(ch_u);
                     i += ch_u.len_utf8();
                 } else {
@@ -228,7 +232,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, String> {
                     buf.push(c as char);
                     i += 1;
                 } else if let Some(ch_u) = source[i..].chars().next() {
-                    col += 1;
+                    col += ch_u.len_utf8();
                     buf.push(ch_u);
                     i += ch_u.len_utf8();
                 } else {
@@ -299,7 +303,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, String> {
                 return Err(format!("E0001: Unterminated character literal at {}:{}", start_line, start_col));
             } else if let Some(ch_u) = source[i..].chars().next() {
                 i += ch_u.len_utf8();
-                col += 1;
+                col += ch_u.len_utf8();
                 ch_u
             } else {
                 return Err(format!("E0001: Unterminated character literal at {}:{}", start_line, start_col));

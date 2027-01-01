@@ -1,0 +1,7 @@
+use lib;
+
+fn main() -> i64 {
+    let label = load_label(1);
+    println(label.as_str());
+    return 0;
+}

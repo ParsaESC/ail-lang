@@ -1,0 +1,8 @@
+use util;
+
+fn main() -> i64 {
+    let mut total = compute_total(21);
+    total = total + 1;
+    println(total);
+    return 0;
+}

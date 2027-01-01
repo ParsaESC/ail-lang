@@ -1,6 +1,6 @@
 # AIL Native MCP Server Setup (`ailc-rs mcp`)
 
-`ailc-rs mcp` runs a zero-dependency, newline-delimited JSON-RPC 2.0 Model Context Protocol (MCP) server over stdio. It exposes the full native Rust AIL compiler directly to AI coding agents: compact JSON diagnostics (each with a `fix` hint; run `ail_explain` for the long form), idempotent auto-fix, symbol mapping/indexing, C11 emission, native compilation, execution, a pre-commit verify gate, project-context generation, and the `< 650`-token `AIL_SPEC_MINI.md` spec. It advertises **13 tools** (listed below; `tools/list` is the source of truth).
+`ailc-rs mcp` runs a zero-dependency, newline-delimited JSON-RPC 2.0 Model Context Protocol (MCP) server over stdio. It exposes the full native Rust AIL compiler directly to AI coding agents: compact JSON diagnostics (each with a `fix` hint; run `ail_explain` for the long form), idempotent auto-fix, symbol mapping/indexing, C11 emission, native compilation, execution, a pre-commit verify gate, project-context generation, and the `< 650`-token `AIL_SPEC_MINI.md` spec. It advertises **16 tools** (listed below; `tools/list` is the source of truth).
 
 ## Prerequisites
 
@@ -117,7 +117,7 @@ claude mcp add --transport http ailc http://127.0.0.1:8765/mcp
 }
 ```
 
-> **Security, honestly:** the HTTP transport binds `127.0.0.1` only and has **no authentication at all** — anyone or anything that can reach that loopback port can call every tool, including `ail_fix` (rewrites files in place), `ail_build` (writes a binary), and `ail_run` (compiles and executes code as your user). It is local-only by design: never port-forward it, reverse-proxy it, tunnel it, or bind it through a container/host network namespace you don't fully trust. Prefer stdio (above) unless your client cannot launch a subprocess. The stdio transport has the same tool powers, but only for the client process that launched it.
+> **Security, honestly:** the HTTP transport binds `127.0.0.1` only and has **no authentication at all** — anyone or anything that can reach that loopback port can call every tool, including `ail_fix` (rewrites files in place), `ail_fmt` with `write:true`, `ail_build` (writes a binary), and `ail_run` (compiles and executes code as your user). It is local-only by design: never port-forward it, reverse-proxy it, tunnel it, or bind it through a container/host network namespace you don't fully trust. Prefer stdio (above) unless your client cannot launch a subprocess. The stdio transport has the same tool powers, but only for the client process that launched it.
 
 ## Workspace root confinement, timeouts, and output caps
 
@@ -143,17 +143,17 @@ Compilation is bounded separately: `ail_build` and `ail_run` kill the C compiler
 
 Captured output is capped per stream: `max_output_bytes`, else `AIL_MCP_MAX_OUTPUT_BYTES`, else **1 MiB** (1024–67108864). Excess output is drained and discarded (the program keeps running until it exits or times out); `ail_run` results always carry `stdout_truncated`/`stderr_truncated` flags and total `stdout_bytes`/`stderr_bytes` counts, and compiler diagnostics in `ail_build`/`ail_run` errors are capped the same way with a truncation note.
 
-## Available Tools (13)
+## Available Tools (16)
 
 Conventions that apply across tools:
 
 - `path` vs `source`: tools taking both accept a file `path` **or** inline `source` text (written to a temp `.ail` file). If both are given, `path` wins. `path` may also be a project directory containing `ail.toml`, or the `ail.toml` itself — the project's entry file is used. All `path` values are confined to the workspace root (see above).
 - `include_dirs` / `search_paths`: both are `string[]` import search directories and are merged (aliases for the same list); workspace search paths from `ail.toml` are added automatically. Caller-supplied entries must be inside the workspace root.
-- Results are MCP text content; most tools return compact JSON text, diagnostics as `{"ok":false,"e":[{"c","l","col","m","fix"}, …]}` with `isError: true`. `ail_emit_c` returns C source text, `ail_context`/`ail_spec_mini` return markdown text, and `ail_map` returns a compact text line unless `compact:false`.
+- Results are MCP text content; most tools return compact JSON text, diagnostics as `{"ok":false,"e":[{"c","l","col","m","fix"}, …]}` with `isError: true` (or the stable [diagnostics JSON v1](DIAGNOSTICS_JSON.md) envelope where noted). `ail_emit_c` returns C source text, `ail_context`/`ail_spec_mini` return markdown text, and `ail_map` returns a compact text line unless `compact:false`.
 
 | Tool | Required Args | Optional Args | Purpose |
 | :--- | :--- | :--- | :--- |
-| `ail_check` | `path` or `source` | `include_dirs`, `search_paths` | Type, symbol, and borrow check; on success returns `{ok, tok, fn, st, mod, fp, ms}` counts + fingerprint prefix, else compact JSON diagnostics with fix hints |
+| `ail_check` | `path` or `source` | `include_dirs`, `search_paths`, `diagnostics` (`compact`\|`v1`) | Type, symbol, and borrow check; on success returns `{ok, tok, fn, st, mod, fp, ms}` counts + fingerprint prefix, else compact JSON diagnostics with fix hints. With `diagnostics:"v1"`, returns the [diagnostics JSON v1](DIAGNOSTICS_JSON.md) envelope instead (warnings such as W0602 included with `ok:true`) |
 | `ail_fix` | `path` or `source` | `include_dirs`, `search_paths` | Apply idempotent deterministic auto-fixes (e.g. missing `mut`, `.clone()` for moved values, redundant-`mut` removal) and re-check. **With `path`, the file is rewritten in place**; with `source`, the fixed text is returned. Returns `{ok, file, fixes_applied, changed, source, remaining_diagnostics}` |
 | `ail_hir` | `path` or `source` | `include_dirs`, `search_paths` | Resolve transitive imports and emit canonical HIR JSON + deterministic SHA-256 fingerprint |
 | `ail_map` | `path` or `source` | `compact` (bool, default `true`) | Symbol map of one file (no import resolution): structs, enums, traits, consts, function signatures. Compact = one text line; `compact:false` = JSON name lists |
@@ -165,6 +165,9 @@ Conventions that apply across tools:
 | `ail_index` | — | `path` (file or directory, default `.`) | Compact project index as JSON: modules, symbols with signatures and declared effects, and call-graph edges. Skips `target/`, `.ail_cache/`, `__pycache__/` |
 | `ail_verify` | — | `path` (file or directory, default `.`), `include_dirs`, `search_paths` | Agent pre-commit gate per file: fmt check (report-only, never rewrites) + lint + type/borrow check. Returns `{ok, files_checked, issue_count, stages:{fmt,lint,check}, issues}` |
 | `ail_context` | — | `path` (file or directory, default `.`) | Generate deterministic `AIL.agent.md`-style project context (module graph, entry points, public API, conventions) and return it as markdown text — it does not write the file |
+| `ail_test` | `path` or `source` | `seed`, `timeout_ms` (1–600000, default 120000), `max_output_bytes` | Run `@test`/`@prop` cases via the native test runner (delegates to the same binary's `test --json`, so results cannot drift from the CLI). Returns the CLI test JSON `{ok, passed, failed, seed, repro_cmd, tests}`; `seed` reproduces a `@prop` run. Process tree killed on timeout |
+| `ail_fmt` | `path` or `source` | `check` (bool), `write` (bool) | Canonical formatter. With `source`, returns `{ok, changed, formatted}`; with `path`, returns `{ok, changed, written, file}` and rewrites **only** with `write:true`. `check:true` never writes and `ok:false` when formatting would change the input (`check`+`write` together is rejected) |
+| `ail_lint` | `path` (file or directory) or `source` | — | Static lint warnings W0001–W0004 as [diagnostics JSON v1](DIAGNOSTICS_JSON.md) (`{schema, version, ok, diagnostics:[{code, severity, message, span, fix_hint, example}]}`); `ok:false`/`isError` when any warning is present |
 | `ail_spec_mini` | — | — | Return `AIL_SPEC_MINI.md` (`< 650` tokens) for instant LLM grounding; falls back to an embedded copy if the repo file isn't found |
 
-Typical agent loop: `ail_spec_mini` once → write code → `ail_check` → on a diagnostic, `ail_explain` the code and/or `ail_fix` → `ail_run` to test → `ail_verify` before committing. Use `ail_map`/`ail_query`/`ail_index` instead of reading whole files when you only need signatures.
+Typical agent loop: `ail_spec_mini` once → write code → `ail_check` → on a diagnostic, `ail_explain` the code and/or `ail_fix` → `ail_run` to test → `ail_verify` (or `ail_test` + `ail_lint` + `ail_fmt` check) before committing. Use `ail_map`/`ail_query`/`ail_index` instead of reading whole files when you only need signatures.

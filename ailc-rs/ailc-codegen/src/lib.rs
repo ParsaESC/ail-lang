@@ -3022,12 +3022,16 @@ impl<'a> Codegen<'a> {
             .collect();
         let total = test_fns.len() + prop_fns.len();
         let mut out = String::new();
-        out.push_str("static uint64_t __ail_prop_next(uint64_t* st) {\n");
-        out.push_str("    uint64_t z = (*st += 0x9e3779b97f4a7c15ULL);\n");
-        out.push_str("    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;\n");
-        out.push_str("    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;\n");
-        out.push_str("    return z ^ (z >> 31);\n");
-        out.push_str("}\n");
+        // Prop helpers only when @prop cases exist: a @test-only file
+        // must not fail -Werror=unused-function/variable.
+        if !prop_fns.is_empty() {
+            out.push_str("static uint64_t __ail_prop_next(uint64_t* st) {\n");
+            out.push_str("    uint64_t z = (*st += 0x9e3779b97f4a7c15ULL);\n");
+            out.push_str("    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;\n");
+            out.push_str("    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;\n");
+            out.push_str("    return z ^ (z >> 31);\n");
+            out.push_str("}\n");
+        }
         // One runner fn per case so main can dispatch all / single.
         for tfn in &test_fns {
             out.push_str(&format!(
@@ -3085,8 +3089,10 @@ impl<'a> Codegen<'a> {
         }
         out.push_str("int main(int argc, char** argv) {\n");
         out.push_str("    ail_init_args(argc, argv);\n");
-        out.push_str("    const char* __seed_env = getenv(\"AIL_TEST_SEED\");\n");
-        out.push_str("    int64_t __prop_seed = (__seed_env && __seed_env[0]) ? strtoll(__seed_env, NULL, 10) : 20261220LL;\n");
+        if !prop_fns.is_empty() {
+            out.push_str("    const char* __seed_env = getenv(\"AIL_TEST_SEED\");\n");
+            out.push_str("    int64_t __prop_seed = (__seed_env && __seed_env[0]) ? strtoll(__seed_env, NULL, 10) : 20261220LL;\n");
+        }
         out.push_str("    if (argc > 1 && strcmp(argv[1], \"--ail-list\") == 0) {\n");
         for tfn in &test_fns {
             out.push_str(&format!("        printf(\"test {}\\n\");\n", tfn.name));
