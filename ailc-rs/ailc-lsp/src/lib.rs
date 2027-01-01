@@ -2724,6 +2724,103 @@ fn handle_signature_help(text: &str, line0: usize, utf16_col0: usize) -> String 
     )
 }
 
+/// Range formatting (`textDocument/rangeFormatting`) via the same
+/// canonical formatter as document formatting, through its line map
+/// (`ailc_tools::format_source_mapped`) so the rules cannot fork:
+/// the formatted lines for the requested input lines are exactly the
+/// lines full formatting would produce for them (brace depth and
+/// block-comment state from preceding lines included; string/comment
+/// interiors verbatim, so a range inside a string or comment can
+/// only change that line's indentation, never its contents).
+///
+/// Semantics, chosen to match this server's existing handlers:
+/// - The range expands to whole lines (the formatter is line-based);
+///   an end at column 0 excludes that line, and an empty range
+///   formats the single line it sits on.
+/// - A range covering the whole document delegates to
+///   `handle_formatting`, so it returns the full-formatting result.
+/// - Already-formatted ranges return [] (same no-op as full
+///   formatting); a reversed range also returns [] rather than an
+///   error (handlers here fall back to []/null on bad input).
+/// - Out-of-bounds lines/characters clamp to the document (same
+///   clamping as `utf16_to_byte_col`); positions are UTF-16, which
+///   matters for the edit end on an emoji/Persian final line.
+/// - Blank runs inside the range collapse like full formatting;
+///   lines outside the range are never touched, so a blank run
+///   straddling the boundary may stay duplicated on the outside.
+/// - When the range reaches the final line, the canonical trailing
+///   newline is ensured; otherwise the newline after the range is
+///   left as-is. `options` (tabSize/insertSpaces) are ignored, as in
+///   document formatting: the canonical style is fixed 4 spaces.
+fn handle_range_formatting(
+    text: &str,
+    start: (usize, usize),
+    end: (usize, usize),
+) -> String {
+    if start > end {
+        return "[]".to_string();
+    }
+    let lines: Vec<&str> = text.split('\n').collect();
+    let n = lines.len();
+    let first = start.0.min(n - 1);
+    let end_line = end.0.min(n - 1);
+    let last = if end.1 == 0 && end_line > first {
+        end_line - 1
+    } else {
+        end_line
+    };
+    if first == 0 && last >= n - 1 {
+        return handle_formatting(text);
+    }
+    let (formatted, map) = ailc_tools::format_source_mapped(text);
+    let mut fmt_lines: Vec<&str> = formatted.split('\n').collect();
+    fmt_lines.pop(); // final empty element after the trailing newline
+    let mut new_lines: Vec<&str> = Vec::new();
+    for i in first..=last {
+        if let Some(Some(j)) = map.get(i) {
+            if let Some(l) = fmt_lines.get(*j) {
+                new_lines.push(l);
+            }
+        }
+    }
+    let joined = new_lines.join("\n");
+    // Edit span covers whole lines including their newlines, except
+    // at EOF where it ends at the final line's UTF-16 length.
+    let (end_pos, new_text, orig_span) = if last + 1 < n {
+        let new_text = if joined.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", joined)
+        };
+        (
+            (last + 1, 0),
+            new_text,
+            format!("{}\n", lines[first..=last].join("\n")),
+        )
+    } else {
+        let new_text = if joined.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", joined)
+        };
+        (
+            (last, utf16_len(lines[last])),
+            new_text,
+            lines[first..=last].join("\n"),
+        )
+    };
+    if new_text == orig_span {
+        return "[]".to_string();
+    }
+    format!(
+        "[{{\"range\":{{\"start\":{{\"line\":{},\"character\":0}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":\"{}\"}}]",
+        first,
+        end_pos.0,
+        end_pos.1,
+        esc_json(&new_text)
+    )
+}
+
 /// Document formatting via the canonical formatter (`ailc-rs fmt` engine):
 /// one full-document edit, or [] when already formatted.
 fn handle_formatting(text: &str) -> String {
@@ -2744,7 +2841,7 @@ fn handle_formatting(text: &str) -> String {
 
 // ── Main LSP Server Loop ────────────────────────────────────────────────
 
-const INITIALIZE_RESULT_JSON: &str = r#"{"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":true}},"definitionProvider":true,"hoverProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"documentSymbolProvider":true,"completionProvider":{"triggerCharacters":[".","@"]},"referencesProvider":true,"renameProvider":{"prepareProvider":true},"documentHighlightProvider":true,"foldingRangeProvider":true,"selectionRangeProvider":true,"inlayHintProvider":true,"workspaceSymbolProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","]},"documentFormattingProvider":true,"semanticTokensProvider":{"legend":{"tokenTypes":["keyword","function","variable","type","string","number","comment","parameter","property","enumMember"],"tokenModifiers":[]},"full":true}},"serverInfo":{"name":"ailc-rs","version":"2.0.1"}}"#;
+const INITIALIZE_RESULT_JSON: &str = r#"{"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":true}},"definitionProvider":true,"hoverProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"documentSymbolProvider":true,"completionProvider":{"triggerCharacters":[".","@"]},"referencesProvider":true,"renameProvider":{"prepareProvider":true},"documentHighlightProvider":true,"foldingRangeProvider":true,"selectionRangeProvider":true,"inlayHintProvider":true,"workspaceSymbolProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","]},"documentFormattingProvider":true,"documentRangeFormattingProvider":true,"semanticTokensProvider":{"legend":{"tokenTypes":["keyword","function","variable","type","string","number","comment","parameter","property","enumMember"],"tokenModifiers":[]},"full":true}},"serverInfo":{"name":"ailc-rs","version":"2.0.1"}}"#;
 
 pub fn run_lsp_stdio() {
     let stdin = io::stdin();
@@ -3060,6 +3157,36 @@ pub fn run_lsp_stdio() {
                         .and_then(|v| v.as_str())
                         .and_then(|uri| docs.get(uri).map(|text| handle_formatting(text)))
                         .unwrap_or_else(|| "[]".to_string());
+                    let resp = jsonrpc_ok(&id_s, &result);
+                    let _ = write_lsp_message(&mut out, &resp);
+                }
+            }
+            "textDocument/rangeFormatting" => {
+                if let Some(id_s) = id_opt {
+                    let uri = params
+                        .and_then(|p| p.get("textDocument"))
+                        .and_then(|v| v.as_obj())
+                        .and_then(|td| td.get("uri"))
+                        .and_then(|v| v.as_str())
+                        .map(|u| u.to_string());
+                    let pos = |key: &str| -> Option<(usize, usize)> {
+                        let o = params?
+                            .get("range")?
+                            .as_obj()?
+                            .get(key)?
+                            .as_obj()?;
+                        Some((
+                            o.get("line")?.as_u64()? as usize,
+                            o.get("character")?.as_u64()? as usize,
+                        ))
+                    };
+                    let result = match (uri, pos("start"), pos("end")) {
+                        (Some(u), Some(s), Some(e)) => docs
+                            .get(&u)
+                            .map(|text| handle_range_formatting(text, s, e))
+                            .unwrap_or_else(|| "[]".to_string()),
+                        _ => "[]".to_string(),
+                    };
                     let resp = jsonrpc_ok(&id_s, &result);
                     let _ = write_lsp_message(&mut out, &resp);
                 }

@@ -365,6 +365,24 @@ def test_lsp(tmp):
        and apply_edits(emoji_eof, edits_e) == emoji_eof + "\n",
        json.dumps(edits_e))
 
+    # Emoji on the final line, range on that line only (no whole-doc
+    # delegation): edit end is the line's UTF-16 length, not bytes.
+    eof_line = 'println("😀سلام");'
+    eof_src = "fn main() {\n" + eof_line
+    uri_f = root_uri + "/range_eof_line.ail"
+    lsp.notify("textDocument/didOpen",
+               {"textDocument": {"uri": uri_f, "languageId": "ail", "version": 1,
+                                 "text": eof_src}})
+    lsp.next_diag(uri_f)
+    r = range_fmt(uri_f, 1, 0, 1, u16(eof_line))
+    edits_f = r.get("result") or []
+    ok("lsp_range_fmt_eof_line_utf16_end",
+       bool(edits_f)
+       and edits_f[0]["range"]["end"] == {"line": 1, "character": u16(eof_line)}
+       and apply_edits(eof_src, edits_f)
+       == 'fn main() {\n    println("😀سلام");\n',
+       json.dumps(edits_f))
+
     # Blank-line runs inside the range collapse to one, like full fmt.
     blank_src = "fn main() {\n\n\n\nprintln(1);\n}\n"
     uri_b = root_uri + "/range_blank.ail"
