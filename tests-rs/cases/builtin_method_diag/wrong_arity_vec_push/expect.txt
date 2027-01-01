@@ -1,0 +1,5 @@
+source=builtin-method-diag
+mode=check
+expect=error
+code=E0203
+note=extra arg to VecI64.push was accepted and not evaluated

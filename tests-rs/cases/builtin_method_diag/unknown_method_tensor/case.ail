@@ -1,0 +1,1 @@
+fn main() { let t = tensor_zeros(2, 2); println(t.bogus()); }

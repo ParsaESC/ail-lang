@@ -1,0 +1,63 @@
+fn main() {
+    let s = "hello";
+    println(s.len());
+    println(s.is_empty());
+    println(s.eq("hello"));
+    println(s.starts_with("he"));
+    println(s.find("ll"));
+    println(s.slice(1, 3));
+    println(s.as_str());
+    let mut owned = s.clone();
+    owned.push_str("!");
+    println(owned.as_str());
+    println(owned.len());
+    println(owned.eq("hello!"));
+    let owned2 = owned.clone();
+    println(owned2.as_str());
+    owned.clear();
+    println(owned.is_empty());
+    let mut v: VecI64 = vec_i64_new();
+    v.push(3);
+    v.push(1);
+    v.push(2);
+    println(v.len());
+    println(v.get(0));
+    println(v.sum());
+    println(v.min());
+    println(v.max());
+    println(v.contains(1));
+    println(v.contains(9));
+    println(v.is_empty());
+    v.set(0, 10);
+    println(v.pop());
+    let v2 = v.clone();
+    println(v2.len());
+    for (i, x) in v.enumerate() { println(i); println(x); }
+    for x in v.skip(1) { println(x); }
+    for x in v.take(1) { println(x); }
+    for (a, b) in v.zip(v2) { println(a + b); }
+    v.clear();
+    println(v.is_empty());
+    let mut m: MapI64 = map_i64_new();
+    m.set("a", 5);
+    println(m.get("a"));
+    println(m.has("a"));
+    println(m.len());
+    println(m.keys().len());
+    let m2 = m.clone();
+    println(m2.get("a"));
+    println(m.del("a"));
+    println(m.is_empty());
+    m.clear();
+    let t = tensor_zeros(2, 2);
+    println(t.sum());
+    println(t.get(0, 0));
+    let mut s2 = "x".clone();
+    s2.free();
+    let mut v3: VecI64 = vec_i64_new();
+    v3.push(1);
+    v3.free();
+    let mut m3: MapI64 = map_i64_new();
+    m3.free();
+    println("done");
+}
