@@ -305,6 +305,124 @@ Vectors, ring buffers, hash buckets, bitsets, priority items, and spans.
 
 ### `fn queue_i64_clear(q: &mut I64Queue) -> void`
 
+### `fn swap_vec_i64(v: &mut VecI64, i: i64, j: i64) -> bool`
+
+### `fn reverse_range_vec_i64(v: &mut VecI64, lo: i64, hi: i64) -> void`
+
+### `fn rotate_left_vec_i64(v: &mut VecI64, k: i64) -> void`
+
+### `fn rotate_right_vec_i64(v: &mut VecI64, k: i64) -> void`
+
+### `fn fill_vec_i64(v: &mut VecI64, x: i64) -> void`
+
+### `fn slice_vec_i64(v: &VecI64, start: i64, end: i64) -> VecI64`
+
+### `fn min_index_vec_i64(v: &VecI64) -> i64`
+
+### `fn max_index_vec_i64(v: &VecI64) -> i64`
+
+### `fn starts_with_vec_i64(v: &VecI64, prefix: &VecI64) -> bool`
+
+### `fn ends_with_vec_i64(v: &VecI64, suffix: &VecI64) -> bool`
+
+### `fn count_vec_f64(v: &VecF64, target: f64) -> i64`
+
+### `fn last_index_of_vec_f64(v: &VecF64, target: f64) -> i64`
+
+### `fn is_sorted_vec_f64(v: &VecF64) -> bool`
+
+### `fn first_vec_f64(v: &VecF64) -> Option<f64>`
+
+### `fn last_vec_f64(v: &VecF64) -> Option<f64>`
+
+### `fn clone_vec_f64(v: &VecF64) -> VecF64`
+
+### `fn extend_vec_f64(dst: &mut VecF64, src: &VecF64) -> void`
+
+### `fn equals_vec_f64(a: &VecF64, b: &VecF64) -> bool`
+
+### `fn insert_vec_f64(v: &mut VecF64, idx: i64, x: f64) -> bool`
+
+### `fn remove_at_vec_f64(v: &mut VecF64, idx: i64) -> Option<f64>`
+
+### `fn dedup_sorted_vec_f64(v: &mut VecF64) -> i64`
+
+### `fn count_vec_str(v: &VecStr, target: str) -> i64`
+
+### `fn last_index_of_vec_str(v: &VecStr, target: str) -> i64`
+
+### `fn is_sorted_vec_str(v: &VecStr) -> bool`
+
+### `fn first_vec_str(v: &VecStr) -> Option<str>`
+
+### `fn last_vec_str(v: &VecStr) -> Option<str>`
+
+### `fn clone_vec_str(v: &VecStr) -> VecStr`
+
+### `fn extend_vec_str(dst: &mut VecStr, src: &VecStr) -> void`
+
+### `fn equals_vec_str(a: &VecStr, b: &VecStr) -> bool`
+
+### `fn insert_vec_str(v: &mut VecStr, idx: i64, x: str) -> bool`
+
+### `fn remove_at_vec_str(v: &mut VecStr, idx: i64) -> Option<String>`
+
+### `fn dedup_sorted_vec_str(v: &mut VecStr) -> i64`
+
+### `fn len_map_i64(m: &MapI64) -> i64`
+
+### `fn is_empty_map_i64(m: &MapI64) -> bool`
+
+### `fn sorted_keys_map_i64(m: &MapI64) -> VecStr`
+
+### `fn values_vec_map_i64(m: &MapI64) -> VecI64`
+
+### `fn equals_map_i64(a: &MapI64, b: &MapI64) -> bool`
+
+### `fn min_value_map_i64(m: &MapI64) -> Option<i64>`
+
+### `fn max_value_map_i64(m: &MapI64) -> Option<i64>`
+
+### `fn bitset_toggle(b: &mut BitSet64, idx: i64) -> bool`
+
+### `fn bitset_clear(b: &mut BitSet64) -> void`
+
+### `fn bitset_all() -> BitSet64`
+
+### `fn bitset_complement(b: &BitSet64) -> BitSet64`
+
+### `fn bitset_symmetric_difference(a: &BitSet64, b: &BitSet64) -> BitSet64`
+
+### `fn bitset_is_disjoint(a: &BitSet64, b: &BitSet64) -> bool`
+
+### `fn bitset_is_superset(a: &BitSet64, b: &BitSet64) -> bool`
+
+### `fn bitset_equals(a: &BitSet64, b: &BitSet64) -> bool`
+
+### `fn bitset_lowest(b: &BitSet64) -> Option<i64>`
+
+### `fn bitset_highest(b: &BitSet64) -> Option<i64>`
+
+### `fn bitset_to_vec_i64(b: &BitSet64) -> VecI64`
+
+### `fn bitset_from_vec_i64(v: &VecI64) -> BitSet64`
+
+### `fn stack_i64_contains(s: &I64Stack, x: i64) -> bool`
+
+### `fn stack_i64_to_vec(s: &I64Stack) -> VecI64`
+
+### `fn stack_i64_swap_top(s: &mut I64Stack) -> bool`
+
+### `fn stack_i64_dup_top(s: &mut I64Stack) -> bool`
+
+### `fn queue_i64_contains(q: &I64Queue, x: i64) -> bool`
+
+### `fn queue_i64_to_vec(q: &I64Queue) -> VecI64`
+
+### `fn queue_i64_peek_back(q: &I64Queue) -> Option<i64>`
+
+### `fn queue_i64_rotate(q: &mut I64Queue) -> bool`
+
 ## Module `com`
 
 AIL Standard Library — std::windows::com (v3.1.0)

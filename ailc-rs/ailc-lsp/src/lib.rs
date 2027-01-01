@@ -1015,6 +1015,253 @@ fn handle_rename(uri: &str, text: &str, line0: usize, char0: usize, new_name: &s
     }
 }
 
+// ── Document highlight / folding / prepareRename / selection range ────
+
+/// textDocument/documentHighlight: every occurrence of the identifier
+/// under the cursor in this document. Kind is Write (3) for a
+/// declaration site (after fn/let/mut/struct/enum/trait/const) or an
+/// assignment target (before =/+=/-=/*=/\/=/%=), Read (2) otherwise.
+/// Like references, this is lexical: same-named locals in other scopes
+/// are included (documented limitation, matches handle_references).
+fn handle_document_highlight(text: &str, line0: usize, char0: usize) -> String {
+    let word = match word_at_position(text, line0, char0) {
+        Some(w) if !KEYWORDS.contains(&w.as_str()) => w,
+        _ => return "[]".to_string(),
+    };
+    let toks = match ailc_lexer::tokenize(text) {
+        Ok(t) => t,
+        Err(_) => return "[]".to_string(),
+    };
+    let mut out: Vec<String> = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        if t.kind != "IDENT" || t.value != word {
+            continue;
+        }
+        let prev = if i > 0 { toks[i - 1].kind.as_str() } else { "" };
+        let next = toks.get(i + 1).map(|n| n.kind.as_str()).unwrap_or("");
+        let is_write = matches!(prev, "FN" | "LET" | "MUT" | "STRUCT" | "ENUM" | "TRAIT" | "CONST")
+            || matches!(next, "EQ" | "PLUSEQ" | "MINUSEQ" | "STAREQ" | "SLASHEQ" | "PERCENTEQ");
+        out.push(format!(
+            "{{\"range\":{},\"kind\":{}}}",
+            lsp_range_json(
+                text,
+                t.span.line.saturating_sub(1),
+                t.span.col.saturating_sub(1),
+                t.span.col.saturating_sub(1) + word.len()
+            ),
+            if is_write { 3 } else { 2 }
+        ));
+    }
+    format!("[{}]", out.join(","))
+}
+
+/// textDocument/foldingRange: brace blocks (from the lexer, so braces
+/// in strings/comments never fold) plus runs of >= 2 doc-comment
+/// lines. endLine is the line before the closing brace so the brace
+/// stays visible when folded; single-line blocks do not fold.
+fn handle_folding_range(text: &str) -> String {
+    let toks = match ailc_lexer::tokenize(text) {
+        Ok(t) => t,
+        Err(_) => return "[]".to_string(),
+    };
+    let line_utf16_len = |line0: usize| -> usize {
+        text.lines().nth(line0).map(utf16_len).unwrap_or(0)
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut stack: Vec<(usize, usize)> = Vec::new(); // (line0, byte col0) of '{'
+    let mut doc_run: Option<(usize, usize)> = None; // (first, last) line0
+    let flush_doc = |run: Option<(usize, usize)>, out: &mut Vec<String>| {
+        if let Some((first, last)) = run {
+            if last > first {
+                out.push(format!(
+                    "{{\"startLine\":{},\"startCharacter\":0,\"endLine\":{},\"endCharacter\":{},\"kind\":\"comment\"}}",
+                    first,
+                    last,
+                    line_utf16_len(last)
+                ));
+            }
+        }
+    };
+    for t in &toks {
+        let line0 = t.span.line.saturating_sub(1);
+        match t.kind.as_str() {
+            "LBRACE" => stack.push((line0, t.span.col.saturating_sub(1))),
+            "RBRACE" => {
+                if let Some((open_line, open_col)) = stack.pop() {
+                    if line0 > open_line {
+                        let end_line = line0 - 1;
+                        let open_text = text.lines().nth(open_line).unwrap_or("");
+                        out.push(format!(
+                            "{{\"startLine\":{},\"startCharacter\":{},\"endLine\":{},\"endCharacter\":{}}}",
+                            open_line,
+                            byte_to_utf16_col(open_text, open_col),
+                            end_line,
+                            line_utf16_len(end_line)
+                        ));
+                    }
+                }
+            }
+            "DOC_COMMENT" => {
+                match doc_run {
+                    Some((first, last)) if line0 == last + 1 => doc_run = Some((first, line0)),
+                    other => {
+                        flush_doc(other, &mut out);
+                        doc_run = Some((line0, line0));
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
+        flush_doc(doc_run.take(), &mut out);
+    }
+    flush_doc(doc_run.take(), &mut out);
+    format!("[{}]", out.join(","))
+}
+
+/// textDocument/prepareRename: rename only supports top-level
+/// declarations (see ailc_tools::rename_symbol), so only offer it
+/// there; anything else returns null instead of a rename that would
+/// fail after the user typed the new name.
+fn handle_prepare_rename(text: &str, line0: usize, char0: usize) -> String {
+    let word = match word_at_position(text, line0, char0) {
+        Some(w) if !KEYWORDS.contains(&w.as_str()) => w,
+        _ => return "null".to_string(),
+    };
+    let toks = match ailc_lexer::tokenize(text) {
+        Ok(t) => t,
+        Err(_) => return "null".to_string(),
+    };
+    let prog = match ailc_parser::parse(&toks) {
+        Ok(p) => p,
+        Err(_) => return "null".to_string(),
+    };
+    let is_top_level = prog.functions.iter().chain(prog.extern_fns.iter()).any(|f| f.name == word)
+        || prog.structs.iter().any(|s| s.name == word)
+        || prog.enums.iter().any(|e| e.name == word)
+        || prog.traits.iter().any(|t| t.name == word)
+        || prog.consts.iter().any(|c| c.name == word);
+    if !is_top_level {
+        return "null".to_string();
+    }
+    // Range of the exact occurrence under the cursor.
+    let line_text = text.lines().nth(line0).unwrap_or("");
+    let byte_col = utf16_to_byte_col(line_text, char0);
+    for t in &toks {
+        if t.kind == "IDENT"
+            && t.value == word
+            && t.span.line.saturating_sub(1) == line0
+            && byte_col >= t.span.col.saturating_sub(1)
+            && byte_col <= t.span.col.saturating_sub(1) + word.len()
+        {
+            return format!(
+                "{{\"range\":{},\"placeholder\":\"{}\"}}",
+                lsp_range_json(
+                    text,
+                    line0,
+                    t.span.col.saturating_sub(1),
+                    t.span.col.saturating_sub(1) + word.len()
+                ),
+                esc_json(&word)
+            );
+        }
+    }
+    "null".to_string()
+}
+
+/// textDocument/selectionRange: for each position, the nested chain
+/// word -> trimmed line -> enclosing brace block -> whole document,
+/// deduplicated. Ranges are (start_line, start_utf16, end_line,
+/// end_utf16) tuples rendered innermost-first via `parent`.
+fn handle_selection_range(text: &str, positions: &[(usize, usize)]) -> String {
+    type R = (usize, usize, usize, usize);
+    let lines: Vec<&str> = text.split('\n').collect();
+    let doc_range: R = (
+        0,
+        0,
+        lines.len().saturating_sub(1),
+        lines.last().map(|l| utf16_len(l)).unwrap_or(0),
+    );
+    // Brace pairs as (open_line, open_utf16_col, close_line, close_utf16_col_exclusive).
+    let mut blocks: Vec<R> = Vec::new();
+    if let Ok(toks) = ailc_lexer::tokenize(text) {
+        let mut stack: Vec<(usize, usize)> = Vec::new();
+        for t in &toks {
+            let line0 = t.span.line.saturating_sub(1);
+            let line_text = text.lines().nth(line0).unwrap_or("");
+            let col = byte_to_utf16_col(line_text, t.span.col.saturating_sub(1));
+            match t.kind.as_str() {
+                "LBRACE" => stack.push((line0, col)),
+                "RBRACE" => {
+                    if let Some((ol, oc)) = stack.pop() {
+                        blocks.push((ol, oc, line0, col + 1));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let render = |r: &R| -> String {
+        format!(
+            "{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}}",
+            r.0, r.1, r.2, r.3
+        )
+    };
+    let mut results: Vec<String> = Vec::new();
+    for &(line0, char0) in positions {
+        let line_text = text.lines().nth(line0).unwrap_or("");
+        let mut chain: Vec<R> = Vec::new();
+        if let Some(word) = word_at_position(text, line0, char0) {
+            let byte_col = utf16_to_byte_col(line_text, char0);
+            let bytes = line_text.as_bytes();
+            let mut start = byte_col.min(bytes.len());
+            while start > 0 && is_ident_char(bytes[start - 1] as char) {
+                start -= 1;
+            }
+            if start + word.len() <= bytes.len() {
+                chain.push((
+                    line0,
+                    byte_to_utf16_col(line_text, start),
+                    line0,
+                    byte_to_utf16_col(line_text, start + word.len()),
+                ));
+            }
+        }
+        let trimmed_start = line_text.len() - line_text.trim_start().len();
+        let trimmed_end = line_text.trim_end().len();
+        if trimmed_end > trimmed_start {
+            chain.push((
+                line0,
+                byte_to_utf16_col(line_text, trimmed_start),
+                line0,
+                byte_to_utf16_col(line_text, trimmed_end),
+            ));
+        }
+        // Innermost enclosing block first.
+        let mut enclosing: Vec<&R> = blocks
+            .iter()
+            .filter(|b| (b.0, b.1) <= (line0, char0) && (line0, char0) <= (b.2, b.3))
+            .collect();
+        enclosing.sort_by_key(|b| (std::cmp::Reverse(b.0), std::cmp::Reverse(b.1)));
+        for b in enclosing {
+            chain.push(*b);
+        }
+        chain.push(doc_range);
+        chain.dedup();
+        // Render outermost-in so each node wraps the previous as parent.
+        let mut json = String::new();
+        for r in chain.iter().rev() {
+            if json.is_empty() {
+                json = format!("{{\"range\":{}}}", render(r));
+            } else {
+                json = format!("{{\"range\":{},\"parent\":{}}}", render(r), json);
+            }
+        }
+        results.push(json);
+    }
+    format!("[{}]", results.join(","))
+}
+
 // Semantic token legend (index = token type id in the delta encoding).
 const SEMANTIC_TOKEN_TYPES: &[&str] = &[
     "keyword", "function", "variable", "type", "string", "number", "comment", "parameter",
@@ -1406,7 +1653,7 @@ fn handle_formatting(text: &str) -> String {
 
 // ── Main LSP Server Loop ────────────────────────────────────────────────
 
-const INITIALIZE_RESULT_JSON: &str = r#"{"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":true}},"definitionProvider":true,"hoverProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"documentSymbolProvider":true,"completionProvider":{"triggerCharacters":[".","@"]},"referencesProvider":true,"renameProvider":true,"workspaceSymbolProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","]},"documentFormattingProvider":true,"semanticTokensProvider":{"legend":{"tokenTypes":["keyword","function","variable","type","string","number","comment","parameter","property","enumMember"],"tokenModifiers":[]},"full":true}},"serverInfo":{"name":"ailc-rs","version":"2.0.1"}}"#;
+const INITIALIZE_RESULT_JSON: &str = r#"{"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":true}},"definitionProvider":true,"hoverProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"documentSymbolProvider":true,"completionProvider":{"triggerCharacters":[".","@"]},"referencesProvider":true,"renameProvider":{"prepareProvider":true},"documentHighlightProvider":true,"foldingRangeProvider":true,"selectionRangeProvider":true,"workspaceSymbolProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","]},"documentFormattingProvider":true,"semanticTokensProvider":{"legend":{"tokenTypes":["keyword","function","variable","type","string","number","comment","parameter","property","enumMember"],"tokenModifiers":[]},"full":true}},"serverInfo":{"name":"ailc-rs","version":"2.0.1"}}"#;
 
 pub fn run_lsp_stdio() {
     let stdin = io::stdin();
@@ -1714,6 +1961,76 @@ pub fn run_lsp_stdio() {
                         .and_then(|td| td.get("uri"))
                         .and_then(|v| v.as_str())
                         .and_then(|uri| docs.get(uri).map(|text| handle_formatting(text)))
+                        .unwrap_or_else(|| "[]".to_string());
+                    let resp = jsonrpc_ok(&id_s, &result);
+                    let _ = write_lsp_message(&mut out, &resp);
+                }
+            }
+            "textDocument/documentHighlight" => {
+                if let Some(id_s) = id_opt {
+                    let result = extract_uri_pos(params)
+                        .and_then(|(uri, line0, char0)| {
+                            docs.get(&uri)
+                                .map(|text| handle_document_highlight(text, line0, char0))
+                        })
+                        .unwrap_or_else(|| "[]".to_string());
+                    let resp = jsonrpc_ok(&id_s, &result);
+                    let _ = write_lsp_message(&mut out, &resp);
+                }
+            }
+            "textDocument/prepareRename" => {
+                if let Some(id_s) = id_opt {
+                    let result = extract_uri_pos(params)
+                        .and_then(|(uri, line0, char0)| {
+                            docs.get(&uri)
+                                .map(|text| handle_prepare_rename(text, line0, char0))
+                        })
+                        .unwrap_or_else(|| "null".to_string());
+                    let resp = jsonrpc_ok(&id_s, &result);
+                    let _ = write_lsp_message(&mut out, &resp);
+                }
+            }
+            "textDocument/foldingRange" => {
+                if let Some(id_s) = id_opt {
+                    let result = params
+                        .and_then(|p| p.get("textDocument"))
+                        .and_then(|v| v.as_obj())
+                        .and_then(|td| td.get("uri"))
+                        .and_then(|v| v.as_str())
+                        .and_then(|uri| docs.get(uri).map(|text| handle_folding_range(text)))
+                        .unwrap_or_else(|| "[]".to_string());
+                    let resp = jsonrpc_ok(&id_s, &result);
+                    let _ = write_lsp_message(&mut out, &resp);
+                }
+            }
+            "textDocument/selectionRange" => {
+                if let Some(id_s) = id_opt {
+                    let uri = params
+                        .and_then(|p| p.get("textDocument"))
+                        .and_then(|v| v.as_obj())
+                        .and_then(|td| td.get("uri"))
+                        .and_then(|v| v.as_str())
+                        .map(|u| u.to_string());
+                    let positions: Vec<(usize, usize)> = params
+                        .and_then(|p| p.get("positions"))
+                        .and_then(|v| v.as_arr())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|pos| {
+                                    let o = pos.as_obj()?;
+                                    Some((
+                                        o.get("line")?.as_u64()? as usize,
+                                        o.get("character")?.as_u64()? as usize,
+                                    ))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let result = uri
+                        .and_then(|u| {
+                            docs.get(&u)
+                                .map(|text| handle_selection_range(text, &positions))
+                        })
                         .unwrap_or_else(|| "[]".to_string());
                     let resp = jsonrpc_ok(&id_s, &result);
                     let _ = write_lsp_message(&mut out, &resp);

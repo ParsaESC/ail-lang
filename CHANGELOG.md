@@ -5,6 +5,22 @@ historical record from the Python-compiler era and are kept verbatim.
 
 ## [Unreleased] — integration branch (local, not a release)
 
+- Stdlib: `std::collections` depth 2 — VecI64 swap/rotate/fill/
+  slice/min-max index/starts-ends_with; VecF64 and VecStr parity
+  (first/last/clone/extend/equals/insert/remove_at/is_sorted/
+  last_index/count/dedup_sorted); MapI64 sorted_keys/values_vec/
+  equals/min-max value; BitSet64 toggle/complement/symmetric
+  difference/disjoint/superset/lowest/highest/to-from vec;
+  I64Stack contains/snapshot/swap_top/dup_top; I64Queue contains/
+  snapshot/peek_back/rotate. New `vec_f64_pop` builtin (native +
+  WASI; it was the only vec type without pop), and `vec_f64_clone`
+  added to the WASI allowlist (runtime already implemented it).
+- LSP: `textDocument/documentHighlight` (read/write kinds),
+  `textDocument/foldingRange` (brace blocks + doc-comment runs),
+  `textDocument/selectionRange` (word → line → block → document),
+  and `renameProvider.prepareProvider` (`prepareRename` offered only
+  for top-level declarations, matching rename's actual scope).
+
 - `wasm32-wasi` target: `ailc-rs build --target wasm32-wasi` compiles
   the emitted C11 freestanding against `runtime/wasi/` over
   `wasi_snapshot_preview1` (no wasi-sdk/libc). Deny-by-default E0603
