@@ -904,3 +904,40 @@ This document separates what is **implemented & verified by execution**, **emitt
   arms (method forms work); base64 decode accepts non-canonical
   trailing pad bits; no `proc_exec` stdin/stdout capture or timeout
   yet — it inherits the parent's stdio.
+
+## Integration branch + async decision packet (2027-01-01)
+
+- **Integration**: `integration/week-2027-01` created from local `main`
+  (`d8df748`) and merged, in order, `slice/ail-checked-shifts` (`2ef6466`)
+  then `slice/ail-lsp-mcp-diag-bench` (`7e06d86`) with explicit merge
+  commits; the slices were linear descendants of `main`, so there were
+  **zero conflicts**. `feat/v2-python-free-selfhost` is an ancestor of
+  `main` (nothing to merge). No other worktrees or stashes existed.
+  Local only: nothing pushed, `main` untouched.
+- **Verified on the integration branch** (Linux x86_64): build clean;
+  honesty 15/15; toolchain 334 checks, `ALL TOOLCHAIN TESTS PASSED`;
+  cases 204 pass / 0 fail / 0 xfail / 1 retired-expectation (205 total,
+  before the async case below); LSP/MCP/diag frames 31/31.
+- **Async decision packet**: `rfcs/0001-async-decision.md` (Draft, not
+  accepted). Corpus evidence: the only `async fn` user in
+  examples/apps/tools/stdlib/cases is `examples/03_async_web_server`,
+  which never awaits (callback into sync `http_serve`). Spike with
+  shipped primitives only (8 x 50 ms sleeps, sum 204): synchronous
+  401 ms; manual thread-backed future (`spawn` + `channel_i64_*`,
+  eager start, await = recv) 51 ms; current `async`/`.await` form
+  401 ms after the fix below. Recommendation: **RFC-only now**;
+  thread-backed limited `Future<T>` (est. 15-25M agent tokens) only
+  behind the RFC gate criteria and Parsa's decision; cooperative
+  executor rejected until a many-connection use case exists.
+- **Bug found and fixed by the spike**: `.await` lowered to a C
+  `await(...)` call, so any program actually using `.await` passed
+  `check` (with `W0602` claiming synchronous evaluation) but failed C
+  compilation. Codegen now lowers `.await` to its operand (true
+  synchronous no-op, matching `W0602`); regression case
+  `tests-rs/cases/async_honesty/await_runs_synchronously` (red before,
+  green after). `async` is still **not** concurrency; `W0602` remains.
+- **Remaining gaps**: no `Future<T>` type, no cancellation, no executor;
+  `std::async` remains meta-only structs; spawn-then-consumer-loop join
+  limitation unchanged; runtime thread-create failure still falls back
+  to inline execution for `spawn` task groups (documented in RFC 0001
+  as a must-fix before any future type ships).
