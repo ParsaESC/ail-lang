@@ -1,0 +1,4 @@
+source=stdlib-additive
+mode=run
+expect=ok
+stdout_contains=collections_depth2_ok
