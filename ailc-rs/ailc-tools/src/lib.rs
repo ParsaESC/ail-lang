@@ -593,7 +593,7 @@ pub const ERROR_CATALOG: &[ExplainEntry] = &[
         passing: "extern \"C\" fn puts(s: str) -> i32;\nfn main() -> i64 { puts(\"ok\"); return 0; }",
         fix: "Check the extern symbol name/signature against the C library being linked." },
     ExplainEntry { code: "E0603", title: "Unsupported Codegen Feature",
-        explanation: "The selected backend does not support lowering this construct (e.g. @kernel GPU code), a closure captured a borrowed value (which would dangle once it escapes), or a non-Send heap value (Tensor/Vec/String) was captured across a `spawn` thread boundary.",
+        explanation: "The selected backend does not support lowering this construct (e.g. @kernel GPU code), a closure captured a borrowed value (which would dangle once it escapes), a non-Send heap value (Tensor/Vec/String) was captured across a `spawn` thread boundary, or the program uses a capability/builtin outside the wasm32-wasi subset (@fs/@net, spawn, extern, tensor/AD, libm transcendentals; see docs/wasi.md).",
         failing: "@kernel\nfn k() { }",
         passing: "fn k() { }",
         fix: "Rewrite using supported constructs (see GAPS.md); clone or move an owned value into the closure, and share across `spawn` only via Mutex/Channel." },

@@ -14,10 +14,39 @@ use ailc_parser::{
 };
 use std::collections::{HashMap, HashSet};
 
+/// Compilation target. `Native` is the full runtime; `Wasm32Wasi` is
+/// the freestanding WASI layer (`runtime/wasi/`, docs/wasi.md): the same
+/// emitted C11, compiled with `clang --target=wasm32 -nostdlib` against
+/// a runtime subset implemented directly over `wasi_snapshot_preview1`
+/// imports. Capabilities the layer does not provide are rejected with
+/// E0603 diagnostics during codegen — never emitted as stubs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Native,
+    Wasm32Wasi,
+}
+
+impl Target {
+    pub fn parse(s: &str) -> Option<Target> {
+        match s {
+            "native" => Some(Target::Native),
+            "wasm32-wasi" => Some(Target::Wasm32Wasi),
+            _ => None,
+        }
+    }
+    pub fn name(&self) -> &'static str {
+        match self {
+            Target::Native => "native",
+            Target::Wasm32Wasi => "wasm32-wasi",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CodegenOptions {
     pub release: bool,
     pub source_file: String,
+    pub target: Target,
     /// Emit the `@test`/`@prop` runner as the C entrypoint instead of `main`
     /// (v2 Phase 2, `ailc-rs test`). Test/prop fns are always emitted as
     /// ordinary functions; in normal mode they are simply never called by
@@ -34,14 +63,253 @@ impl Default for CodegenOptions {
         Self {
             release: false,
             source_file: "<input>.ail".to_string(),
+            target: Target::Native,
             test_mode: false,
             bench_mode: false,
         }
     }
 }
 
+/// Builtins the WASI layer implements (`runtime/wasi/ail_wasi.c`).
+/// Anything else in `ailc_parser::builtin_names()` is rejected with
+/// E0603 on `Target::Wasm32Wasi`: deny-by-default, no stubs. Keep this
+/// list and docs/wasi.md in sync with the runtime.
+const WASI_BUILTINS: &[&str] = &[
+    // I/O + assertions (stdout/stderr via fd_write)
+    "print", "println", "assert", "assert_eq", "assert_near", "panic",
+    // scalar math (sqrt/fabs are wasm instructions; no libm)
+    "abs", "min", "max", "clamp", "sqrt", "fabs",
+    "wrapping_add", "wrapping_sub", "wrapping_mul", "wrapping_shl", "wrapping_shr",
+    // strings
+    "str_len", "str_eq", "str_concat", "str_slice", "str_starts_with",
+    "str_find", "str_byte_at", "str_hash", "str_is_i64", "str_parse_i64",
+    "str_split_lines", "count_lines", "count_words",
+    "string_new", "string_from", "string_len", "string_is_empty",
+    "string_push_str", "string_as_str", "string_clone", "string_clear",
+    "string_eq", "string_free",
+    // collections
+    "vec_i64_new", "vec_i64_push", "vec_i64_get", "vec_i64_set",
+    "vec_i64_len", "vec_i64_pop", "vec_i64_clear",
+    "vec_f64_new", "vec_f64_push", "vec_f64_get", "vec_f64_set",
+    "vec_f64_len", "vec_f64_clear",
+    "vec_str_new", "vec_str_push", "vec_str_get", "vec_str_set",
+    "vec_str_len", "vec_str_pop", "vec_str_clear", "vec_str_clone", "vec_str_free",
+    "vec_map", "vec_filter", "vec_fold", "vec_sum", "vec_min", "vec_max",
+    "map_i64_new", "map_i64_set", "map_i64_has", "map_i64_get",
+    "map_i64_del", "map_i64_len", "map_i64_clear", "map_i64_clone",
+    "map_i64_keys", "map_i64_free",
+    // environment + process exit (args/environ/proc_exit imports)
+    "argc", "argv", "env_args", "env_get", "env_has", "proc_exit",
+    // time (clock_time_get; sleep via poll_oneoff)
+    "now_ms", "now_ns", "time_monotonic_ms", "time_unix_ms", "time_sleep_ms",
+    // deterministic rand + encoding + json (pure compute)
+    "rand_next", "rand_below", "rand_range", "rand_f64", "rand_bool",
+    "hex_encode", "hex_decode", "hex_is_valid",
+    "base64_encode", "base64_decode", "base64_is_valid",
+    "json_is_valid", "json_escape", "json_has_key", "json_get_str",
+    "json_get_i64", "json_get_f64", "json_get_bool", "json_count_objects",
+    // Option/Result constructors
+    "Some", "Ok", "Err", "Option::Some", "Result::Ok", "Result::Err",
+];
+
+/// Types with no WASI runtime representation.
+const WASI_UNSUPPORTED_TYPES: &[&str] = &[
+    "Tensor", "TensorF32", "Tape", "Arena", "MutexI64", "ChannelI64",
+];
+
+fn wasi_diag(line: usize, col: usize, msg: String, fix: &str) -> String {
+    format!("E0603 {}:{}: {} (fix: {})", line, col, msg, fix)
+}
+
+fn wasi_check_type(ty: &str, line: usize, col: usize, errs: &mut Vec<String>) {
+    for bad in WASI_UNSUPPORTED_TYPES {
+        // Whole-word match so `TensorF32` does not also trip `Tensor`,
+        // and user types merely containing the name are left alone.
+        let hit = ty.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|w| w == *bad);
+        if hit {
+            errs.push(wasi_diag(line, col,
+                format!("type `{}` is not supported on target wasm32-wasi", bad),
+                "use the supported subset in docs/wasi.md, or build for native"));
+            return;
+        }
+    }
+}
+
+fn wasi_check_expr(e: &Expr, builtins: &HashSet<String>, errs: &mut Vec<String>) {
+    match e {
+        Expr::Call { callee, args, line, col } => {
+            let name = match &**callee {
+                Expr::Ident(n) => Some(n.clone()),
+                Expr::Path(parts) => Some(parts.join("::")),
+                _ => None,
+            };
+            if let Some(name) = name {
+                if builtins.contains(&name) && !WASI_BUILTINS.contains(&name.as_str()) {
+                    errs.push(wasi_diag(*line, *col,
+                        format!("builtin `{}` is not supported on target wasm32-wasi", name),
+                        "see the supported subset in docs/wasi.md, or build for native"));
+                }
+            }
+            wasi_check_expr(callee, builtins, errs);
+            for a in args { wasi_check_expr(a, builtins, errs); }
+        }
+        Expr::Launch { kernel, line, col, .. } => {
+            errs.push(wasi_diag(*line, *col,
+                format!("GPU kernel launch `{}` is not supported on target wasm32-wasi", kernel),
+                "remove the @kernel launch, or build for native"));
+        }
+        Expr::Unary { operand, .. } => wasi_check_expr(operand, builtins, errs),
+        Expr::Binary { left, right, .. } => {
+            wasi_check_expr(left, builtins, errs);
+            wasi_check_expr(right, builtins, errs);
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            wasi_check_expr(receiver, builtins, errs);
+            for a in args { wasi_check_expr(a, builtins, errs); }
+        }
+        Expr::Field { object, .. } => wasi_check_expr(object, builtins, errs),
+        Expr::Index { object, index } => {
+            wasi_check_expr(object, builtins, errs);
+            wasi_check_expr(index, builtins, errs);
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields { wasi_check_expr(v, builtins, errs); }
+        }
+        Expr::ArrayLit(items) | Expr::TupleLit(items) => {
+            for i in items { wasi_check_expr(i, builtins, errs); }
+        }
+        Expr::Try(inner) => wasi_check_expr(inner, builtins, errs),
+        Expr::Cast { expr, ty } => {
+            wasi_check_type(ty, 1, 1, errs);
+            wasi_check_expr(expr, builtins, errs);
+        }
+        Expr::IfExpr { cond, then_e, else_e } => {
+            wasi_check_expr(cond, builtins, errs);
+            wasi_check_expr(then_e, builtins, errs);
+            wasi_check_expr(else_e, builtins, errs);
+        }
+        Expr::Match { scrutinee, arm_bodies, .. } => {
+            wasi_check_expr(scrutinee, builtins, errs);
+            for body in arm_bodies { wasi_check_stmts(body, builtins, errs); }
+        }
+        Expr::Closure { body, .. } => wasi_check_stmts(body, builtins, errs),
+        _ => {}
+    }
+}
+
+fn wasi_check_stmts(stmts: &[Stmt], builtins: &HashSet<String>, errs: &mut Vec<String>) {
+    for s in stmts {
+        match s {
+            Stmt::Let { value, ty, line, col, .. } => {
+                if let Some(t) = ty { wasi_check_type(t, *line, *col, errs); }
+                wasi_check_expr(value, builtins, errs);
+            }
+            Stmt::Assign { value, target_expr, .. } => {
+                wasi_check_expr(target_expr, builtins, errs);
+                wasi_check_expr(value, builtins, errs);
+            }
+            Stmt::Return { value, .. } => {
+                if let Some(v) = value { wasi_check_expr(v, builtins, errs); }
+            }
+            Stmt::If { cond, then_body, else_body } => {
+                wasi_check_expr(cond, builtins, errs);
+                wasi_check_stmts(then_body, builtins, errs);
+                wasi_check_stmts(else_body, builtins, errs);
+            }
+            Stmt::While { cond, body } => {
+                wasi_check_expr(cond, builtins, errs);
+                wasi_check_stmts(body, builtins, errs);
+            }
+            Stmt::For { start, end, body, .. } => {
+                wasi_check_expr(start, builtins, errs);
+                wasi_check_expr(end, builtins, errs);
+                wasi_check_stmts(body, builtins, errs);
+            }
+            Stmt::ForEach { iter, body, .. } => {
+                wasi_check_expr(iter, builtins, errs);
+                wasi_check_stmts(body, builtins, errs);
+            }
+            Stmt::Loop { body } => wasi_check_stmts(body, builtins, errs),
+            Stmt::Spawn { body } => {
+                errs.push(wasi_diag(1, 1,
+                    "`spawn` threads are not supported on target wasm32-wasi (single-threaded WASI command module)".to_string(),
+                    "run the work inline, or build for native"));
+                wasi_check_stmts(body, builtins, errs);
+            }
+            Stmt::Expr(e) => wasi_check_expr(e, builtins, errs),
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+}
+
+fn wasi_check_fn(f: &FnDecl, builtins: &HashSet<String>, errs: &mut Vec<String>) {
+    // Capability mapping (docs/wasi.md): @env maps to args/environ
+    // imports; @proc is reduced to proc_exit and @unsafe has no arena,
+    // both enforced by the builtin allowlist below. @fs/@net have no
+    // mapping yet — WASI fs needs host-granted preopens and WASI has no
+    // sockets in preview1 — so declaring them is denied outright,
+    // including via std::fs/std::net imports (deny-by-default).
+    for eff in &f.effects {
+        if eff == "fs" || eff == "net" {
+            errs.push(wasi_diag(f.line, f.col,
+                format!("capability @{} (fn `{}`) is not available on target wasm32-wasi", eff, f.name),
+                "remove the @fs/@net dependency, or build for native"));
+        }
+    }
+    if f.is_diff {
+        errs.push(wasi_diag(f.line, f.col,
+            format!("@diff autodiff (fn `{}`) is not supported on target wasm32-wasi", f.name),
+            "compute derivatives manually, or build for native"));
+    }
+    for (_, pt) in &f.param_types { wasi_check_type(pt, f.line, f.col, errs); }
+    wasi_check_type(&f.return_type, f.line, f.col, errs);
+    for (pre, _, _) in &f.pre_conds { wasi_check_expr(pre, builtins, errs); }
+    for (post, _, _) in &f.post_conds { wasi_check_expr(post, builtins, errs); }
+    wasi_check_stmts(&f.body, builtins, errs);
+}
+
+/// Validate `prog` against the WASI layer subset. Returns E0603
+/// diagnostic lines (empty = supported). Runs over every fn in the
+/// merged program, including imported stdlib modules: importing
+/// std::fs/std::net/std::process-style capabilities is denied even if
+/// unused, because codegen emits every merged fn.
+pub fn check_wasi_supported(prog: &ProgramSummary) -> Vec<String> {
+    let builtins: HashSet<String> = ailc_parser::builtin_names().into_iter().collect();
+    let mut errs = Vec::new();
+    for f in &prog.extern_fns {
+        errs.push(wasi_diag(f.line, f.col,
+            format!("extern \"C\" fn `{}` is not supported on target wasm32-wasi (no host FFI beyond WASI imports)", f.name),
+            "remove the extern declaration, or build for native"));
+    }
+    for s in &prog.structs {
+        for (_, ty) in &s.fields { wasi_check_type(ty, 1, 1, &mut errs); }
+    }
+    for e in &prog.enums {
+        for v in &e.variants {
+            for ty in &v.payload_types { wasi_check_type(ty, 1, 1, &mut errs); }
+        }
+    }
+    for c in &prog.consts { wasi_check_expr(&c.value, &builtins, &mut errs); }
+    for f in &prog.functions { wasi_check_fn(f, &builtins, &mut errs); }
+    for imp in &prog.impls {
+        for m in &imp.methods { wasi_check_fn(m, &builtins, &mut errs); }
+    }
+    for t in &prog.traits {
+        for m in &t.methods { wasi_check_fn(m, &builtins, &mut errs); }
+    }
+    errs.truncate(10);
+    errs
+}
+
 /// Entry point: emit a complete, strict ISO C11 translation unit for `prog`.
 pub fn emit_c(prog: &ProgramSummary, opts: &CodegenOptions) -> Result<String, String> {
+    if opts.target == Target::Wasm32Wasi {
+        let errs = check_wasi_supported(prog);
+        if !errs.is_empty() {
+            return Err(errs.join("\n"));
+        }
+    }
     let mut cg = Codegen::new(prog, opts.clone());
     cg.generate()
 }
@@ -6727,6 +6995,8 @@ impl<'a> Codegen<'a> {
             "base64_decode" => (format!("ail_base64_decode({})", acs[0]), "String"),
             "base64_is_valid" => (format!("ail_base64_is_valid({})", acs[0]), "bool"),
 
+            "now_ms" => ("ail_now_ms()".to_string(), "f64"),
+            "now_ns" => ("ail_now_ns()".to_string(), "i64"),
             "time_monotonic_ms" => ("ail_time_monotonic_ms()".to_string(), "i64"),
             "time_unix_ms" => ("ail_time_unix_ms()".to_string(), "i64"),
             "time_sleep_ms" => (format!("ail_time_sleep_ms({})", acs[0]), "void"),

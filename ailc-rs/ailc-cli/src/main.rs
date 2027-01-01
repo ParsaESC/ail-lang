@@ -7,8 +7,9 @@
 //!   ailc-rs check [--compact-json|--diag-json] [-I <dir>] <file>               -> full HIR + typeck + borrow check
 //!   ailc-rs --compact-json [-I <dir>] <file>                       -> alias for `check --compact-json <file>`
 //!   ailc-rs fix [--all] [--json] [-I <dir>] <file>                 -> native idempotent auto-fix
-//!   ailc-rs emit-c <file> [-o out.c] [--release] [-I <dir>]        -> emit strict ISO C11
+//!   ailc-rs emit-c <file> [-o out.c] [--release] [--target native|wasm32-wasi] [-I <dir>] -> emit strict ISO C11
 //!   ailc-rs build <file> [-o out] [--release] [--debug] [--shared] [--link-c f.c]... [-I <dir>] -> native binary/shared lib via cc/gcc
+//!   ailc-rs build --target wasm32-wasi <file> [-o out.wasm]        -> WASI command module via clang (docs/wasi.md)
 //!   ailc-rs run <file> [--release] [--debug] [--link-c f.c]... [-I <dir>] [-- args...] -> compile to temp binary, execute, clean up
 //!   ailc-rs doc [file-or-dir] [-o out.md] [--title T] [--json]     -> Markdown API docs from /// comments
 //!   ailc-rs bench [file-or-dir] [iters] [--json]                   -> run @bench fns (warmup + timed iters, ns/iter)
@@ -92,6 +93,7 @@ struct CliOpts {
     debug: bool,
     link_c: Vec<PathBuf>,
     title: Option<String>,
+    target: Option<String>,
 }
 
 fn parse_cli_args(args: &[String]) -> CliOpts {
@@ -115,6 +117,7 @@ fn parse_cli_args(args: &[String]) -> CliOpts {
     let mut debug = false;
     let mut link_c: Vec<PathBuf> = Vec::new();
     let mut title: Option<String> = None;
+    let mut target: Option<String> = None;
     let mut i = 2usize;
     let mut after_sep = false;
 
@@ -200,6 +203,16 @@ fn parse_cli_args(args: &[String]) -> CliOpts {
             i += 1;
             continue;
         }
+        if a == "--target" && i + 1 < args.len() {
+            target = Some(args[i + 1].clone());
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = a.strip_prefix("--target=") {
+            target = Some(rest.to_string());
+            i += 1;
+            continue;
+        }
         if a == "--locked" {
             locked = true;
             i += 1;
@@ -277,6 +290,7 @@ fn parse_cli_args(args: &[String]) -> CliOpts {
         debug,
         link_c,
         title,
+        target,
     }
 }
 
@@ -496,6 +510,88 @@ fn compile_c_to_binary(
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
             "C compilation failed ({}):\n{}",
+            output.status, stderr
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve `--target` for build/emit-c. Unknown targets and targets on
+/// modes that cannot honor them are hard errors naming the supported
+/// set — never silently ignored.
+fn resolve_target(opts: &CliOpts) -> ailc_codegen::Target {
+    match opts.target.as_deref() {
+        None => ailc_codegen::Target::Native,
+        Some(t) => match ailc_codegen::Target::parse(t) {
+            Some(parsed) => {
+                if parsed != ailc_codegen::Target::Native
+                    && opts.mode != "build" && opts.mode != "emit-c"
+                {
+                    eprintln!(
+                        "error: --target {} is only supported for `build` and `emit-c`, not `{}` (supported targets: native, wasm32-wasi)",
+                        t, opts.mode
+                    );
+                    process::exit(2);
+                }
+                parsed
+            }
+            None => {
+                eprintln!(
+                    "error: unknown --target '{}' (supported targets: native, wasm32-wasi)",
+                    t
+                );
+                process::exit(2);
+            }
+        },
+    }
+}
+
+/// Compile emitted C11 to a WASI command module: clang --target=wasm32,
+/// freestanding (`-nostdlib`), linked only against the WASI runtime
+/// subset in `runtime/wasi/` (implemented over wasi_snapshot_preview1
+/// imports; see docs/wasi.md). No wasi-sdk/libc is required.
+fn compile_wasi_wasm(
+    c_path: &Path,
+    out_wasm: &Path,
+    runtime_dir: &Path,
+    release: bool,
+) -> Result<(), String> {
+    let wasi_dir = runtime_dir.join("wasi");
+    let rt_c = wasi_dir.join("ail_wasi.c");
+    let rt_inc = wasi_dir.join("include");
+    if !rt_c.is_file() {
+        return Err(format!(
+            "error: WASI runtime not found at {} (expected runtime/wasi/ail_wasi.c)",
+            rt_c.display()
+        ));
+    }
+    let clang = env::var("AIL_CLANG").unwrap_or_else(|_| "clang".to_string());
+    let opt_flag = if release { "-O3" } else { "-O2" };
+    let output = Command::new(&clang)
+        .arg("--target=wasm32")
+        .arg("-std=c11")
+        .arg("-Wall")
+        .arg("-Wextra")
+        .arg("-Werror")
+        .arg(opt_flag)
+        .arg("-nostdlib")
+        .arg("-I").arg(&rt_inc)
+        .arg(c_path)
+        .arg(&rt_c)
+        .arg("-Wl,--no-entry")
+        .arg("-Wl,--export=_start")
+        .arg("-Wl,--export-memory")
+        .arg("-Wl,-z,stack-size=1048576")
+        .arg("-o").arg(out_wasm)
+        .output()
+        .map_err(|e| format!(
+            "error: --target wasm32-wasi needs clang with the wasm32 target (set AIL_CLANG to its path): failed to invoke '{}': {}",
+            clang, e
+        ))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "error: clang wasm32 compilation failed ({}):\n{}",
             output.status, stderr
         ));
     }
@@ -1056,6 +1152,7 @@ fn cmd_bench(opts: &CliOpts) -> i32 {
             source_file: f.to_string_lossy().to_string(),
             test_mode: false,
             bench_mode: true,
+            target: ailc_codegen::Target::Native,
         };
         let c_code = match ailc_codegen::emit_c(&hir.merged, &cg_opts) {
             Ok(c) => c,
@@ -1264,6 +1361,7 @@ fn cmd_test(opts: &CliOpts) -> i32 {
             source_file: f.to_string_lossy().to_string(),
             test_mode: true,
             bench_mode: false,
+            target: ailc_codegen::Target::Native,
         };
         let c_code = match ailc_codegen::emit_c(&hir.merged, &cg_opts) {
             Ok(c) => c,
@@ -2186,6 +2284,7 @@ fn repl_eval(src: &str) -> Result<String, String> {
         source_file: "<repl>".to_string(),
         test_mode: false,
         bench_mode: false,
+        target: ailc_codegen::Target::Native,
     };
     let c_code = ailc_codegen::emit_c(&hir.merged, &cg_opts).map_err(|e| {
         cleanup(&[]);
@@ -2231,7 +2330,8 @@ fn print_help(cmd: Option<&str>) {
         Some("lock") => "Usage: ailc-rs lock [project-dir]",
         Some("check") => "Usage: ailc-rs check [--compact-json] [--locked] [file|project-dir]",
         Some("fix") => "Usage: ailc-rs fix <file> [--all] [--json]",
-        Some("build") => "Usage: ailc-rs build [--locked] [--release] [file|project-dir] [-o <output>]",
+        Some("build") => "Usage: ailc-rs build [--locked] [--release] [--target native|wasm32-wasi] [file|project-dir] [-o <output>]",
+        Some("emit-c") => "Usage: ailc-rs emit-c [--release] [--target native|wasm32-wasi] [file|project-dir] [-o <output.c>]",
         Some("run") => "Usage: ailc-rs run [--locked] [file|project-dir] [-- <program-args>...]",
         Some("test") => "Usage: ailc-rs test [file|dir] [--json] [--repro <seed>]",
         Some("explain") => "Usage: ailc-rs explain <error-code> [--json]  (e.g. ailc-rs explain E0401)",
@@ -2370,6 +2470,10 @@ fn main() {
         }
     }
 
+    // --target is only meaningful for build/emit-c; reject it elsewhere
+    // instead of silently ignoring it.
+    let _ = resolve_target(&opts);
+
     // Tool commands take a file-or-dir (or `-` for fmt stdin) and must not
     // go through workspace entry-file resolution.
     match opts.mode.as_str() {
@@ -2457,8 +2561,9 @@ fn main() {
         }
     };
 
+    let target = resolve_target(&opts);
     let load_opts = ailc_hir::HirLoadOptions {
-        search_paths: opts.search_paths,
+        search_paths: opts.search_paths.clone(),
         stdlib_dir: None,
         repo_root: None,
     };
@@ -2476,7 +2581,8 @@ fn main() {
                 release: opts.release,
                 source_file: path.clone(),
                 test_mode: false,
-            bench_mode: false,
+                bench_mode: false,
+                target,
             };
             let c_code = match ailc_codegen::emit_c(&hir.merged, &cg_opts) {
                 Ok(c) => c,
@@ -2507,7 +2613,8 @@ fn main() {
                 release: opts.release,
                 source_file: path.clone(),
                 test_mode: false,
-            bench_mode: false,
+                bench_mode: false,
+                target,
             };
             let c_code = match ailc_codegen::emit_c(&hir.merged, &cg_opts) {
                 Ok(c) => c,
@@ -2523,9 +2630,15 @@ fn main() {
                     process::exit(1);
                 }
             };
+            if target == ailc_codegen::Target::Wasm32Wasi && (opts.shared || !opts.link_c.is_empty()) {
+                eprintln!("error: --shared/--link-c are not supported with --target wasm32-wasi");
+                process::exit(2);
+            }
             let out_bin = opts.out_path.map(PathBuf::from).unwrap_or_else(|| {
                 let p = Path::new(&path);
-                if opts.shared {
+                if target == ailc_codegen::Target::Wasm32Wasi {
+                    p.with_extension("wasm")
+                } else if opts.shared {
                     p.with_extension(if cfg!(windows) { "dll" } else if cfg!(target_os = "macos") { "dylib" } else { "so" })
                 } else if cfg!(windows) { p.with_extension("exe") } else { p.with_extension("") }
             });
@@ -2534,7 +2647,11 @@ fn main() {
                 eprintln!("error writing temp C file: {}", e);
                 process::exit(1);
             }
-            let res = compile_c_to_binary(&tmp_c, &out_bin, &runtime_dir, &CompileOpts { release: opts.release, debug: opts.debug, shared: opts.shared, link_c: opts.link_c.clone() });
+            let res = if target == ailc_codegen::Target::Wasm32Wasi {
+                compile_wasi_wasm(&tmp_c, &out_bin, &runtime_dir, opts.release)
+            } else {
+                compile_c_to_binary(&tmp_c, &out_bin, &runtime_dir, &CompileOpts { release: opts.release, debug: opts.debug, shared: opts.shared, link_c: opts.link_c.clone() })
+            };
             let _ = fs::remove_file(&tmp_c);
             if let Err(e) = res {
                 eprintln!("{}", e);
@@ -2555,6 +2672,7 @@ fn main() {
                 source_file: path.clone(),
                 test_mode: false,
             bench_mode: false,
+            target: ailc_codegen::Target::Native,
             };
             let c_code = match ailc_codegen::emit_c(&hir.merged, &cg_opts) {
                 Ok(c) => c,

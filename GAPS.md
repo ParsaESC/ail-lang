@@ -941,3 +941,36 @@ This document separates what is **implemented & verified by execution**, **emitt
   limitation unchanged; runtime thread-create failure still falls back
   to inline execution for `spawn` task groups (documented in RFC 0001
   as a must-fix before any future type ships).
+
+## Registry solver + WASM spike merge, WASI layer (2027-01-01)
+
+- **Integration**: `slice/ail-registry-wasm` (`c5ccc3f`, local registry
+  semver solver + WASM compute spike) merged into
+  `integration/week-2027-01` (`bdf7331`, zero conflicts). Verified on
+  the merge: honesty 15/15; toolchain ALL PASSED; cases 205 pass /
+  0 fail / 1 retired-expectation; registry ALL PASSED.
+- **WASI layer** (`slice/ail-wasi-layer`, docs/wasi.md):
+  `ailc-rs build --target wasm32-wasi` compiles the emitted C11
+  freestanding (`clang --target=wasm32 -nostdlib`, no wasi-sdk/libc)
+  against `runtime/wasi/`, implemented directly over
+  wasi_snapshot_preview1 imports (fd_write, args/environ,
+  clock_time_get, poll_oneoff sleep, proc_exit). Capability mapping
+  is deny-by-default: @env supported, @proc reduced to proc_exit,
+  @unsafe has no arena/extern, @fs/@net denied — all with E0603
+  diagnostics at codegen time, including via stdlib imports.
+  Supported subset: compute, strings, Vec/Map/String, closures/HOF,
+  generics+sort, contracts, deterministic rand, hex/base64, bounded
+  JSON, time. `tests-rs/check_wasi.sh` differential-tests native vs
+  Node-WASI stdout/exit codes and the deny paths (22 checks).
+- **Bug found and fixed**: `now_ms`/`now_ns` builtins had no codegen
+  arm and emitted undeclared C calls on every target (broke
+  `use std::bench`/`std::async` programs); now lower to
+  `ail_now_ms`/`ail_now_ns`.
+- **Remaining gaps**: no fs (needs a preopen capability design), no
+  net (preview1 has no sockets), no threads/spawn, no libm
+  transcendentals, bump allocator (free is a no-op, memory reclaimed
+  at exit), f64 `%.6f` integer part approximate beyond 1e15,
+  `json_get_f64` may differ 1 ulp from libc strtod, only Node's WASI
+  host verified (wasmtime/wasmer/browser unverified), no CI wasm job
+  yet. `make test` now also runs registry + WASI suites (WASI skips
+  cleanly without clang-wasm32/node).
