@@ -202,9 +202,10 @@ fn infer_expr_type_name(e: &Expr, scopes: &[HashMap<String, VarInfo>], fn_rets: 
             Expr::Ident(fname) => match fname.as_str() {
                 "vec_i64_new" | "vec_map" | "vec_filter" => "VecI64".to_string(),
                 "vec_f64_new" => "VecF64".to_string(),
-                "vec_str_new" | "vec_str_clone" | "map_i64_keys" | "fs_list_dir" | "env_args" => "VecStr".to_string(),
+                "vec_str_new" | "vec_str_clone" | "map_i64_keys" | "fs_list_dir" | "fs_try_list_dir" | "env_args" => "VecStr".to_string(),
                 "map_i64_new" | "map_i64_clone" => "MapI64".to_string(),
-                "string_new" | "string_from" | "string_clone" | "fs_read_to_string" | "env_get" | "env_cwd"
+                "string_new" | "string_from" | "string_clone" | "fs_read_to_string" | "fs_try_read_to_string" | "env_get" | "env_cwd"
+                | "hex_encode" | "hex_decode" | "base64_encode" | "base64_decode"
                 | "json_escape" | "json_get_str" | "net_tcp_recv" => "String".to_string(),
                 "tensor_zeros" | "tensor_ones" | "tensor_fill" | "tensor_randn" | "tensor_clone"
                 | "tensor_add" | "tensor_sub" | "tensor_mul" | "tensor_matmul" | "tensor_transpose"

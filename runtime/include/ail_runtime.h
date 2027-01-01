@@ -603,12 +603,54 @@ AilString ail_fs_read_string(const char* path);
 bool ail_fs_exists(const char* path);
 bool ail_fs_remove(const char* path);
 AilVecStr ail_fs_list_dir(const char* path);
+/* fs_try_* are the same operations with an explicit error channel: each
+ * fs_* / fs_try_* call records its outcome in thread-local storage —
+ * 0 on success, otherwise the OS error code (errno on POSIX; errno or
+ * GetLastError() on Windows). Read it with ail_fs_last_error()
+ * immediately after the call, before any other fs_* call on this
+ * thread. This distinguishes an empty file / empty directory (Ok)
+ * from a missing one (error), which the plain return values cannot. */
+AilString ail_fs_try_read_string(const char* path);
+bool ail_fs_try_write_string(const char* path, const char* content);
+bool ail_fs_try_remove(const char* path);
+AilVecStr ail_fs_try_list_dir(const char* path);
+int64_t ail_fs_last_error(void);
 AilVecStr ail_env_args(void);
 AilString ail_env_get(const char* key);
 bool ail_env_has(const char* key);
 AilString ail_env_cwd(void);
 void ail_proc_exit(int64_t code);
+/* ail_proc_run invokes the system shell; never pass untrusted input. */
 int64_t ail_proc_run(const char* cmd);
+/* ail_proc_exec runs `program` directly (PATH lookup, no shell): each
+ * entry of `args` is one literal argv element, so spaces and shell
+ * metacharacters need no quoting and are never interpreted. Returns
+ * the child exit code, 128+signal if killed by a signal (POSIX), or
+ * -1 if the program could not be started at all. */
+int64_t ail_proc_exec(const char* program, const AilVecStr* args);
+
+/* ── Deterministic Random (std::rand, SplitMix64) ──────────────────── */
+/* Explicit i64 state threaded by the caller: same seed, same stream,
+ * on every platform. NOT cryptographic — never use for secrets. */
+int64_t ail_rand_next(int64_t* state);
+int64_t ail_rand_below(int64_t* state, int64_t n); /* [0, n); n <= 0 -> -1, state untouched */
+int64_t ail_rand_range(int64_t* state, int64_t lo, int64_t hi); /* [lo, hi); hi <= lo -> lo, state untouched */
+double ail_rand_f64(int64_t* state); /* [0, 1) */
+bool ail_rand_bool(int64_t* state);
+
+/* ── Hex / Base64 (std::encoding) ───────────────────────────────────── */
+/* Encode is total. Decode is strict (alphabet, length, padding
+ * placement; no whitespace) and returns an empty String on invalid
+ * input — check ail_hex_is_valid / ail_base64_is_valid first, or use
+ * the std::encoding try_decode_* Result wrappers. Decoded bytes are
+ * exact, including NUL bytes (AilString.len is authoritative;
+ * ail_string_as_str truncates at the first NUL like any C string). */
+AilString ail_hex_encode(const char* s);
+AilString ail_hex_decode(const char* s);
+bool ail_hex_is_valid(const char* s);
+AilString ail_base64_encode(const char* s);
+AilString ail_base64_decode(const char* s);
+bool ail_base64_is_valid(const char* s);
 int64_t ail_time_monotonic_ms(void);
 int64_t ail_time_unix_ms(void);
 void ail_time_sleep_ms(int64_t ms);

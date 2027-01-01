@@ -2451,8 +2451,13 @@ fn builtin_arities() -> HashMap<String, Arity> {
         ("string_push_str", 2), ("string_as_str", 1), ("string_clone", 1), ("string_clear", 1),
         ("string_eq", 2), ("string_free", 1),
         ("fs_read_to_string", 1), ("fs_write_string", 2), ("fs_exists", 1), ("fs_remove", 1), ("fs_list_dir", 1),
+        ("fs_try_read_to_string", 1), ("fs_try_write_string", 2), ("fs_try_remove", 1), ("fs_try_list_dir", 1),
+        ("fs_last_error", 0),
         ("env_args", 0), ("env_get", 1), ("env_has", 1), ("env_cwd", 0),
-        ("proc_exit", 1), ("proc_run", 1),
+        ("proc_exit", 1), ("proc_run", 1), ("proc_exec", 2),
+        ("rand_next", 1), ("rand_below", 2), ("rand_range", 3), ("rand_f64", 1), ("rand_bool", 1),
+        ("hex_encode", 1), ("hex_decode", 1), ("hex_is_valid", 1),
+        ("base64_encode", 1), ("base64_decode", 1), ("base64_is_valid", 1),
         ("time_monotonic_ms", 0), ("time_unix_ms", 0), ("time_sleep_ms", 1),
         ("json_is_valid", 1), ("json_escape", 1), ("json_has_key", 2), ("json_get_str", 2), ("json_get_i64", 2),
         ("net_tcp_listen", 2), ("net_tcp_local_port", 1), ("net_tcp_accept", 2), ("net_tcp_connect", 3), ("net_tcp_send", 2), ("net_tcp_recv", 3), ("net_tcp_close", 1),
@@ -5778,20 +5783,23 @@ fn builtin_ret_ty(name: &str) -> SimpleTy {
         | "argc" | "now_ns" | "count_lines" | "count_words"
         | "vec_i64_len" | "vec_i64_get" | "vec_i64_pop" | "vec_f64_len"
         | "vec_str_len" | "map_i64_len" | "map_i64_get" | "string_len"
-        | "proc_run" | "time_monotonic_ms" | "time_unix_ms" | "json_get_i64"
+        | "proc_run" | "proc_exec" | "fs_last_error" | "rand_next" | "rand_below" | "rand_range"
+        | "time_monotonic_ms" | "time_unix_ms" | "json_get_i64"
         | "net_tcp_listen" | "net_tcp_local_port" | "net_tcp_accept" | "net_tcp_connect" | "net_tcp_send" => SimpleTy::Int,
         "str_eq" | "str_starts_with" | "str_is_i64" | "fs_write"
         | "map_i64_set" | "map_i64_has" | "map_i64_del"
         | "string_is_empty" | "string_eq" | "fs_write_string" | "fs_exists" | "fs_remove" | "env_has"
+        | "fs_try_write_string" | "fs_try_remove" | "rand_bool" | "hex_is_valid" | "base64_is_valid"
         | "json_is_valid" | "json_has_key" => SimpleTy::Bool,
         "str_concat" | "str_slice" | "argv" | "fs_read" | "vec_str_get" | "vec_str_pop" | "string_as_str" => SimpleTy::Str,
         "sqrt" | "sin" | "cos" | "exp" | "log" | "tanh" | "fabs" | "abs" | "pow"
-        | "vec_f64_get" | "ad_scalar" | "now_ms" => SimpleTy::Float,
+        | "vec_f64_get" | "ad_scalar" | "now_ms" | "rand_f64" => SimpleTy::Float,
         "vec_i64_new" => SimpleTy::VecI64,
         "vec_f64_new" => SimpleTy::VecF64,
-        "vec_str_new" | "vec_str_clone" | "map_i64_keys" | "fs_list_dir" | "env_args" | "str_split_lines" => SimpleTy::VecStr,
+        "vec_str_new" | "vec_str_clone" | "map_i64_keys" | "fs_list_dir" | "fs_try_list_dir" | "env_args" | "str_split_lines" => SimpleTy::VecStr,
         "map_i64_new" | "map_i64_clone" => SimpleTy::MapI64,
-        "string_new" | "string_from" | "string_clone" | "fs_read_to_string" | "env_get" | "env_cwd"
+        "string_new" | "string_from" | "string_clone" | "fs_read_to_string" | "fs_try_read_to_string" | "env_get" | "env_cwd"
+        | "hex_encode" | "hex_decode" | "base64_encode" | "base64_decode"
         | "json_escape" | "json_get_str" | "net_tcp_recv" => SimpleTy::OwnedString,
         "print" | "println" | "assert" | "assert_eq" | "assert_near" | "panic"
         | "string_push_str" | "string_clear" | "string_free" | "proc_exit" | "time_sleep_ms" | "net_tcp_close" => SimpleTy::Void,

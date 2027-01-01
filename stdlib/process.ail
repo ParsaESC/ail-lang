@@ -1,6 +1,27 @@
 /// AIL Standard Library — std::process (v4.4.0)
-/// Runtime-backed process exit and shell command execution.
-/// Safety note: `run` invokes the system shell — never pass untrusted input.
+/// Runtime-backed process exit and command execution.
+/// Safety note: `run` invokes the system shell — never pass untrusted
+/// input to it. Prefer `exec` / `exec_argv`: they start the program
+/// directly with a literal argv vector, no shell ever interprets the
+/// arguments, so spaces and metacharacters need no quoting.
 
 @proc pub fn exit(code: i64) -> void { proc_exit(code); }
 @proc pub fn run(cmd: str) -> i64 { return proc_run(cmd); }
+
+/// Run `program` (PATH lookup) with `args` as literal argv entries.
+/// Returns the child exit code, 128+signal if killed by a signal
+/// (POSIX), or -1 if the program could not be started at all.
+@proc pub fn exec(program: str, args: &VecStr) -> i64 { return proc_exec(program, args); }
+
+/// Like `exec`, with argv[0] as the program and the rest as arguments.
+/// An empty argv returns -1.
+@proc pub fn exec_argv(argv: &VecStr) -> i64 {
+    if vec_str_len(argv) == 0 { return -1; }
+    let mut rest = vec_str_new();
+    let mut i = 1;
+    while i < vec_str_len(argv) {
+        rest.push(vec_str_get(argv, i));
+        i += 1;
+    }
+    return proc_exec(vec_str_get(argv, 0), &rest);
+}

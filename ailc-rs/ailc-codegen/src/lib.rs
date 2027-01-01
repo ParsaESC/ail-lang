@@ -6620,6 +6620,20 @@ impl<'a> Codegen<'a> {
                 self.mark_moved_if_ident(&args[0], true);
                 (format!("ail_vec_f64_free({})", ptrs[0]), "void")
             }
+            // Procedural VecStr aliases (same missing-arm class:
+            // declared in the arity table, fell through to undeclared
+            // C calls; needed to build proc_exec argv vectors)
+            "vec_str_len" => (format!("ail_vec_str_len({})", ptrs[0]), "i64"),
+            "vec_str_get" => (format!("ail_vec_str_get({}, {})", ptrs[0], acs[1]), "str"),
+            "vec_str_set" => (format!("ail_vec_str_set({}, {}, {})", ptrs[0], acs[1], acs[2]), "void"),
+            "vec_str_push" => (format!("ail_vec_str_push({}, {})", ptrs[0], acs[1]), "void"),
+            "vec_str_pop" => (format!("ail_vec_str_pop({})", ptrs[0]), "str"),
+            "vec_str_clear" => (format!("ail_vec_str_clear({})", ptrs[0]), "void"),
+            "vec_str_clone" => (format!("ail_vec_str_clone({})", ptrs[0]), "VecStr"),
+            "vec_str_free" => {
+                self.mark_moved_if_ident(&args[0], true);
+                (format!("ail_vec_str_free({})", ptrs[0]), "void")
+            }
             "gguf_save_header" => (format!("ail_gguf_save_header({}, {}, {})", acs[0], acs[1], acs[2]), "bool"),
             "gguf_verify_magic" => (format!("ail_gguf_verify_magic({})", acs[0]), "bool"),
             "http_serve" => {
@@ -6666,6 +6680,13 @@ impl<'a> Codegen<'a> {
             "fs_exists" => (format!("ail_fs_exists({})", acs[0]), "bool"),
             "fs_remove" => (format!("ail_fs_remove({})", acs[0]), "bool"),
             "fs_list_dir" => (format!("ail_fs_list_dir({})", acs[0]), "VecStr"),
+            // fs_try_*: same operations; outcome (0 or OS error code)
+            // is read back with fs_last_error() immediately after.
+            "fs_try_read_to_string" => (format!("ail_fs_try_read_string({})", acs[0]), "String"),
+            "fs_try_write_string" => (format!("ail_fs_try_write_string({}, {})", acs[0], acs[1]), "bool"),
+            "fs_try_remove" => (format!("ail_fs_try_remove({})", acs[0]), "bool"),
+            "fs_try_list_dir" => (format!("ail_fs_try_list_dir({})", acs[0]), "VecStr"),
+            "fs_last_error" => ("ail_fs_last_error()".to_string(), "i64"),
 
             "env_args" => ("ail_env_args()".to_string(), "VecStr"),
             "env_get" => (format!("ail_env_get({})", acs[0]), "String"),
@@ -6674,6 +6695,23 @@ impl<'a> Codegen<'a> {
 
             "proc_exit" => (format!("ail_proc_exit({})", acs[0]), "void"),
             "proc_run" => (format!("ail_proc_run({})", acs[0]), "i64"),
+            // proc_exec(program, &args): direct exec, argv literal, no shell.
+            "proc_exec" => (format!("ail_proc_exec({}, {})", acs[0], ptrs[1]), "i64"),
+
+            // Deterministic rand (SplitMix64): state is &mut i64.
+            "rand_next" => (format!("ail_rand_next({})", ptrs[0]), "i64"),
+            "rand_below" => (format!("ail_rand_below({}, {})", ptrs[0], acs[1]), "i64"),
+            "rand_range" => (format!("ail_rand_range({}, {}, {})", ptrs[0], acs[1], acs[2]), "i64"),
+            "rand_f64" => (format!("ail_rand_f64({})", ptrs[0]), "f64"),
+            "rand_bool" => (format!("ail_rand_bool({})", ptrs[0]), "bool"),
+
+            // Hex / base64 (std::encoding)
+            "hex_encode" => (format!("ail_hex_encode({})", acs[0]), "String"),
+            "hex_decode" => (format!("ail_hex_decode({})", acs[0]), "String"),
+            "hex_is_valid" => (format!("ail_hex_is_valid({})", acs[0]), "bool"),
+            "base64_encode" => (format!("ail_base64_encode({})", acs[0]), "String"),
+            "base64_decode" => (format!("ail_base64_decode({})", acs[0]), "String"),
+            "base64_is_valid" => (format!("ail_base64_is_valid({})", acs[0]), "bool"),
 
             "time_monotonic_ms" => ("ail_time_monotonic_ms()".to_string(), "i64"),
             "time_unix_ms" => ("ail_time_unix_ms()".to_string(), "i64"),

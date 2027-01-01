@@ -417,6 +417,27 @@ KMDF / WDF kernel driver abstractions: DriverObject, DeviceObject, I/O queues, I
 
 ### `fn kmdf_ctl_code(dev_type: i64, func_code: i64, method: i64, access: i64) -> i64`
 
+## Module `encoding`
+
+AIL Standard Library — std::encoding
+Hex and base64 (RFC 4648, padded, no line breaks) encode/decode.
+Decoding is strict: alphabet, length, and padding placement are
+validated and whitespace is rejected. The try_decode_* wrappers
+return a DecodeResult so invalid input is an explicit Err, never
+a silently-empty Ok; empty input decodes to Ok with empty value.
+Decoded bytes are exact, including NUL bytes (String.len() is
+authoritative; as_str() truncates at the first NUL).
+
+### `struct DecodeResult { is_ok: bool, value: String }`
+
+### `fn encode_hex(s: str) -> String`
+
+### `fn encode_base64(s: str) -> String`
+
+### `fn try_decode_hex(s: str) -> DecodeResult`
+
+### `fn try_decode_base64(s: str) -> DecodeResult`
+
 ## Module `env`
 
 AIL Standard Library — std::env (v4.4.0)
@@ -434,12 +455,24 @@ Runtime-backed process arguments, environment variables, and working directory.
 
 AIL Standard Library — std::fs (v4.4.0)
 Runtime-backed filesystem operations, file metadata, and text helpers.
+The plain operations return empty/false on error; the try_*
+operations return a Result struct whose error always carries the
+path and the OS error code (0 on success), so an empty file is
+distinguishable from a missing one and failures stay attributable.
 
 ### `struct FileMeta { size_bytes: i64, is_dir: bool, is_readonly: bool, mode_octal: i64 }`
 
 ### `struct PathInfo { depth: i64, has_ext: bool, is_absolute: bool }`
 
 ### `struct OpenOptions { read: bool, write: bool, create: bool, truncate: bool }`
+
+### `struct FsError { path: String, code: i64 }`
+
+### `struct FsReadResult { is_ok: bool, value: String, error: FsError }`
+
+### `struct FsUnitResult { is_ok: bool, error: FsError }`
+
+### `struct FsListResult { is_ok: bool, value: VecStr, error: FsError }`
 
 ### `fn read_to_string(path: str) -> String`
 
@@ -450,6 +483,14 @@ Runtime-backed filesystem operations, file metadata, and text helpers.
 ### `fn remove(path: str) -> bool`
 
 ### `fn list_dir(path: str) -> VecStr`
+
+### `fn try_read_to_string(path: str) -> FsReadResult`
+
+### `fn try_write_string(path: str, content: str) -> FsUnitResult`
+
+### `fn try_remove(path: str) -> FsUnitResult`
+
+### `fn try_list_dir(path: str) -> FsListResult`
 
 ### `fn file_line_count(path: str) -> i64`
 
@@ -726,12 +767,57 @@ Neural network layers, attention, normalization, and optimizer state.
 ## Module `process`
 
 AIL Standard Library — std::process (v4.4.0)
-Runtime-backed process exit and shell command execution.
-Safety note: `run` invokes the system shell — never pass untrusted input.
+Runtime-backed process exit and command execution.
+Safety note: `run` invokes the system shell — never pass untrusted
+input to it. Prefer `exec` / `exec_argv`: they start the program
+directly with a literal argv vector, no shell ever interprets the
+arguments, so spaces and metacharacters need no quoting.
 
 ### `fn exit(code: i64) -> void`
 
 ### `fn run(cmd: str) -> i64`
+
+### `fn exec(program: str, args: &VecStr) -> i64`
+
+Run `program` (PATH lookup) with `args` as literal argv entries.
+Returns the child exit code, 128+signal if killed by a signal
+(POSIX), or -1 if the program could not be started at all.
+
+### `fn exec_argv(argv: &VecStr) -> i64`
+
+Like `exec`, with argv[0] as the program and the rest as arguments.
+An empty argv returns -1.
+
+## Module `rand`
+
+AIL Standard Library — std::rand
+Deterministic seeded random numbers (SplitMix64). The state is a
+plain i64 the caller owns and threads explicitly with &mut, so the
+same seed always produces the same stream on every platform —
+reproducible tests, simulations, and procedural generation.
+NOT cryptographic: never use for secrets, tokens, or passwords.
+
+### `fn next_i64(state: &mut i64) -> i64`
+
+Next i64 in the stream (full signed range, bit-pattern uniform).
+
+### `fn below(state: &mut i64, n: i64) -> i64`
+
+Uniform integer in [0, n) with no modulo bias.
+n <= 0 returns -1 and leaves the state untouched.
+
+### `fn range_i64(state: &mut i64, lo: i64, hi: i64) -> i64`
+
+Uniform integer in [lo, hi). hi <= lo returns lo and leaves the
+state untouched.
+
+### `fn next_f64(state: &mut i64) -> f64`
+
+Uniform f64 in [0.0, 1.0).
+
+### `fn next_bool(state: &mut i64) -> bool`
+
+Uniform bool.
 
 ## Module `serde`
 

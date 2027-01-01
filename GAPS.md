@@ -873,3 +873,34 @@ This document separates what is **implemented & verified by execution**, **emitt
   no timeout (bounded by recursion caps only); output beyond the cap
   is discarded, not spooled to a file; the CLI `run`/`build` compile
   path is still unbounded (interactive use, Ctrl-C).
+
+## Additive stdlib: proc_exec, fs_try, rand, hex/base64 (2027-01-01)
+
+- **Resolved**: `proc_exec(program, &args)` execs directly with a
+  literal argv vector (POSIX `fork`/`execvp` with an exec-error pipe
+  so "could not start" is -1, distinct from exit 127; signal death
+  is 128+signo; Windows `CreateProcessA` with CommandLineToArgvW
+  quoting, no cmd.exe), so shell metacharacters in arguments are
+  never interpreted. `fs_try_read_to_string`/`fs_try_write_string`/
+  `fs_try_remove`/`fs_try_list_dir` + `fs_last_error()` (thread-local
+  0-or-OS-code, read immediately after) and `std::fs` `try_*` Result
+  structs carrying path + code distinguish empty from missing;
+  plain `fs_*` calls record the same outcome, and write now checks
+  `fclose`. `rand_next`/`rand_below`/`rand_range`/`rand_f64`/
+  `rand_bool` are deterministic SplitMix64 over explicit `&mut i64`
+  state (mask-rejection, no modulo bias; not cryptographic).
+  `hex_*`/`base64_*` encode/decode are strict (alphabet, length,
+  padding placement, no whitespace) with `std::encoding`
+  `try_decode_*` Result wrappers; decoded NUL bytes are exact in
+  `String.len()`. The declared-but-unlowered procedural `vec_str_*`
+  builtins now lower to runtime calls. Cases:
+  `tests-rs/cases/stdlib_additive/` (8).
+- **Remaining gaps**: `fs_last_error` is an errno-style channel —
+  any intervening `fs_*` call on the thread overwrites it (the
+  `std::fs` wrappers capture it immediately); Windows `proc_exec`/
+  `fs_try_list_dir` paths are implemented but only compile-checked
+  by CI, not case-tested there (cases run on Linux/macOS);
+  `string_*`/`map_i64_*` procedural builtins still lack codegen
+  arms (method forms work); base64 decode accepts non-canonical
+  trailing pad bits; no `proc_exec` stdin/stdout capture or timeout
+  yet — it inherits the parent's stdio.

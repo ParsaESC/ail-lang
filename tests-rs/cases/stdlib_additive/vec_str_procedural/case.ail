@@ -1,0 +1,22 @@
+fn main() -> i64 {
+    // Procedural vec_str_* builtins (declared in the arity table) must
+    // lower to runtime calls, not undeclared C functions. These are
+    // the argv-building primitives proc_exec users need.
+    let mut v = vec_str_new();
+    vec_str_push(&mut v, "alpha");
+    vec_str_push(&mut v, "beta");
+    assert_eq(vec_str_len(&v), 2);
+    assert(str_eq(vec_str_get(&v, 0), "alpha"), "vec_str_get 0");
+    vec_str_set(&mut v, 1, "BETA");
+    assert(str_eq(vec_str_get(&v, 1), "BETA"), "vec_str_set");
+    let c = vec_str_clone(&v);
+    assert_eq(vec_str_len(&c), 2);
+    assert(str_eq(vec_str_get(&c, 1), "BETA"), "vec_str_clone");
+    let popped = vec_str_pop(&mut v);
+    assert(str_eq(popped, "BETA"), "vec_str_pop");
+    assert_eq(vec_str_len(&v), 1);
+    vec_str_clear(&mut v);
+    assert_eq(vec_str_len(&v), 0);
+    println("vec_str_procedural_ok");
+    return 0;
+}

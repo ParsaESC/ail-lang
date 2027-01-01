@@ -24,7 +24,8 @@ is implemented and covered by tests; known gaps are stated as gaps.
   mechanism, not runtime isolation. Run untrusted AIL programs in a
   container/VM with resource limits (see root `SECURITY.md`).
 - **`proc_run` invokes a shell** (`/bin/sh -c` / `cmd.exe`). Never pass
-  unsanitized input to it.
+  unsanitized input to it; `proc_exec(program, &args)` execs directly
+  with a literal argv vector and no shell.
 - **MCP HTTP has no authentication** and binds `127.0.0.1` only, by
   design. Any local process can call it while it runs; do not expose it
   through a proxy or tunnel.

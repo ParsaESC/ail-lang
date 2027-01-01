@@ -1,0 +1,23 @@
+/// AIL Standard Library — std::encoding
+/// Hex and base64 (RFC 4648, padded, no line breaks) encode/decode.
+/// Decoding is strict: alphabet, length, and padding placement are
+/// validated and whitespace is rejected. The try_decode_* wrappers
+/// return a DecodeResult so invalid input is an explicit Err, never
+/// a silently-empty Ok; empty input decodes to Ok with empty value.
+/// Decoded bytes are exact, including NUL bytes (String.len() is
+/// authoritative; as_str() truncates at the first NUL).
+
+pub struct DecodeResult { is_ok: bool, value: String }
+
+pub fn encode_hex(s: str) -> String { return hex_encode(s); }
+pub fn encode_base64(s: str) -> String { return base64_encode(s); }
+
+pub fn try_decode_hex(s: str) -> DecodeResult {
+    if !hex_is_valid(s) { return DecodeResult { is_ok: false, value: string_from("") }; }
+    return DecodeResult { is_ok: true, value: hex_decode(s) };
+}
+
+pub fn try_decode_base64(s: str) -> DecodeResult {
+    if !base64_is_valid(s) { return DecodeResult { is_ok: false, value: string_from("") }; }
+    return DecodeResult { is_ok: true, value: base64_decode(s) };
+}

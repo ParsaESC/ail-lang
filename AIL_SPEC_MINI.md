@@ -26,7 +26,7 @@ Zero-GC RAII (C11).
 - IO/Math: print println assert assert_eq min max clamp abs sqrt exp log sin cos pow
 - Arith: checked ops trap overflow/bad shift; wrapping_add/sub/mul/shl/shr wrap
 - Vec<T>: `let mut v: Vec<Pt> = Vec::new();` push get->&T pop->Option<T> set len clone contains sort map/filter/fold; HashMap<K,V> K=str|i64: insert get->Option<&V> has del keys clone
-- Stdlib: fs_read_to_string fs_write_string env_args env_get proc_run
+- Stdlib: fs_read_to_string fs_try_*+fs_last_error env_args env_get proc_run(shell) proc_exec(argv,no shell) rand_*(SplitMix64,&mut state) hex_*/base64_*
 - JSON/Net: json_is_valid/get_str/get_i64 net_tcp_*
 - Str/AD: str_eq/len/find/slice/parse_i64 tensor_* ad_*
 
