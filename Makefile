@@ -12,6 +12,7 @@ test: build
 	sh tests-rs/check_registry.sh
 	sh tests-rs/check_wasi.sh
 	sh tests-rs/check_playground_wasi.sh
+	sh tests-rs/check_wasmtime.sh
 
 verify: build
 	./ailc-rs/target/ailc-rs verify examples/01_hello_world/main.ail

@@ -60,6 +60,10 @@ jobs:
         run: sh ailc-rs/build.sh
       - name: WASI differential suite (Node host, @fs preopen included)
         run: sh tests-rs/check_wasi.sh
+      - name: Cross-host suite (Node vs wasmtime vs browser shim)
+        run: |
+          pip install wasmtime
+          sh tests-rs/check_wasmtime.sh
       - name: wasmtime smoke (fs preopen roundtrip)
         run: |
           set -euo pipefail
