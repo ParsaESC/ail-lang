@@ -2858,11 +2858,73 @@ fn handle_range_formatting(
     start: (usize, usize),
     end: (usize, usize),
 ) -> String {
-    if start > end {
-        return "[]".to_string();
+    let n = text.split('\n').count();
+    let (first, last) = match normalize_format_range(n, start, end) {
+        Some(v) => v,
+        None => return "[]".to_string(),
+    };
+    if first == 0 && last >= n - 1 {
+        return handle_formatting(text);
     }
-    let lines: Vec<&str> = text.split('\n').collect();
-    let n = lines.len();
+    match range_format_edit(text, first, last) {
+        Some(edit) => format!("[{}]", edit),
+        None => "[]".to_string(),
+    }
+}
+
+/// Multi-range formatting (`textDocument/rangesFormatting`, LSP 3.18):
+/// each range gets exactly the single-range semantics above, with
+/// three set-level rules so the returned edits are always applicable
+/// together (LSP forbids overlapping edits):
+/// - Ranges are normalized to whole lines, sorted, and overlapping,
+///   duplicate, or adjacent ranges merge into one span (adjacent
+///   ranges are one contiguous selection).
+/// - Reversed ranges are dropped; already-formatted spans produce no
+///   edit. An empty `ranges` list is [] (no-op, not an error).
+/// - If the merged spans are a single span covering the whole
+///   document (same test as single-range), it delegates to
+///   `handle_formatting`. Edits are returned in ascending line order
+///   regardless of input order; CRLF preservation is per span.
+fn handle_ranges_formatting(
+    text: &str,
+    ranges: &[((usize, usize), (usize, usize))],
+) -> String {
+    let n = text.split('\n').count();
+    let mut spans: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter_map(|(s, e)| normalize_format_range(n, *s, *e))
+        .collect();
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (first, last) in spans {
+        match merged.last_mut() {
+            Some((_, prev_last)) if first <= *prev_last + 1 => {
+                *prev_last = (*prev_last).max(last);
+            }
+            _ => merged.push((first, last)),
+        }
+    }
+    if merged.len() == 1 && merged[0].0 == 0 && merged[0].1 >= n - 1 {
+        return handle_formatting(text);
+    }
+    let edits: Vec<String> = merged
+        .iter()
+        .filter_map(|(first, last)| range_format_edit(text, *first, *last))
+        .collect();
+    format!("[{}]", edits.join(","))
+}
+
+/// Normalize a requested range to whole lines `(first, last)`, or
+/// `None` for a reversed range. Out-of-bounds lines clamp; an end at
+/// column 0 excludes that line; an empty range is its single line.
+fn normalize_format_range(
+    n: usize,
+    start: (usize, usize),
+    end: (usize, usize),
+) -> Option<(usize, usize)> {
+    if start > end {
+        return None;
+    }
     let first = start.0.min(n - 1);
     let end_line = end.0.min(n - 1);
     let last = if end.1 == 0 && end_line > first {
@@ -2870,9 +2932,14 @@ fn handle_range_formatting(
     } else {
         end_line
     };
-    if first == 0 && last >= n - 1 {
-        return handle_formatting(text);
-    }
+    Some((first, last))
+}
+
+/// One whole-line formatting edit for lines `first..=last`, or `None`
+/// when already formatted. Caller handles whole-document delegation.
+fn range_format_edit(text: &str, first: usize, last: usize) -> Option<String> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let n = lines.len();
     let (formatted, map) = ailc_tools::format_source_mapped(text);
     let mut fmt_lines: Vec<&str> = formatted.split('\n').collect();
     fmt_lines.pop(); // final empty element after the trailing newline
@@ -2922,16 +2989,17 @@ fn handle_range_formatting(
         )
     };
     if new_text == orig_span {
-        return "[]".to_string();
+        return None;
     }
-    format!(
-        "[{{\"range\":{{\"start\":{{\"line\":{},\"character\":0}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":\"{}\"}}]",
+    Some(format!(
+        "{{\"range\":{{\"start\":{{\"line\":{},\"character\":0}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":\"{}\"}}",
         first,
         end_pos.0,
         end_pos.1,
         esc_json(&new_text)
-    )
+    ))
 }
+
 
 /// Document formatting via the canonical formatter (`ailc-rs fmt` engine):
 /// one full-document edit, or [] when already formatted.
@@ -2953,7 +3021,7 @@ fn handle_formatting(text: &str) -> String {
 
 // ── Main LSP Server Loop ────────────────────────────────────────────────
 
-const INITIALIZE_RESULT_JSON: &str = r#"{"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":true}},"definitionProvider":true,"hoverProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"documentSymbolProvider":true,"completionProvider":{"triggerCharacters":[".","@"]},"referencesProvider":true,"renameProvider":{"prepareProvider":true},"documentHighlightProvider":true,"foldingRangeProvider":true,"selectionRangeProvider":true,"inlayHintProvider":true,"codeLensProvider":{"resolveProvider":false},"workspaceSymbolProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","]},"documentFormattingProvider":true,"documentRangeFormattingProvider":true,"semanticTokensProvider":{"legend":{"tokenTypes":["keyword","function","variable","type","string","number","comment","parameter","property","enumMember"],"tokenModifiers":[]},"full":true}},"serverInfo":{"name":"ailc-rs","version":"2.0.1"}}"#;
+const INITIALIZE_RESULT_JSON: &str = r#"{"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":true}},"definitionProvider":true,"hoverProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"documentSymbolProvider":true,"completionProvider":{"triggerCharacters":[".","@"]},"referencesProvider":true,"renameProvider":{"prepareProvider":true},"documentHighlightProvider":true,"foldingRangeProvider":true,"selectionRangeProvider":true,"inlayHintProvider":true,"codeLensProvider":{"resolveProvider":false},"workspaceSymbolProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","]},"documentFormattingProvider":true,"documentRangeFormattingProvider":{"rangesSupport":true},"semanticTokensProvider":{"legend":{"tokenTypes":["keyword","function","variable","type","string","number","comment","parameter","property","enumMember"],"tokenModifiers":[]},"full":true}},"serverInfo":{"name":"ailc-rs","version":"2.0.1"}}"#;
 
 pub fn run_lsp_stdio() {
     let stdin = io::stdin();
@@ -3314,6 +3382,45 @@ pub fn run_lsp_stdio() {
                             .unwrap_or_else(|| "[]".to_string()),
                         _ => "[]".to_string(),
                     };
+                    let resp = jsonrpc_ok(&id_s, &result);
+                    let _ = write_lsp_message(&mut out, &resp);
+                }
+            }
+            "textDocument/rangesFormatting" => {
+                if let Some(id_s) = id_opt {
+                    let uri = params
+                        .and_then(|p| p.get("textDocument"))
+                        .and_then(|v| v.as_obj())
+                        .and_then(|td| td.get("uri"))
+                        .and_then(|v| v.as_str())
+                        .map(|u| u.to_string());
+                    // Malformed range entries are skipped, matching
+                    // this server's []-on-bad-input convention.
+                    let ranges: Vec<((usize, usize), (usize, usize))> = params
+                        .and_then(|p| p.get("ranges"))
+                        .and_then(|v| v.as_arr())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|r| {
+                                    let o = r.as_obj()?;
+                                    let pos = |key: &str| -> Option<(usize, usize)> {
+                                        let p = o.get(key)?.as_obj()?;
+                                        Some((
+                                            p.get("line")?.as_u64()? as usize,
+                                            p.get("character")?.as_u64()? as usize,
+                                        ))
+                                    };
+                                    Some((pos("start")?, pos("end")?))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let result = uri
+                        .and_then(|u| {
+                            docs.get(&u)
+                                .map(|text| handle_ranges_formatting(text, &ranges))
+                        })
+                        .unwrap_or_else(|| "[]".to_string());
                     let resp = jsonrpc_ok(&id_s, &result);
                     let _ = write_lsp_message(&mut out, &resp);
                 }

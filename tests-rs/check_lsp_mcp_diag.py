@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Frame-level regression tests: LSP UTF-16/workspace-symbol/signature-help/
-formatting (incl. CRLF range formatting)/codeLens/warnings, VS Code
+formatting (incl. CRLF + multi-range formatting)/codeLens/warnings, VS Code
 extension command registration, MCP ail_test/ail_fmt/ail_lint,
 diagnostics JSON v1.
 
@@ -105,6 +105,12 @@ def test_lsp(tmp):
     ok("lsp_cap_signature_help", bool(caps.get("signatureHelpProvider")), str(caps))
     ok("lsp_cap_formatting", bool(caps.get("documentFormattingProvider")), str(caps))
     ok("lsp_cap_range_formatting", bool(caps.get("documentRangeFormattingProvider")), str(caps))
+    # LSP 3.18: multi-range support is advertised as rangesSupport on
+    # the range-formatting provider options (not a bare boolean).
+    ok("lsp_cap_ranges_formatting",
+       isinstance(caps.get("documentRangeFormattingProvider"), dict)
+       and caps["documentRangeFormattingProvider"].get("rangesSupport") is True,
+       str(caps))
     ok("lsp_cap_inlay_hint", bool(caps.get("inlayHintProvider")), str(caps))
     ok("lsp_cap_code_lens",
        isinstance(caps.get("codeLensProvider"), dict)
@@ -455,6 +461,110 @@ def test_lsp(tmp):
        and apply_edits(crlf_eof, edits_crlf_eof)
        == 'fn main() {\r\n    println("😀سلام");\r\n',
        json.dumps(edits_crlf_eof))
+
+    # Multi-range formatting (LSP 3.18 textDocument/rangesFormatting):
+    # disjoint ranges format independently, untouched lines stay;
+    # overlapping/duplicate/adjacent ranges merge so returned edits
+    # never overlap; edits come back sorted by start line regardless
+    # of input order; empty/reversed/already-formatted entries are
+    # dropped, not errors; a set covering the whole document equals
+    # full formatting; CRLF is preserved per range.
+    multi_src = ("fn main() {\n"      # 0
+                 "println(1);\n"       # 1
+                 "    println(2);\n"   # 2 (already formatted)
+                 "println(3);\n"       # 3
+                 "println(4);\n"       # 4
+                 "}\n")                # 5
+    uri_m = root_uri + "/ranges_fmt.ail"
+    lsp.notify("textDocument/didOpen",
+               {"textDocument": {"uri": uri_m, "languageId": "ail", "version": 1,
+                                 "text": multi_src}})
+    lsp.next_diag(uri_m)
+
+    def ranges_fmt(uri, ranges):
+        rid[0] += 1
+        return lsp.request(rid[0], "textDocument/rangesFormatting", {
+            "textDocument": {"uri": uri},
+            "ranges": [{"start": {"line": sl, "character": sc},
+                        "end": {"line": el, "character": ec}}
+                       for (sl, sc, el, ec) in ranges],
+            "options": {"tabSize": 4, "insertSpaces": True}})
+
+    def no_overlap(edits):
+        spans = sorted((e["range"]["start"]["line"], e["range"]["start"]["character"],
+                        e["range"]["end"]["line"], e["range"]["end"]["character"])
+                       for e in edits)
+        return all(spans[i][2:] <= spans[i + 1][:2]
+                   for i in range(len(spans) - 1))
+
+    # Disjoint, given out of order: both format, line 2 untouched,
+    # edits sorted ascending.
+    r = ranges_fmt(uri_m, [(3, 0, 3, 11), (1, 0, 1, 11)])
+    edits_m = r.get("result") or []
+    ok("lsp_ranges_fmt_disjoint_sorted",
+       apply_edits(multi_src, edits_m)
+       == "fn main() {\n    println(1);\n    println(2);\n"
+          "    println(3);\nprintln(4);\n}\n"
+       and [e["range"]["start"]["line"] for e in edits_m] == [1, 3]
+       and no_overlap(edits_m),
+       f"edits={json.dumps(edits_m)} err={r.get('error')}")
+    # Overlapping + duplicate ranges merge into one edit.
+    r = ranges_fmt(uri_m, [(1, 0, 2, 0), (1, 3, 1, 11), (1, 0, 1, 11)])
+    edits_m = r.get("result") or []
+    ok("lsp_ranges_fmt_overlap_duplicate_merged",
+       len(edits_m) == 1 and no_overlap(edits_m)
+       and apply_edits(multi_src, edits_m)
+       == "fn main() {\n    println(1);\n    println(2);\n"
+          "println(3);\nprintln(4);\n}\n",
+       json.dumps(edits_m))
+    # Adjacent ranges are one contiguous selection: one merged edit.
+    r = ranges_fmt(uri_m, [(3, 0, 3, 11), (4, 0, 4, 11)])
+    edits_m = r.get("result") or []
+    ok("lsp_ranges_fmt_adjacent_merged",
+       len(edits_m) == 1
+       and apply_edits(multi_src, edits_m)
+       == "fn main() {\nprintln(1);\n    println(2);\n"
+          "    println(3);\n    println(4);\n}\n",
+       json.dumps(edits_m))
+    # Empty list, and a list of only reversed ranges: [] not error.
+    r = ranges_fmt(uri_m, [])
+    ok("lsp_ranges_fmt_empty_list",
+       r.get("result") == [] and "error" not in r, json.dumps(r))
+    r = ranges_fmt(uri_m, [(3, 0, 1, 0)])
+    ok("lsp_ranges_fmt_reversed_only_empty",
+       r.get("result") == [] and "error" not in r, json.dumps(r))
+    # Reversed + already-formatted entries drop out; the valid one
+    # still formats.
+    r = ranges_fmt(uri_m, [(3, 0, 1, 0), (2, 0, 2, 15), (4, 0, 4, 11)])
+    edits_m = r.get("result") or []
+    ok("lsp_ranges_fmt_bad_entries_dropped",
+       len(edits_m) == 1
+       and apply_edits(multi_src, edits_m)
+       == "fn main() {\nprintln(1);\n    println(2);\n"
+          "println(3);\n    println(4);\n}\n",
+       json.dumps(edits_m))
+    # Ranges whose union covers the whole document == full formatting.
+    rid[0] += 1
+    full_m = lsp.request(rid[0], "textDocument/formatting",
+                         {"textDocument": {"uri": uri_m},
+                          "options": {"tabSize": 4, "insertSpaces": True}})
+    r = ranges_fmt(uri_m, [(0, 0, 2, 0), (2, 0, 5, 1)])
+    ok("lsp_ranges_fmt_union_whole_doc_equals_full",
+       apply_edits(multi_src, r.get("result") or [])
+       == apply_edits(multi_src, full_m.get("result") or [])
+       == "fn main() {\n    println(1);\n    println(2);\n"
+          "    println(3);\n    println(4);\n}\n",
+       json.dumps(r.get("result")))
+    # CRLF document: every range keeps CRLF, no mixed endings.
+    r = ranges_fmt(uri_crlf, [(1, 0, 1, 11), (2, 0, 2, 11)])
+    got = apply_edits(crlf_src, r.get("result") or [])
+    ok("lsp_ranges_fmt_crlf_preserved",
+       got == "fn main() {\r\n    println(1);\r\n    println(2);\r\n}\r\n",
+       f"{got!r} edits={json.dumps(r.get('result'))}")
+    # Unknown document: [] not error (same as single-range).
+    r = ranges_fmt(root_uri + "/never_opened.ail", [(0, 0, 0, 1)])
+    ok("lsp_ranges_fmt_unknown_doc_empty",
+       r.get("result") == [] and "error" not in r, json.dumps(r))
 
     # Scope-aware references: shadowing, other functions, param vs local.
     refs_src = (
