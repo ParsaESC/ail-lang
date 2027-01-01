@@ -1,0 +1,71 @@
+use std::json;
+use std::serde;
+
+fn main() -> i64 {
+    // Object builder: escaping, all scalar kinds, raw nesting, and a
+    // roundtrip through the existing top-level accessors.
+    let mut b = object_builder_new();
+    assert_eq(object_builder_len(&b), 0);
+    object_builder_add_str(&mut b, "name", "a\"b\\c\nd");
+    object_builder_add_i64(&mut b, "count", 42);
+    object_builder_add_i64(&mut b, "neg", 0 - 9223372036854775807);
+    object_builder_add_f64(&mut b, "temp", 36.5);
+    object_builder_add_bool(&mut b, "active", true);
+    object_builder_add_bool(&mut b, "off", false);
+    object_builder_add_null(&mut b, "missing");
+    assert(object_builder_add_raw(&mut b, "nested", "{\"x\": [1, 2]}"), "raw nested ok");
+    assert(!object_builder_add_raw(&mut b, "bad", "{not json"), "raw invalid rejected");
+    assert(!object_builder_add_f64(&mut b, "inf", 1.0 / 0.0), "inf rejected, not emitted");
+    assert(!object_builder_add_f64(&mut b, "nan", 0.0 / 0.0), "nan rejected, not emitted");
+    assert_eq(object_builder_len(&b), 8);
+    let doc = object_builder_finish(&mut b);
+    // finish is idempotent; adding after finish is refused.
+    let doc2 = object_builder_finish(&mut b);
+    assert(str_eq(doc.as_str(), doc2.as_str()), "finish idempotent");
+    object_builder_add_i64(&mut b, "late", 1);
+    assert_eq(object_builder_len(&b), 8);
+
+    assert(is_valid(doc.as_str()), "built doc is valid json");
+    assert(str_eq(get_str(doc.as_str(), "name").as_str(), "a\"b\\c\nd"), "escaped roundtrip");
+    assert_eq(get_i64(doc.as_str(), "count"), 42);
+    assert_eq(get_i64(doc.as_str(), "neg"), 0 - 9223372036854775807);
+    assert(get_f64(doc.as_str(), "temp") > 36.4, "f64 roundtrip lo");
+    assert(get_f64(doc.as_str(), "temp") < 36.6, "f64 roundtrip hi");
+    assert(get_bool(doc.as_str(), "active"), "bool true roundtrip");
+    assert(!get_bool(doc.as_str(), "off"), "bool false roundtrip");
+    assert(has_key(doc.as_str(), "missing"), "null key present");
+    assert(has_key(doc.as_str(), "nested"), "nested key present");
+    assert(!has_key(doc.as_str(), "bad"), "rejected raw not present");
+    assert(!has_key(doc.as_str(), "inf"), "rejected inf not present");
+
+    // Empty object, quote(), count_objects().
+    let mut e = object_builder_new();
+    let empty = object_builder_finish(&mut e);
+    assert(str_eq(empty.as_str(), "{}"), "empty object");
+    let q = quote("say \"hi\"\n");
+    assert(str_eq(q.as_str(), "\"say \\\"hi\\\"\\n\""), "quote escapes and wraps");
+    assert_eq(count_objects("[{\"a\":1},{\"b\":2}]"), 2);
+    assert_eq(count_objects("{}"), 1);
+
+    // Array builder, nested into an object via raw.
+    let mut a = array_builder_new();
+    array_builder_push_i64(&mut a, 1);
+    array_builder_push_str(&mut a, "two");
+    array_builder_push_bool(&mut a, true);
+    array_builder_push_null(&mut a);
+    assert(!array_builder_push_f64(&mut a, 1.0 / 0.0), "array inf rejected");
+    assert_eq(array_builder_len(&a), 4);
+    let arr = array_builder_finish(&mut a);
+    assert(str_eq(arr.as_str(), "[1,\"two\",true,null]"), "array exact");
+    assert(is_valid(arr.as_str()), "array valid");
+    let mut wrap = object_builder_new();
+    assert(object_builder_add_raw(&mut wrap, "items", arr.as_str()), "array nests raw");
+    let wrapped = object_builder_finish(&mut wrap);
+    assert(is_valid(wrapped.as_str()), "wrapped valid");
+
+    // std::serde json_quote really quotes now (was identity stub).
+    assert(str_eq(json_quote("a\"b"), "\"a\\\"b\""), "serde json_quote");
+
+    println("json_builder_ok");
+    return 0;
+}

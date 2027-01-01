@@ -1,0 +1,5 @@
+# Additive stdlib slice: std::json object/array builders
+source=stdlib-additive
+mode=run
+expect=ok
+stdout_contains=json_builder_ok

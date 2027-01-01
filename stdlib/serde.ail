@@ -5,7 +5,13 @@ pub struct SerdeHeader { format_id: i64, schema_version: i64, payload_bytes: i64
 pub struct JsonToken { kind: i64, start_col: i64, length: i64 }
 pub struct SerdeError { code: i64, line: i64, col: i64 }
 
-pub fn json_quote(s: str) -> str { return s; }
+/// Escaped, double-quoted JSON string literal for `s` (was an identity
+/// stub before 2027-01-01; prefer std::json `quote` -> String for new
+/// code, this str form follows f-string lifetime rules).
+pub fn json_quote(s: str) -> str {
+    let esc = json_escape(s);
+    return f"\"{esc.as_str()}\"";
+}
 pub fn serde_header_new(fmt: i64, ver: i64, bytes: i64) -> SerdeHeader {
     return SerdeHeader { format_id: fmt, schema_version: ver, payload_bytes: bytes };
 }
