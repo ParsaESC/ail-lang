@@ -4,7 +4,7 @@
 //!   ailc-rs parse <file>                                           -> prints JSON summary
 //!   ailc-rs ast <file>                                             -> prints full AST JSON
 //!   ailc-rs hir [--json] [-I <dir>] <file>                         -> resolves imports + dumps HIR JSON & SHA-256 fingerprint
-//!   ailc-rs check [--compact-json] [-I <dir>] <file>               -> full HIR + typeck + borrow check
+//!   ailc-rs check [--compact-json|--diag-json] [-I <dir>] <file>               -> full HIR + typeck + borrow check
 //!   ailc-rs --compact-json [-I <dir>] <file>                       -> alias for `check --compact-json <file>`
 //!   ailc-rs fix [--all] [--json] [-I <dir>] <file>                 -> native idempotent auto-fix
 //!   ailc-rs emit-c <file> [-o out.c] [--release] [-I <dir>]        -> emit strict ISO C11
@@ -15,7 +15,7 @@
 //!   ailc-rs bench --check <file> [iters]                           -> time N frontend check iterations, median ms
 //!   ailc-rs test [file-or-dir] [--json] [--repro SEED] [-I <dir>]  -> run @test/@prop cases (per-test isolation)
 //!   ailc-rs fmt [file-or-dir|-] [--check] [--json]                 -> canonical formatter (in place; `-` = stdin->stdout)
-//!   ailc-rs lint [file-or-dir] [--json] [--deny-warnings]          -> W0001-W0004 static lint warnings
+//!   ailc-rs lint [file-or-dir] [--json|--diag-json] [--deny-warnings]          -> W0001-W0004 static lint warnings
 //!   ailc-rs map <file>                                             -> compact symbol map
 //!   ailc-rs mcp                                                    -> JSON-RPC 2.0 stdio MCP server
 //!   ailc-rs lsp                                                    -> LSP 3.17 stdio Language Server
@@ -86,6 +86,7 @@ struct CliOpts {
     json: bool,
     check_only: bool,
     deny_warnings: bool,
+    diag_json: bool,
     seed: Option<i64>,
     shared: bool,
     debug: bool,
@@ -108,6 +109,7 @@ fn parse_cli_args(args: &[String]) -> CliOpts {
     let mut json = false;
     let mut check_only = false;
     let mut deny_warnings = false;
+    let mut diag_json = false;
     let mut seed: Option<i64> = None;
     let mut shared = false;
     let mut debug = false;
@@ -139,6 +141,12 @@ fn parse_cli_args(args: &[String]) -> CliOpts {
         }
         if a == "--check" {
             check_only = true;
+            i += 1;
+            continue;
+        }
+        if a == "--diag-json" {
+            diag_json = true;
+            json = true;
             i += 1;
             continue;
         }
@@ -263,6 +271,7 @@ fn parse_cli_args(args: &[String]) -> CliOpts {
         json,
         check_only,
         deny_warnings,
+        diag_json,
         seed,
         shared,
         debug,
@@ -883,7 +892,14 @@ fn cmd_lint(opts: &CliOpts) -> i32 {
             }
         }
     }
-    if opts.json {
+    if opts.diag_json {
+        let items: Vec<(&str, &ailc_parser::Diag, Option<&str>)> =
+            all.iter().map(|(f, d)| (f.as_str(), d, None)).collect();
+        println!(
+            "{}",
+            ailc_tools::diagnostics_json_v1(&items, all.is_empty())
+        );
+    } else if opts.json {
         let items: Vec<String> = all
             .iter()
             .map(|(file, d)| {
@@ -2636,10 +2652,31 @@ fn main() {
             let t0 = Instant::now();
             match run_frontend_checks(Path::new(&path), &load_opts) {
                 Err(diags) => {
-                    println!("{}", format_diags_compact(&diags));
+                    if opts.diag_json {
+                        let src = fs::read_to_string(&path).ok();
+                        let items: Vec<(&str, &ailc_parser::Diag, Option<&str>)> = diags
+                            .iter()
+                            .map(|d| (path.as_str(), d, src.as_deref()))
+                            .collect();
+                        println!("{}", ailc_tools::diagnostics_json_v1(&items, false));
+                    } else {
+                        println!("{}", format_diags_compact(&diags));
+                    }
                     process::exit(1);
                 }
                 Ok(hir) => {
+                    if opts.diag_json {
+                        // Surface honesty warnings (W0602) in-band; ok stays
+                        // true because warnings are not errors.
+                        let warnings = ailc_parser::concurrency_warnings(&hir.merged);
+                        let src = fs::read_to_string(&path).ok();
+                        let items: Vec<(&str, &ailc_parser::Diag, Option<&str>)> = warnings
+                            .iter()
+                            .map(|d| (path.as_str(), d, src.as_deref()))
+                            .collect();
+                        println!("{}", ailc_tools::diagnostics_json_v1(&items, true));
+                        return;
+                    }
                     let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     println!(
                         "{{\"ok\":true,\"tok\":{},\"fn\":{},\"st\":{},\"mod\":{},\"fp\":\"{}\",\"ms\":{:.4}}}",
