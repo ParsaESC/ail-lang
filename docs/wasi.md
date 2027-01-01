@@ -24,9 +24,12 @@ dependency beyond `ailc-rs` is a clang with the wasm32 target
 and `memory` (a standard WASI command module) and runs under any
 preview1 host; verification here used Node 24's WASI host (`tools/wasi/run.mjs`:
 no preopen by default; `AIL_WASI_PREOPEN=<dir>` grants that dir as
-the sole preopen). `tools/wasi/run-wasmtime.sh` does the same under
-wasmtime and skips cleanly when wasmtime is absent; CI prep for a
-wasm32-wasi job (clang + Node suite + wasmtime smoke) is in
+the sole preopen), wasmtime 51.0.0 via its Python package
+(`tools/wasi/run_wasmtime.py`), and the playground shim headlessly —
+see Verification below. `tools/wasi/run-wasmtime.sh` does the same
+under wasmtime (CLI preferred, Python package fallback) and skips
+cleanly when neither is installed; the CI wasm32-wasi job (clang +
+Node suite + cross-host suite + wasmtime CLI smoke) is in
 `.github/workflows/ci.yml`.
 
 Pure-compute runtime sections (Vec/Map/String, deterministic rand,
@@ -113,11 +116,28 @@ growth), exit codes, panic path — @fs preopen roundtrip (write/read/exists/lis
 plus E0603 deny tests for net/proc_run/spawn/extern/tensor/libm/arena, `emit-c --target`
 validation, unknown-target rejection, and native-build regression.
 
-Unverified: wasmtime execution locally (not installed in the dev VM;
-CI job prepared, run-wasmtime.sh skips cleanly), size/perf vs native.
-Browser execution is covered for the prebuilt playground examples
-through the in-repo shim (below), not for arbitrary modules under a
-general browser WASI host. Symlink-escape defence is lexical + no
+Cross-host verification (`tests-rs/check_wasmtime.sh`, 2027-01-01):
+the same modules run under three preview1 hosts — Node 24 WASI,
+wasmtime 51.0.0 (Python package in a venv; `tools/wasi/run_wasmtime.py`,
+with `run-wasmtime.sh` preferring the wasmtime CLI when present and
+falling back to the package), and the playground shim headlessly
+(`tests-rs/wasi_shim_run.mjs`). All 45 checks agree byte-for-byte on
+stdout, stderr, exit code and final preopen contents: the three
+prebuilt examples (compute, @env args/env incl. missing var, @fs
+preopen + no-preopen), plus freshly built probes for main-return and
+`proc_exit` codes, checked-overflow panic (stderr + exit 1), sleep,
+and an @fs roundtrip whose `../`/absolute escapes are denied and
+whose no-preopen errors match across hosts (`fs_last_error` 76).
+The suite skips cleanly without a wasmtime package and also runs in
+the CI wasm32-wasi job.
+
+Still unverified: the wasmtime **CLI** binary itself locally (only
+the Python package's embedded wasmtime was run here; CI installs the
+CLI and runs the smoke + cross-host steps), execution in a **real
+browser** (the shim is verified headlessly under Node through the
+exact `runWasiModule` entry point the page uses, not in a browser
+engine), arbitrary modules under a general browser WASI host, and
+size/perf vs native. Symlink-escape defence is lexical + no
 final-component symlink-follow + host capability sandbox; a host
 that resolves intermediate symlinks outside the preopen would still
 be bound by its own sandbox, not by AIL.

@@ -88,5 +88,30 @@ ok('example_fs_preopen_state',
 run = await runWasiModule(load('fs_sandbox'), {});
 ok('example_fs_no_preopen_graceful',
    run.exitCode === 0 && /no_preopen_graceful=true/.test(run.stdout), run.stdout + run.stderr);
+ok('example_fs_no_preopen_files_null', run.files === null, JSON.stringify(run.files));
+
+// Exact stdout/stderr (cross-host suite compares these byte-for-byte
+// against Node WASI and wasmtime; pinned here for the shim alone).
+run = await runWasiModule(load('compute'), {});
+ok('example_compute_exact_stdout',
+   run.stdout === 'fib20=6765\nvec_sum=42\n' +
+     'json_builder={"lang":"ail","answer":42} valid=true\n' && run.stderr === '',
+   JSON.stringify(run));
+
+run = await runWasiModule(load('env_args'), { args: ['env_args.wasm', 'x'], env: {} });
+ok('example_env_missing_exact',
+   run.exitCode === 0 &&
+   run.stdout === 'argc=2\narg1=x\nAIL_DEMO=\nhas_demo=false\n', run.stdout);
+
+// Capability denial in the shim itself: a seed path escaping the
+// preopen is dropped, never materialised inside it.
+run = await runWasiModule(load('fs_sandbox'), {
+  preopen: { '../secret.txt': 'top secret', '/etc/passwd': 'x', 'note.txt': 'seeded by host\n' },
+});
+ok('example_fs_seed_escape_dropped',
+   run.exitCode === 0 && !run.stdout.includes('top secret') &&
+   run.files && !('../secret.txt' in run.files) && !('secret.txt' in run.files) &&
+   run.files['note.txt'] === 'seeded by host\n',
+   JSON.stringify(run));
 
 process.exit(fail);
