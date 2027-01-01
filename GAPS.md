@@ -1035,3 +1035,22 @@ This document separates what is **implemented & verified by execution**, **emitt
   `let s = f"{x}"; s.as_str()` silently yields `0`/empty instead of
   a diagnostic (f-string type is `str`, `.as_str()` on it is not
   rejected) — compiler fix not in this slice.
+
+- **F-string hardening + collections depth (slice/ail-fstring-collections)**:
+  adversarial probing found and fixed: `\{x\}` interpolating instead
+  of literal braces (lexer unescaped `\{` into the template buffer),
+  unclosed `{` and stray `}` silently accepted, nested f-strings
+  rejected as "undefined variable f" by typeck's raw-text ident scan,
+  struct/enum/Vec interpolation emitting uncompilable C instead of a
+  diagnostic, `char` interpolating as its code point, `"}"` inside an
+  interpolation string breaking codegen's quote-unaware scan, and the
+  previously noted `f"{x}".as_str()` silent-0 (now identity; that
+  remaining-gap note above is resolved). Typeck/borrow/tools now share
+  `ailc_parser::fstring_interpolation_exprs`. Format specs
+  (`{x:.2f}`) remain unsupported and are E0002. `std::collections`
+  gained search/sort/binary-search/dedup/insert/remove_at/clone/join,
+  MapI64 counter/merge helpers, full BitSet64 ops, and I64Stack/
+  I64Queue; procedural `map_i64_*`/`vec_i64_clear`/`vec_i64_clone`
+  free functions had no codegen arms (uncompilable C) and now lower.
+  Cases: `tests-rs/cases/fstring_hardening/` (12),
+  `stdlib_additive/collections_depth`.

@@ -20,6 +20,19 @@ historical record from the Python-compiler era and are kept verbatim.
   construction, validate raw fragments, and reject inf/nan.
   `std::serde` `json_quote` was an identity stub and now really
   escapes and quotes (behaviour fix; signature unchanged).
+- F-string hardening: `\{`/`\}` are literal braces (were
+  interpolations), unclosed `{`/stray `}` are E0002 (were silently
+  accepted), nested f-strings type-check (were "undefined variable
+  f"), interpolating a struct/enum/Vec/Map/Tensor is E0201 at check
+  time (was uncompilable C), `char` interpolates as a character
+  (was its code point), `"}"` inside an interpolation string works,
+  and `.as_str()` on an f-string/`str` is identity (was silent 0).
+- Stdlib: `std::collections` depth — VecI64/VecF64/VecStr search,
+  stable merge sort, binary search, dedup, insert/remove_at, clone,
+  join; MapI64 get_or/increment/merge/add_counts; full BitSet64
+  ops; I64Stack/I64Queue. Procedural `map_i64_*`, `vec_i64_clear`
+  and `vec_i64_clone` free functions now lower correctly (missing
+  codegen arms emitted uncompilable C).
 
 ## [2.0.1] — 2026-12-31 — Docs Honesty Fix
 - Corrected stale v1 figures above the v2 benchmark table in README,

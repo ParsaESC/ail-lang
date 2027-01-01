@@ -147,6 +147,10 @@ Vectors, ring buffers, hash buckets, bitsets, priority items, and spans.
 
 ### `struct SliceView { start: i64, len: i64 }`
 
+### `struct I64Stack { items: VecI64 }`
+
+### `struct I64Queue { items: VecI64, head: i64 }`
+
 ### `fn sum_vec_i64(v: &VecI64) -> i64`
 
 ### `fn mean_vec_f64(v: &VecF64) -> f64`
@@ -188,6 +192,118 @@ Vectors, ring buffers, hash buckets, bitsets, priority items, and spans.
 ### `fn slice_view_new(start: i64, len: i64) -> SliceView`
 
 ### `fn slice_view_end(s: &SliceView) -> i64`
+
+### `fn index_of_vec_i64(v: &VecI64, target: i64) -> i64`
+
+### `fn last_index_of_vec_i64(v: &VecI64, target: i64) -> i64`
+
+### `fn is_sorted_vec_i64(v: &VecI64) -> bool`
+
+### `fn sort_vec_i64(v: &mut VecI64) -> void`
+
+### `fn binary_search_vec_i64(v: &VecI64, target: i64) -> i64`
+
+### `fn dedup_sorted_vec_i64(v: &mut VecI64) -> i64`
+
+### `fn reverse_vec_i64(v: &mut VecI64) -> void`
+
+### `fn first_vec_i64(v: &VecI64) -> Option<i64>`
+
+### `fn last_vec_i64(v: &VecI64) -> Option<i64>`
+
+### `fn insert_vec_i64(v: &mut VecI64, idx: i64, x: i64) -> bool`
+
+### `fn remove_at_vec_i64(v: &mut VecI64, idx: i64) -> Option<i64>`
+
+### `fn clone_vec_i64(v: &VecI64) -> VecI64`
+
+### `fn extend_vec_i64(dst: &mut VecI64, src: &VecI64) -> void`
+
+### `fn equals_vec_i64(a: &VecI64, b: &VecI64) -> bool`
+
+### `fn sum_vec_f64(v: &VecF64) -> f64`
+
+### `fn min_vec_f64(v: &VecF64) -> f64`
+
+### `fn max_vec_f64(v: &VecF64) -> f64`
+
+### `fn contains_vec_f64(v: &VecF64, target: f64) -> bool`
+
+### `fn index_of_vec_f64(v: &VecF64, target: f64) -> i64`
+
+### `fn f64_less_or_nan_last(a: f64, b: f64) -> bool`
+
+### `fn sort_vec_f64(v: &mut VecF64) -> void`
+
+### `fn reverse_vec_f64(v: &mut VecF64) -> void`
+
+### `fn contains_vec_str(v: &VecStr, target: str) -> bool`
+
+### `fn index_of_vec_str(v: &VecStr, target: str) -> i64`
+
+### `fn join_vec_str(v: &VecStr, sep: str) -> String`
+
+### `fn str_less(a: str, b: str) -> bool`
+
+### `fn sort_vec_str(v: &mut VecStr) -> void`
+
+### `fn reverse_vec_str(v: &mut VecStr) -> void`
+
+### `fn get_or_map_i64(m: &MapI64, key: str, default_value: i64) -> i64`
+
+### `fn increment_map_i64(m: &mut MapI64, key: str, by: i64) -> i64`
+
+### `fn merge_map_i64(dst: &mut MapI64, src: &MapI64) -> void`
+
+### `fn add_counts_map_i64(dst: &mut MapI64, src: &MapI64) -> void`
+
+### `fn values_sum_map_i64(m: &MapI64) -> i64`
+
+### `fn contains_value_map_i64(m: &MapI64, target: i64) -> bool`
+
+### `fn bitset_insert(b: &mut BitSet64, idx: i64) -> bool`
+
+### `fn bitset_remove(b: &mut BitSet64, idx: i64) -> bool`
+
+### `fn bitset_contains(b: &BitSet64, idx: i64) -> bool`
+
+### `fn bitset_count(b: &BitSet64) -> i64`
+
+### `fn bitset_union(a: &BitSet64, b: &BitSet64) -> BitSet64`
+
+### `fn bitset_intersect(a: &BitSet64, b: &BitSet64) -> BitSet64`
+
+### `fn bitset_difference(a: &BitSet64, b: &BitSet64) -> BitSet64`
+
+### `fn bitset_is_subset(a: &BitSet64, b: &BitSet64) -> bool`
+
+### `fn stack_i64_new() -> I64Stack`
+
+### `fn stack_i64_push(s: &mut I64Stack, x: i64) -> void`
+
+### `fn stack_i64_pop(s: &mut I64Stack) -> Option<i64>`
+
+### `fn stack_i64_peek(s: &I64Stack) -> Option<i64>`
+
+### `fn stack_i64_len(s: &I64Stack) -> i64`
+
+### `fn stack_i64_is_empty(s: &I64Stack) -> bool`
+
+### `fn stack_i64_clear(s: &mut I64Stack) -> void`
+
+### `fn queue_i64_new() -> I64Queue`
+
+### `fn queue_i64_push(q: &mut I64Queue, x: i64) -> void`
+
+### `fn queue_i64_pop(q: &mut I64Queue) -> Option<i64>`
+
+### `fn queue_i64_peek(q: &I64Queue) -> Option<i64>`
+
+### `fn queue_i64_len(q: &I64Queue) -> i64`
+
+### `fn queue_i64_is_empty(q: &I64Queue) -> bool`
+
+### `fn queue_i64_clear(q: &mut I64Queue) -> void`
 
 ## Module `com`
 

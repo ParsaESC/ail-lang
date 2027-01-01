@@ -200,7 +200,7 @@ fn infer_expr_type_name(e: &Expr, scopes: &[HashMap<String, VarInfo>], fn_rets: 
         Expr::Path(segs) if segs.len() == 2 => segs[0].clone(),
         Expr::Call { callee, .. } => match callee.as_ref() {
             Expr::Ident(fname) => match fname.as_str() {
-                "vec_i64_new" | "vec_map" | "vec_filter" => "VecI64".to_string(),
+                "vec_i64_new" | "vec_i64_clone" | "vec_map" | "vec_filter" => "VecI64".to_string(),
                 "vec_f64_new" => "VecF64".to_string(),
                 "vec_str_new" | "vec_str_clone" | "map_i64_keys" | "fs_list_dir" | "fs_try_list_dir" | "env_args" => "VecStr".to_string(),
                 "map_i64_new" | "map_i64_clone" => "MapI64".to_string(),

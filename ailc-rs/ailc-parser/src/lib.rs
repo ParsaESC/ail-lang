@@ -2448,7 +2448,7 @@ fn builtin_arities() -> HashMap<String, Arity> {
         ("vec_f64_clear", 1), ("vec_f64_free", 1), ("vec_f64_get", 2),
         ("vec_f64_len", 1), ("vec_f64_new", 0), ("vec_f64_push", 2), ("vec_f64_set", 3),
         ("vec_filter", 2), ("vec_fold", 3),
-        ("vec_i64_clear", 1), ("vec_i64_free", 1), ("vec_i64_get", 2),
+        ("vec_i64_clear", 1), ("vec_i64_clone", 1), ("vec_i64_free", 1), ("vec_i64_get", 2),
         ("vec_i64_len", 1), ("vec_i64_new", 0), ("vec_i64_pop", 1),
         ("vec_i64_push", 2), ("vec_i64_set", 3),
         ("vec_map", 2), ("vec_max", 1), ("vec_min", 1), ("vec_sum", 1),

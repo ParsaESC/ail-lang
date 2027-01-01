@@ -80,3 +80,488 @@ pub fn priority_item_new(prio: i64, id: i64) -> PriorityItem { return PriorityIt
 pub fn priority_higher(a: &PriorityItem, b: &PriorityItem) -> bool { return a.priority > b.priority; }
 pub fn slice_view_new(start: i64, len: i64) -> SliceView { return SliceView { start: start, len: len }; }
 pub fn slice_view_end(s: &SliceView) -> i64 { return s.start + s.len; }
+
+// ── VecI64 depth ──────────────────────────────────────────────────────
+// Search returns the first/last matching index, or -1 when absent.
+// sort_vec_i64 is a bottom-up merge sort: O(n log n), stable, one
+// auxiliary buffer. dedup_sorted_vec_i64 requires sorted input and
+// returns how many duplicates were removed.
+
+pub fn index_of_vec_i64(v: &VecI64, target: i64) -> i64 {
+    let n = vec_i64_len(v);
+    let mut i = 0;
+    while i < n {
+        if vec_i64_get(v, i) == target { return i; }
+        i += 1;
+    }
+    return 0 - 1;
+}
+pub fn last_index_of_vec_i64(v: &VecI64, target: i64) -> i64 {
+    let mut i = vec_i64_len(v) - 1;
+    while i >= 0 {
+        if vec_i64_get(v, i) == target { return i; }
+        i -= 1;
+    }
+    return 0 - 1;
+}
+pub fn is_sorted_vec_i64(v: &VecI64) -> bool {
+    let n = vec_i64_len(v);
+    let mut i = 1;
+    while i < n {
+        if vec_i64_get(v, i) < vec_i64_get(v, i - 1) { return false; }
+        i += 1;
+    }
+    return true;
+}
+pub fn sort_vec_i64(v: &mut VecI64) {
+    let n = vec_i64_len(v);
+    if n < 2 { return; }
+    let mut aux = vec_i64_new();
+    for i in 0..n { vec_i64_push(&mut aux, 0); }
+    let mut width = 1;
+    while width < n {
+        let mut lo = 0;
+        while lo < n {
+            let mut mid = lo + width;
+            if mid > n { mid = n; }
+            let mut hi = lo + 2 * width;
+            if hi > n { hi = n; }
+            let mut a = lo;
+            let mut b = mid;
+            let mut k = lo;
+            while k < hi {
+                if a < mid && (b >= hi || vec_i64_get(v, a) <= vec_i64_get(v, b)) {
+                    vec_i64_set(&mut aux, k, vec_i64_get(v, a));
+                    a += 1;
+                } else {
+                    vec_i64_set(&mut aux, k, vec_i64_get(v, b));
+                    b += 1;
+                }
+                k += 1;
+            }
+            let mut t = lo;
+            while t < hi {
+                vec_i64_set(v, t, vec_i64_get(&aux, t));
+                t += 1;
+            }
+            lo += 2 * width;
+        }
+        width *= 2;
+    }
+}
+pub fn binary_search_vec_i64(v: &VecI64, target: i64) -> i64 {
+    // Precondition: v is sorted ascending. Returns an index of target
+    // (any one, if duplicated) or -1 when absent.
+    let mut lo = 0;
+    let mut hi = vec_i64_len(v) - 1;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let cur = vec_i64_get(v, mid);
+        if cur == target { return mid; }
+        if cur < target { lo = mid + 1; } else { hi = mid - 1; }
+    }
+    return 0 - 1;
+}
+pub fn dedup_sorted_vec_i64(v: &mut VecI64) -> i64 {
+    let n = vec_i64_len(v);
+    if n < 2 { return 0; }
+    let mut write = 1;
+    let mut read = 1;
+    while read < n {
+        if vec_i64_get(v, read) != vec_i64_get(v, write - 1) {
+            vec_i64_set(v, write, vec_i64_get(v, read));
+            write += 1;
+        }
+        read += 1;
+    }
+    let removed = n - write;
+    let mut t = 0;
+    while t < removed {
+        vec_i64_pop(v);
+        t += 1;
+    }
+    return removed;
+}
+pub fn reverse_vec_i64(v: &mut VecI64) {
+    let n = vec_i64_len(v);
+    let mut i = 0;
+    while i < n / 2 {
+        let tmp = vec_i64_get(v, i);
+        vec_i64_set(v, i, vec_i64_get(v, n - 1 - i));
+        vec_i64_set(v, n - 1 - i, tmp);
+        i += 1;
+    }
+}
+pub fn first_vec_i64(v: &VecI64) -> Option<i64> {
+    if vec_i64_len(v) == 0 { return None; }
+    return Some(vec_i64_get(v, 0));
+}
+pub fn last_vec_i64(v: &VecI64) -> Option<i64> {
+    let n = vec_i64_len(v);
+    if n == 0 { return None; }
+    return Some(vec_i64_get(v, n - 1));
+}
+pub fn insert_vec_i64(v: &mut VecI64, idx: i64, x: i64) -> bool {
+    let n = vec_i64_len(v);
+    if idx < 0 || idx > n { return false; }
+    vec_i64_push(v, x);
+    let mut i = n;
+    while i > idx {
+        vec_i64_set(v, i, vec_i64_get(v, i - 1));
+        i -= 1;
+    }
+    vec_i64_set(v, idx, x);
+    return true;
+}
+pub fn remove_at_vec_i64(v: &mut VecI64, idx: i64) -> Option<i64> {
+    let n = vec_i64_len(v);
+    if idx < 0 || idx >= n { return None; }
+    let removed = vec_i64_get(v, idx);
+    let mut i = idx;
+    while i < n - 1 {
+        vec_i64_set(v, i, vec_i64_get(v, i + 1));
+        i += 1;
+    }
+    vec_i64_pop(v);
+    return Some(removed);
+}
+pub fn clone_vec_i64(v: &VecI64) -> VecI64 {
+    let mut out = vec_i64_new();
+    for x in v { vec_i64_push(&mut out, x); }
+    return out;
+}
+pub fn extend_vec_i64(dst: &mut VecI64, src: &VecI64) {
+    for x in src { vec_i64_push(dst, x); }
+}
+pub fn equals_vec_i64(a: &VecI64, b: &VecI64) -> bool {
+    let n = vec_i64_len(a);
+    if n != vec_i64_len(b) { return false; }
+    let mut i = 0;
+    while i < n {
+        if vec_i64_get(a, i) != vec_i64_get(b, i) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+// ── VecF64 depth ──────────────────────────────────────────────────────
+// min/max of an empty vec return 0.0 (same convention as min_vec_i64).
+// sort_vec_f64 is a stable merge sort; NaN values sink to the end.
+
+pub fn sum_vec_f64(v: &VecF64) -> f64 {
+    let mut total = 0.0;
+    for x in v { total += x; }
+    return total;
+}
+pub fn min_vec_f64(v: &VecF64) -> f64 {
+    let n = vec_f64_len(v);
+    if n == 0 { return 0.0; }
+    let mut best = vec_f64_get(v, 0);
+    for cur in v.skip(1) {
+        if cur < best { best = cur; }
+    }
+    return best;
+}
+pub fn max_vec_f64(v: &VecF64) -> f64 {
+    let n = vec_f64_len(v);
+    if n == 0 { return 0.0; }
+    let mut best = vec_f64_get(v, 0);
+    for cur in v.skip(1) {
+        if cur > best { best = cur; }
+    }
+    return best;
+}
+pub fn contains_vec_f64(v: &VecF64, target: f64) -> bool {
+    for x in v { if x == target { return true; } }
+    return false;
+}
+pub fn index_of_vec_f64(v: &VecF64, target: f64) -> i64 {
+    let n = vec_f64_len(v);
+    let mut i = 0;
+    while i < n {
+        if vec_f64_get(v, i) == target { return i; }
+        i += 1;
+    }
+    return 0 - 1;
+}
+fn f64_less_or_nan_last(a: f64, b: f64) -> bool {
+    // a sorts before b; NaN sorts after every non-NaN.
+    if a != a { return false; }
+    if b != b { return true; }
+    return a <= b;
+}
+pub fn sort_vec_f64(v: &mut VecF64) {
+    let n = vec_f64_len(v);
+    if n < 2 { return; }
+    let mut aux = vec_f64_new();
+    for i in 0..n { vec_f64_push(&mut aux, 0.0); }
+    let mut width = 1;
+    while width < n {
+        let mut lo = 0;
+        while lo < n {
+            let mut mid = lo + width;
+            if mid > n { mid = n; }
+            let mut hi = lo + 2 * width;
+            if hi > n { hi = n; }
+            let mut a = lo;
+            let mut b = mid;
+            let mut k = lo;
+            while k < hi {
+                if a < mid && (b >= hi || f64_less_or_nan_last(vec_f64_get(v, a), vec_f64_get(v, b))) {
+                    vec_f64_set(&mut aux, k, vec_f64_get(v, a));
+                    a += 1;
+                } else {
+                    vec_f64_set(&mut aux, k, vec_f64_get(v, b));
+                    b += 1;
+                }
+                k += 1;
+            }
+            let mut t = lo;
+            while t < hi {
+                vec_f64_set(v, t, vec_f64_get(&aux, t));
+                t += 1;
+            }
+            lo += 2 * width;
+        }
+        width *= 2;
+    }
+}
+pub fn reverse_vec_f64(v: &mut VecF64) {
+    let n = vec_f64_len(v);
+    let mut i = 0;
+    while i < n / 2 {
+        let tmp = vec_f64_get(v, i);
+        vec_f64_set(v, i, vec_f64_get(v, n - 1 - i));
+        vec_f64_set(v, n - 1 - i, tmp);
+        i += 1;
+    }
+}
+
+// ── VecStr depth ──────────────────────────────────────────────────────
+// sort_vec_str orders lexicographically by unsigned byte (UTF-8 byte
+// order, which matches code-point order).
+
+pub fn contains_vec_str(v: &VecStr, target: str) -> bool {
+    let n = vec_str_len(v);
+    let mut i = 0;
+    while i < n {
+        if str_eq(vec_str_get(v, i), target) { return true; }
+        i += 1;
+    }
+    return false;
+}
+pub fn index_of_vec_str(v: &VecStr, target: str) -> i64 {
+    let n = vec_str_len(v);
+    let mut i = 0;
+    while i < n {
+        if str_eq(vec_str_get(v, i), target) { return i; }
+        i += 1;
+    }
+    return 0 - 1;
+}
+pub fn join_vec_str(v: &VecStr, sep: str) -> String {
+    let mut out = string_from("");
+    let n = vec_str_len(v);
+    let mut i = 0;
+    while i < n {
+        if i > 0 { out.push_str(sep); }
+        out.push_str(vec_str_get(v, i));
+        i += 1;
+    }
+    return out;
+}
+fn str_less(a: str, b: str) -> bool {
+    let la = str_len(a);
+    let lb = str_len(b);
+    let mut n = la;
+    if lb < n { n = lb; }
+    let mut i = 0;
+    while i < n {
+        let ca = str_byte_at(a, i);
+        let cb = str_byte_at(b, i);
+        if ca != cb { return ca < cb; }
+        i += 1;
+    }
+    return la < lb;
+}
+pub fn sort_vec_str(v: &mut VecStr) {
+    // Insertion sort: VecStr has no cheap auxiliary copy of owned
+    // strings, and string vecs are typically short. O(n^2) compares.
+    let n = vec_str_len(v);
+    let mut i = 1;
+    while i < n {
+        let mut j = i;
+        while j > 0 && str_less(vec_str_get(v, j), vec_str_get(v, j - 1)) {
+            let tmp = string_from(vec_str_get(v, j));
+            vec_str_set(v, j, vec_str_get(v, j - 1));
+            vec_str_set(v, j - 1, tmp.as_str());
+            j -= 1;
+        }
+        i += 1;
+    }
+}
+pub fn reverse_vec_str(v: &mut VecStr) {
+    let n = vec_str_len(v);
+    let mut i = 0;
+    while i < n / 2 {
+        let tmp = string_from(vec_str_get(v, i));
+        vec_str_set(v, i, vec_str_get(v, n - 1 - i));
+        vec_str_set(v, n - 1 - i, tmp.as_str());
+        i += 1;
+    }
+}
+
+// ── MapI64 depth ──────────────────────────────────────────────────────
+
+pub fn get_or_map_i64(m: &MapI64, key: str, default_value: i64) -> i64 {
+    if m.has(key) { return m.get(key); }
+    return default_value;
+}
+pub fn increment_map_i64(m: &mut MapI64, key: str, by: i64) -> i64 {
+    let next = get_or_map_i64(m, key, 0) + by;
+    m.set(key, next);
+    return next;
+}
+pub fn merge_map_i64(dst: &mut MapI64, src: &MapI64) {
+    // Entries from src overwrite dst on key collision.
+    let keys = src.keys();
+    let n = vec_str_len(&keys);
+    let mut i = 0;
+    while i < n {
+        let k = vec_str_get(&keys, i);
+        dst.set(k, src.get(k));
+        i += 1;
+    }
+}
+pub fn add_counts_map_i64(dst: &mut MapI64, src: &MapI64) {
+    // Like merge, but colliding values are summed (counter merge).
+    let keys = src.keys();
+    let n = vec_str_len(&keys);
+    let mut i = 0;
+    while i < n {
+        let k = vec_str_get(&keys, i);
+        increment_map_i64(dst, k, src.get(k));
+        i += 1;
+    }
+}
+pub fn values_sum_map_i64(m: &MapI64) -> i64 {
+    let keys = m.keys();
+    let n = vec_str_len(&keys);
+    let mut total = 0;
+    let mut i = 0;
+    while i < n {
+        total += m.get(vec_str_get(&keys, i));
+        i += 1;
+    }
+    return total;
+}
+pub fn contains_value_map_i64(m: &MapI64, target: i64) -> bool {
+    let keys = m.keys();
+    let n = vec_str_len(&keys);
+    let mut i = 0;
+    while i < n {
+        if m.get(vec_str_get(&keys, i)) == target { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+// ── BitSet64 depth ────────────────────────────────────────────────────
+// Indices are 0..63. Out-of-range insert/remove return false and
+// change nothing; contains returns false.
+
+pub fn bitset_insert(b: &mut BitSet64, idx: i64) -> bool {
+    if idx < 0 || idx > 63 { return false; }
+    b.bits = b.bits | wrapping_shl(1, idx);
+    return true;
+}
+pub fn bitset_remove(b: &mut BitSet64, idx: i64) -> bool {
+    if idx < 0 || idx > 63 { return false; }
+    b.bits = b.bits & (0 - 1 - wrapping_shl(1, idx));
+    return true;
+}
+pub fn bitset_contains(b: &BitSet64, idx: i64) -> bool {
+    if idx < 0 || idx > 63 { return false; }
+    return (b.bits & wrapping_shl(1, idx)) != 0;
+}
+pub fn bitset_count(b: &BitSet64) -> i64 {
+    let mut c = 0;
+    let mut i = 0;
+    while i < 64 {
+        if (b.bits & wrapping_shl(1, i)) != 0 { c += 1; }
+        i += 1;
+    }
+    return c;
+}
+pub fn bitset_union(a: &BitSet64, b: &BitSet64) -> BitSet64 {
+    return BitSet64 { bits: a.bits | b.bits };
+}
+pub fn bitset_intersect(a: &BitSet64, b: &BitSet64) -> BitSet64 {
+    return BitSet64 { bits: a.bits & b.bits };
+}
+pub fn bitset_difference(a: &BitSet64, b: &BitSet64) -> BitSet64 {
+    return BitSet64 { bits: a.bits & (0 - 1 - b.bits) };
+}
+pub fn bitset_is_subset(a: &BitSet64, b: &BitSet64) -> bool {
+    return (a.bits & (0 - 1 - b.bits)) == 0;
+}
+
+// ── Stack / Queue (i64) ───────────────────────────────────────────────
+// LIFO stack and FIFO queue over VecI64 storage. pop/peek return
+// None on empty instead of trapping. The queue keeps a head index
+// and compacts when the consumed prefix dominates, so pop is
+// amortized O(1).
+
+pub struct I64Stack { items: VecI64 }
+pub struct I64Queue { items: VecI64, head: i64 }
+
+pub fn stack_i64_new() -> I64Stack { return I64Stack { items: vec_i64_new() }; }
+pub fn stack_i64_push(s: &mut I64Stack, x: i64) { vec_i64_push(&mut s.items, x); }
+pub fn stack_i64_pop(s: &mut I64Stack) -> Option<i64> {
+    if vec_i64_len(&s.items) == 0 { return None; }
+    return Some(vec_i64_pop(&mut s.items));
+}
+pub fn stack_i64_peek(s: &I64Stack) -> Option<i64> {
+    return last_vec_i64(&s.items);
+}
+pub fn stack_i64_len(s: &I64Stack) -> i64 { return vec_i64_len(&s.items); }
+pub fn stack_i64_is_empty(s: &I64Stack) -> bool { return vec_i64_len(&s.items) == 0; }
+pub fn stack_i64_clear(s: &mut I64Stack) { vec_i64_clear(&mut s.items); }
+
+pub fn queue_i64_new() -> I64Queue { return I64Queue { items: vec_i64_new(), head: 0 }; }
+pub fn queue_i64_push(q: &mut I64Queue, x: i64) { vec_i64_push(&mut q.items, x); }
+pub fn queue_i64_pop(q: &mut I64Queue) -> Option<i64> {
+    if q.head >= vec_i64_len(&q.items) { return None; }
+    let x = vec_i64_get(&q.items, q.head);
+    q.head += 1;
+    if q.head == vec_i64_len(&q.items) {
+        vec_i64_clear(&mut q.items);
+        q.head = 0;
+    } else if q.head >= 64 && q.head * 2 >= vec_i64_len(&q.items) {
+        let n = vec_i64_len(&q.items);
+        let mut i = q.head;
+        let mut w = 0;
+        while i < n {
+            vec_i64_set(&mut q.items, w, vec_i64_get(&q.items, i));
+            i += 1;
+            w += 1;
+        }
+        let mut t = n - w;
+        while t > 0 {
+            vec_i64_pop(&mut q.items);
+            t -= 1;
+        }
+        q.head = 0;
+    }
+    return Some(x);
+}
+pub fn queue_i64_peek(q: &I64Queue) -> Option<i64> {
+    if q.head >= vec_i64_len(&q.items) { return None; }
+    return Some(vec_i64_get(&q.items, q.head));
+}
+pub fn queue_i64_len(q: &I64Queue) -> i64 { return vec_i64_len(&q.items) - q.head; }
+pub fn queue_i64_is_empty(q: &I64Queue) -> bool { return queue_i64_len(q) == 0; }
+pub fn queue_i64_clear(q: &mut I64Queue) {
+    vec_i64_clear(&mut q.items);
+    q.head = 0;
+}
