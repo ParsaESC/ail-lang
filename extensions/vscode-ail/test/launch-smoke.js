@@ -22,21 +22,52 @@ Module._load = function (request, ...rest) {
 
 function loadExtension({ settings, clientStub }) {
   const warnings = [];
+  const commandHandlers = {};
+  const terminals = [];
   stubs = {
     vscode: {
+      Uri: {
+        parse: (s) => ({
+          scheme: "file",
+          fsPath: decodeURIComponent(s.replace(/^file:\/\//, "")),
+          toString: () => s,
+        }),
+      },
+      commands: {
+        registerCommand: (id, handler) => {
+          commandHandlers[id] = handler;
+          return { dispose: () => delete commandHandlers[id] };
+        },
+      },
       workspace: {
+        textDocuments: [],
         getConfiguration: () => ({
           get: (key, dflt) => (key in settings ? settings[key] : dflt),
         }),
       },
-      window: { showWarningMessage: (m) => warnings.push(m) },
+      window: {
+        activeTextEditor: undefined,
+        showWarningMessage: (m) => warnings.push(m),
+        createTerminal: (name) => {
+          const term = {
+            name,
+            exitStatus: undefined,
+            sent: [],
+            shown: false,
+            show() { this.shown = true; },
+            sendText(t) { this.sent.push(t); },
+          };
+          terminals.push(term);
+          return term;
+        },
+      },
     },
     "vscode-languageclient/node": clientStub,
   };
   delete require.cache[extPath];
   const ext = require(extPath);
   const context = { subscriptions: [] };
-  return { ext, context, warnings };
+  return { ext, context, warnings, commandHandlers, terminals };
 }
 
 const tick = () => new Promise((r) => setTimeout(r, 30));
@@ -59,7 +90,7 @@ const tick = () => new Promise((r) => setTimeout(r, 30));
     assert.strictEqual(ctorArgs[0], "ailc-lsp");
     assert.deepStrictEqual(ctorArgs[2], { command: "/opt/ail/ailc-rs", args: ["lsp"], transport: 0 });
     assert.deepStrictEqual(ctorArgs[3].documentSelector, [{ scheme: "file", language: "ail" }]);
-    assert.strictEqual(context.subscriptions.length, 1);
+    assert.strictEqual(context.subscriptions.length, 3); // 2 commands + client/fallback
     await ext.deactivate();
     assert.strictEqual(stopped, true);
     assert.deepStrictEqual(warnings, []);
@@ -113,8 +144,8 @@ const tick = () => new Promise((r) => setTimeout(r, 30));
     const pid = Number(fs.readFileSync(marker, "utf8"));
     assert.ok(pid > 0, "fallback child wrote its pid");
     process.kill(pid, 0); // alive
-    assert.strictEqual(context.subscriptions.length, 1);
-    context.subscriptions[0].dispose();
+    assert.strictEqual(context.subscriptions.length, 3); // 2 commands + client/fallback
+    context.subscriptions[2].dispose(); // fallback child disposer
     let dead = false;
     for (let i = 0; i < 100 && !dead; i++) {
       await tick();
@@ -140,7 +171,35 @@ const tick = () => new Promise((r) => setTimeout(r, 30));
     console.log("ok 5 - fallback missing-binary warning");
   }
 
-  console.log("launch-smoke: all 5 scenarios passed");
+  // 6. Code-lens commands: registered, and invoking them with the LSP
+  // URI-string argument runs `ailc-rs run|test <file>` (shell-quoted)
+  // in one reused terminal.
+  {
+    const { ext, context, warnings, commandHandlers, terminals } =
+      loadExtension({
+        settings: { path: "/opt/ail/ailc-rs", args: ["lsp"] },
+        clientStub: { LanguageClient: FakeClient, TransportKind: { stdio: 0 } },
+      });
+    ext.activate(context);
+    assert.strictEqual(typeof commandHandlers["ail.runFile"], "function");
+    assert.strictEqual(typeof commandHandlers["ail.runTests"], "function");
+    await commandHandlers["ail.runFile"]("file:///tmp/my%20proj/main.ail");
+    await commandHandlers["ail.runTests"]("file:///tmp/my%20proj/main.ail");
+    assert.strictEqual(terminals.length, 1, "terminal is reused");
+    assert.deepStrictEqual(terminals[0].sent, [
+      "'/opt/ail/ailc-rs' run '/tmp/my proj/main.ail'",
+      "'/opt/ail/ailc-rs' test '/tmp/my proj/main.ail'",
+    ]);
+    // No argument and no active editor: warning, no terminal command.
+    await commandHandlers["ail.runFile"](undefined);
+    assert.strictEqual(warnings.length, 1);
+    assert.match(warnings[0], /open a saved \.ail file/);
+    assert.strictEqual(terminals[0].sent.length, 2);
+    await ext.deactivate();
+    console.log("ok 6 - ail.runFile/ail.runTests code-lens commands");
+  }
+
+  console.log("launch-smoke: all 6 scenarios passed");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

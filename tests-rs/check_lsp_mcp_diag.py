@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Frame-level regression tests: LSP UTF-16/workspace-symbol/signature-help/
-formatting/warnings, MCP ail_test/ail_fmt/ail_lint, diagnostics JSON v1.
+formatting (incl. CRLF range formatting)/codeLens/warnings, VS Code
+extension command registration, MCP ail_test/ail_fmt/ail_lint,
+diagnostics JSON v1.
 
 Usage: python3 tests-rs/check_lsp_mcp_diag.py   (builds ailc-rs first)
 Exit 0 = all pass. Prints one line per check plus a summary count.
@@ -104,6 +106,10 @@ def test_lsp(tmp):
     ok("lsp_cap_formatting", bool(caps.get("documentFormattingProvider")), str(caps))
     ok("lsp_cap_range_formatting", bool(caps.get("documentRangeFormattingProvider")), str(caps))
     ok("lsp_cap_inlay_hint", bool(caps.get("inlayHintProvider")), str(caps))
+    ok("lsp_cap_code_lens",
+       isinstance(caps.get("codeLensProvider"), dict)
+       and caps["codeLensProvider"].get("resolveProvider") is False,
+       str(caps))
     lsp.notify("initialized", {})
 
     # Persian (BMP, 2-byte) + emoji (astral, surrogate pair) before the error.
@@ -395,6 +401,61 @@ def test_lsp(tmp):
     ok("lsp_range_fmt_blank_collapse",
        got == "fn main() {\n\n    println(1);\n}\n", repr(got))
 
+    # CRLF documents: range formatting must preserve CRLF line endings
+    # (no mixed endings, no spurious edit on an already-formatted CRLF
+    # range) and keep UTF-16 offsets exact. Full-document formatting
+    # still normalizes to LF (canonical formatter); a partial range
+    # must not convert only the touched lines.
+    crlf_src = "fn main() {\r\nprintln(1);\r\nprintln(2);\r\n}\r\n"
+    uri_crlf = root_uri + "/range_crlf.ail"
+    lsp.notify("textDocument/didOpen",
+               {"textDocument": {"uri": uri_crlf, "languageId": "ail", "version": 1,
+                                 "text": crlf_src}})
+    lsp.next_diag(uri_crlf)
+    r = range_fmt(uri_crlf, 1, 0, 1, 11)
+    got = apply_edits(crlf_src, r.get("result") or [])
+    ok("lsp_range_fmt_crlf_preserved",
+       got == "fn main() {\r\n    println(1);\r\nprintln(2);\r\n}\r\n",
+       f"{got!r} edits={json.dumps(r.get('result'))}")
+    crlf_clean = "fn main() {\r\n    println(1);\r\n}\r\n"
+    uri_crlf_clean = root_uri + "/range_crlf_clean.ail"
+    lsp.notify("textDocument/didOpen",
+               {"textDocument": {"uri": uri_crlf_clean, "languageId": "ail",
+                                 "version": 1, "text": crlf_clean}})
+    lsp.next_diag(uri_crlf_clean)
+    r = range_fmt(uri_crlf_clean, 1, 0, 1, 15)
+    ok("lsp_range_fmt_crlf_already_formatted_empty",
+       r.get("result") == [], json.dumps(r.get("result")))
+    crlf_blank = "fn main() {\r\n\r\n\r\nprintln(1);\r\n}\r\n"
+    uri_crlf_blank = root_uri + "/range_crlf_blank.ail"
+    lsp.notify("textDocument/didOpen",
+               {"textDocument": {"uri": uri_crlf_blank, "languageId": "ail",
+                                 "version": 1, "text": crlf_blank}})
+    lsp.next_diag(uri_crlf_blank)
+    r = range_fmt(uri_crlf_blank, 1, 0, 3, 11)
+    got = apply_edits(crlf_blank, r.get("result") or [])
+    ok("lsp_range_fmt_crlf_blank_collapse",
+       got == "fn main() {\r\n\r\n    println(1);\r\n}\r\n", repr(got))
+    # CRLF doc whose final line has no terminator and holds Persian +
+    # emoji: edit end is the UTF-16 length and the ensured trailing
+    # newline uses the document's CRLF ending, not a bare LF.
+    crlf_eof_line = 'println("😀سلام");'
+    crlf_eof = "fn main() {\r\n" + crlf_eof_line
+    uri_crlf_eof = root_uri + "/range_crlf_eof.ail"
+    lsp.notify("textDocument/didOpen",
+               {"textDocument": {"uri": uri_crlf_eof, "languageId": "ail",
+                                 "version": 1, "text": crlf_eof}})
+    lsp.next_diag(uri_crlf_eof)
+    r = range_fmt(uri_crlf_eof, 1, 0, 1, u16(crlf_eof_line))
+    edits_crlf_eof = r.get("result") or []
+    ok("lsp_range_fmt_crlf_eof_utf16_and_eol",
+       bool(edits_crlf_eof)
+       and edits_crlf_eof[0]["range"]["end"]
+       == {"line": 1, "character": u16(crlf_eof_line)}
+       and apply_edits(crlf_eof, edits_crlf_eof)
+       == 'fn main() {\r\n    println("😀سلام");\r\n',
+       json.dumps(edits_crlf_eof))
+
     # Scope-aware references: shadowing, other functions, param vs local.
     refs_src = (
         "fn helper(x: i64) -> i64 { return x + 1; }\n"          # 0
@@ -609,6 +670,86 @@ def test_lsp(tmp):
     ok("lsp_inlay_no_param_hints_shadowed_or_method",
        not any(line in (7, 8) and kind == 2 for line, _, kind in by2),
        json.dumps(hints2))
+
+    # CodeLens: only runnable top-level declarations get a lens —
+    # `fn main` (ail.runFile) and `@test`/`@prop` fns (ail.runTests,
+    # which runs every test in the file; the CLI has no per-test
+    # filter, so the title says so). Plain fns, impl methods (even one
+    # named `main`), and extern fns get none. Ranges are the fn name
+    # in UTF-16; Persian/emoji on preceding lines must not shift them.
+    lens_src = (
+        "// سلام😀 leading comment\n"                              # 0
+        "fn helper() -> i64 { return 1; }\n"                      # 1
+        "pub fn main() { println(helper()); }\n"                  # 2
+        "@test\n"                                                 # 3
+        "fn t_ok() { assert(1 == 1); }\n"                         # 4
+        "@prop(10)\n"                                             # 5
+        "fn p_ok(x: i64) -> bool { return x == x; }\n"            # 6
+        "struct S { x: i64 }\n"                                   # 7
+        "impl S { fn main(&self) -> i64 { return self.x; } }\n"   # 8
+        "extern fn ext_main() -> i64;\n"                          # 9
+        "fn after() -> i64 { return helper(); }\n"                # 10
+    )
+    uri_lens = root_uri + "/lens.ail"
+    lsp.notify("textDocument/didOpen",
+               {"textDocument": {"uri": uri_lens, "languageId": "ail", "version": 1,
+                                 "text": lens_src}})
+    lsp.next_diag(uri_lens)
+
+    def code_lens(uri):
+        rid[0] += 1
+        r = lsp.request(rid[0], "textDocument/codeLens",
+                        {"textDocument": {"uri": uri}})
+        return r
+
+    r = code_lens(uri_lens)
+    lenses = r.get("result") or []
+    summary = [(l["range"]["start"]["line"],
+                l["range"]["start"]["character"],
+                l["range"]["end"]["character"],
+                (l.get("command") or {}).get("command"),
+                (l.get("command") or {}).get("arguments"))
+               for l in lenses]
+    ok("lsp_code_lens_runnable_top_level_only",
+       summary == [(2, 7, 11, "ail.runFile", [uri_lens]),
+                   (4, 3, 7, "ail.runTests", [uri_lens]),
+                   (6, 3, 7, "ail.runTests", [uri_lens])],
+       f"{summary} err={r.get('error')}")
+    titles = [(l.get("command") or {}).get("title", "") for l in lenses]
+    ok("lsp_code_lens_titles_honest",
+       len(titles) == 3 and "Run" in titles[0]
+       and all("test" in t.lower() for t in titles[1:]),
+       str(titles))
+    # Persian/emoji before the declaration on the SAME line: the name
+    # range is UTF-16, not bytes or chars.
+    uni_lens_prefix = "/* سلام😀 */ fn "
+    uni_lens_src = uni_lens_prefix + "main() { println(1); }\n"
+    uri_lens_uni = root_uri + "/lens_uni.ail"
+    lsp.notify("textDocument/didOpen",
+               {"textDocument": {"uri": uri_lens_uni, "languageId": "ail",
+                                 "version": 1, "text": uni_lens_src}})
+    lsp.next_diag(uri_lens_uni)
+    r = code_lens(uri_lens_uni)
+    ulenses = r.get("result") or []
+    exp_start = u16(uni_lens_prefix)
+    ok("lsp_code_lens_utf16_same_line",
+       len(ulenses) == 1
+       and ulenses[0]["range"] == {"start": {"line": 0, "character": exp_start},
+                                   "end": {"line": 0,
+                                           "character": exp_start + len("main")}},
+       f"expected start {exp_start}, got {json.dumps(ulenses)}")
+    # Unknown document and unparseable document: [] , not an error.
+    r = code_lens(root_uri + "/never_opened.ail")
+    ok("lsp_code_lens_unknown_doc_empty",
+       r.get("result") == [] and "error" not in r, json.dumps(r))
+    uri_broken = root_uri + "/lens_broken.ail"
+    lsp.notify("textDocument/didOpen",
+               {"textDocument": {"uri": uri_broken, "languageId": "ail",
+                                 "version": 1, "text": "fn main( {\n"}})
+    lsp.next_diag(uri_broken)
+    r = code_lens(uri_broken)
+    ok("lsp_code_lens_broken_doc_empty",
+       r.get("result") == [] and "error" not in r, json.dumps(r))
     lsp.close()
 
 
@@ -774,6 +915,28 @@ def test_mcp_and_diag(tmp):
     ok("diag_schema_file", good, str(schema)[:200])
 
 
+def test_extension_commands():
+    """CodeLens command ids must be real VS Code commands: contributed
+    in the extension manifest and registered in extension.js, so a
+    lens is never a dead click."""
+    ext_dir = os.path.join(ROOT, "extensions", "vscode-ail")
+    try:
+        with open(os.path.join(ext_dir, "package.json")) as f:
+            manifest = json.load(f)
+        with open(os.path.join(ext_dir, "extension.js")) as f:
+            ext_js = f.read()
+    except Exception as e:
+        ok("vscode_ext_commands", False, str(e))
+        return
+    contributed = {c.get("command")
+                   for c in manifest.get("contributes", {}).get("commands", [])}
+    for cmd in ("ail.runFile", "ail.runTests"):
+        ok(f"vscode_ext_contributes_{cmd}", cmd in contributed,
+           str(contributed))
+        ok(f"vscode_ext_registers_{cmd}",
+           f'registerCommand("{cmd}"' in ext_js, "not registered in extension.js")
+
+
 def main():
     env = dict(os.environ)
     env["PATH"] = os.path.expanduser("~/.cargo/bin") + os.pathsep + env.get("PATH", "")
@@ -784,6 +947,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         test_lsp(tmp)
         test_mcp_and_diag(tmp)
+    test_extension_commands()
     print(f"lsp_mcp_diag: {PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 

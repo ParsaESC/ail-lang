@@ -1,0 +1,5 @@
+source=fstring-hardening
+mode=check
+expect=error
+code=E0701
+note=.as_str() identity on an f-string does not mask the @fs effect check inside the interpolation

@@ -1052,5 +1052,29 @@ This document separates what is **implemented & verified by execution**, **emitt
   MapI64 counter/merge helpers, full BitSet64 ops, and I64Stack/
   I64Queue; procedural `map_i64_*`/`vec_i64_clear`/`vec_i64_clone`
   free functions had no codegen arms (uncompilable C) and now lower.
-  Cases: `tests-rs/cases/fstring_hardening/` (12),
+  Cases: `tests-rs/cases/fstring_hardening/` (14),
   `stdlib_additive/collections_depth`.
+  **`as_str` semantics, defined precisely (review A0)**: `.as_str()`
+  is not a diagnostic on any receiver. On `String` it is the usual
+  borrow (`ail_string_as_str`); on `str` — string literals and
+  f-string results — it is identity, returning the receiver
+  unchanged (case `as_str_on_str`: `f"{x}".as_str()` prints the
+  interpolated text, never `0`). The former silent-0 was codegen's
+  unknown-method fallback, and that fallback still exists for
+  genuinely unknown methods on builtin receivers: `s.bogus()` on a
+  `str`, `String`, or Vec type-checks with no diagnostic code or
+  message, runs as `0`, and its arguments are not evaluated
+  (verified by probe 2027-01-01; deliberately not pinned by a case,
+  so a future fix flips this note, not a test expectation).
+  Unknown-method diagnosis for builtin receivers therefore remains
+  an open gap — unlike struct/enum/`dyn`/generic `Vec<T>`/`HashMap`
+  receivers, which do get E0202 "unknown method". `ailc-rs fix
+  --all` neither reports nor repairs it (probe: `changed:false`,
+  `remaining_diagnostics:[]`). Method arity on builtin receivers is
+  likewise unchecked: `s.as_str(1, 2)` on a `str` is accepted,
+  returns `s`, and does not evaluate the extra arguments. Identity
+  masks nothing else: undefined names inside an interpolation still
+  error E0202 (case `as_str_undefined_interp`), capability calls
+  inside an interpolation still require their effect annotation
+  (E0701, case `as_str_effects_not_masked`), and `.as_str()` on a
+  moved `String` still errors E0401.

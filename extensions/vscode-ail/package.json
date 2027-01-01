@@ -21,7 +21,9 @@
     "programming language"
   ],
   "activationEvents": [
-    "onLanguage:ail"
+    "onLanguage:ail",
+    "onCommand:ail.runFile",
+    "onCommand:ail.runTests"
   ],
   "main": "./extension.js",
   "contributes": {
@@ -38,6 +40,18 @@
         "configuration": "./language-configuration.json"
       }
     ],
+    "commands": [
+      {
+        "command": "ail.runFile",
+        "title": "Run File",
+        "category": "AIL"
+      },
+      {
+        "command": "ail.runTests",
+        "title": "Run Tests in File",
+        "category": "AIL"
+      }
+    ],
     "grammars": [
       {
         "language": "ail",
@@ -51,7 +65,7 @@
         "ail.server.path": {
           "type": "string",
           "default": "ailc-rs",
-          "description": "Path to the native ailc-rs binary (invoked as `<path> lsp`)."
+          "description": "Path to the native ailc-rs binary (invoked as `<path> lsp` for the language server, and `<path> run|test <file>` by the AIL run/test commands and code lenses)."
         },
         "ail.server.args": {
           "type": "array",

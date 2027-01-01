@@ -527,6 +527,101 @@ fn handle_document_symbol(text: &str) -> String {
     format!("[{}]", syms.join(","))
 }
 
+/// Code lenses (`textDocument/codeLens`) for runnable top-level
+/// declarations only — a lens must never promise what the toolchain
+/// cannot do:
+/// - `fn main` -> `ail.runFile` (`ailc-rs run <file>`),
+/// - `@test` / `@prop` fns -> `ail.runTests` (`ailc-rs test <file>`;
+///   the CLI has no per-test filter, so the title says "in file" and
+///   every test in the file runs).
+/// Plain top-level fns, impl/trait methods (even one named `main`),
+/// `extern fn`s, and `@bench` fns get no lens: there is no CLI entry
+/// point that runs them individually (`ailc-rs bench` measures check
+/// latency, it does not run `@bench` fns). Both command ids are
+/// registered by the VS Code extension (`extensions/vscode-ail`);
+/// other LSP clients must map them to the CLI themselves. Lenses are
+/// fully resolved (`resolveProvider: false`); the range is the fn
+/// name in UTF-16. Unparseable/unknown documents return [].
+fn handle_code_lens(uri: &str, text: &str) -> String {
+    let toks = match ailc_lexer::tokenize(text) {
+        Ok(t) => t,
+        Err(_) => return "[]".to_string(),
+    };
+    let prog = match ailc_parser::parse(&toks) {
+        Ok(p) => p,
+        Err(_) => return "[]".to_string(),
+    };
+    // Name-token spans of top-level `fn` declarations, in document
+    // order. Brace depth 0 excludes impl/trait methods and nested
+    // fns; a preceding `extern` excludes FFI declarations (they land
+    // in `prog.extern_fns`, not `prog.functions`).
+    let mut decl_names: Vec<(String, usize, usize)> = Vec::new();
+    let mut brace_depth = 0usize;
+    for i in 0..toks.len() {
+        match toks[i].kind.as_str() {
+            "LBRACE" => brace_depth += 1,
+            "RBRACE" => brace_depth = brace_depth.saturating_sub(1),
+            "FN" if brace_depth == 0 => {
+                let is_extern = (1..=2).any(|back| {
+                    i >= back && toks[i - back].kind == "EXTERN"
+                });
+                if !is_extern {
+                    if let Some(name_tok) = toks.get(i + 1) {
+                        if name_tok.kind == "IDENT" {
+                            decl_names.push((
+                                name_tok.value.clone(),
+                                name_tok.span.line.saturating_sub(1),
+                                name_tok.span.col.saturating_sub(1),
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Pair declarations with parsed functions by order; fall back to
+    // the parser's line + a name search if they ever disagree.
+    let paired = decl_names.len() == prog.functions.len()
+        && decl_names
+            .iter()
+            .zip(prog.functions.iter())
+            .all(|((name, _, _), f)| name == &f.name);
+    let mut lenses = Vec::new();
+    for (idx, f) in prog.functions.iter().enumerate() {
+        let (title, command) = if f.is_test || f.prop_iters.is_some() {
+            ("Run tests in file", "ail.runTests")
+        } else if f.name == "main" {
+            ("Run file", "ail.runFile")
+        } else {
+            continue;
+        };
+        let (line0, col0) = if paired {
+            (decl_names[idx].1, decl_names[idx].2)
+        } else if f.line > 0 {
+            let line0 = f.line - 1;
+            let col0 = text
+                .lines()
+                .nth(line0)
+                .and_then(|ln| ln.find(&f.name))
+                .unwrap_or(f.col.saturating_sub(1));
+            (line0, col0)
+        } else {
+            let (l, c0, _) = find_decl_span_in_text(text, "fn", &f.name);
+            (l, c0)
+        };
+        let range = lsp_range_json(text, line0, col0, col0 + f.name.len());
+        lenses.push(format!(
+            "{{\"range\":{},\"command\":{{\"title\":\"{}\",\"command\":\"{}\",\"arguments\":[\"{}\"]}}}}",
+            range,
+            title,
+            command,
+            esc_json(uri)
+        ));
+    }
+    format!("[{}]", lenses.join(","))
+}
+
 fn handle_definition(uri: &str, text: &str, line0: usize, char0: usize) -> String {
     let word = match word_at_position(text, line0, char0) {
         Some(w) => w,
@@ -2752,6 +2847,12 @@ fn handle_signature_help(text: &str, line0: usize, utf16_col0: usize) -> String 
 ///   newline is ensured; otherwise the newline after the range is
 ///   left as-is. `options` (tabSize/insertSpaces) are ignored, as in
 ///   document formatting: the canonical style is fixed 4 spaces.
+/// - Line endings: a partial range preserves the document's CRLF
+///   endings (the edit's newText uses `\r\n` when the touched lines
+///   do, and an already-formatted CRLF range is []), so formatting a
+///   selection never leaves mixed endings. A whole-document range
+///   delegates to full formatting, which normalizes to LF like
+///   `ailc-rs fmt`.
 fn handle_range_formatting(
     text: &str,
     start: (usize, usize),
@@ -2783,14 +2884,25 @@ fn handle_range_formatting(
             }
         }
     }
-    let joined = new_lines.join("\n");
+    // Preserve CRLF: `lines` come from split('\n'), so a CRLF line
+    // still carries its '\r'. The ensured trailing newline at EOF
+    // also follows the document ending when the final line itself
+    // has no terminator yet.
+    let eol = if lines[first..=last].iter().any(|l| l.ends_with('\r'))
+        || (last + 1 >= n && text.contains("\r\n"))
+    {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let joined = new_lines.join(eol);
     // Edit span covers whole lines including their newlines, except
     // at EOF where it ends at the final line's UTF-16 length.
     let (end_pos, new_text, orig_span) = if last + 1 < n {
         let new_text = if joined.is_empty() {
             String::new()
         } else {
-            format!("{}\n", joined)
+            format!("{}{}", joined, eol)
         };
         (
             (last + 1, 0),
@@ -2801,7 +2913,7 @@ fn handle_range_formatting(
         let new_text = if joined.is_empty() {
             String::new()
         } else {
-            format!("{}\n", joined)
+            format!("{}{}", joined, eol)
         };
         (
             (last, utf16_len(lines[last])),
@@ -2841,7 +2953,7 @@ fn handle_formatting(text: &str) -> String {
 
 // ── Main LSP Server Loop ────────────────────────────────────────────────
 
-const INITIALIZE_RESULT_JSON: &str = r#"{"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":true}},"definitionProvider":true,"hoverProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"documentSymbolProvider":true,"completionProvider":{"triggerCharacters":[".","@"]},"referencesProvider":true,"renameProvider":{"prepareProvider":true},"documentHighlightProvider":true,"foldingRangeProvider":true,"selectionRangeProvider":true,"inlayHintProvider":true,"workspaceSymbolProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","]},"documentFormattingProvider":true,"documentRangeFormattingProvider":true,"semanticTokensProvider":{"legend":{"tokenTypes":["keyword","function","variable","type","string","number","comment","parameter","property","enumMember"],"tokenModifiers":[]},"full":true}},"serverInfo":{"name":"ailc-rs","version":"2.0.1"}}"#;
+const INITIALIZE_RESULT_JSON: &str = r#"{"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":true}},"definitionProvider":true,"hoverProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"documentSymbolProvider":true,"completionProvider":{"triggerCharacters":[".","@"]},"referencesProvider":true,"renameProvider":{"prepareProvider":true},"documentHighlightProvider":true,"foldingRangeProvider":true,"selectionRangeProvider":true,"inlayHintProvider":true,"codeLensProvider":{"resolveProvider":false},"workspaceSymbolProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","]},"documentFormattingProvider":true,"documentRangeFormattingProvider":true,"semanticTokensProvider":{"legend":{"tokenTypes":["keyword","function","variable","type","string","number","comment","parameter","property","enumMember"],"tokenModifiers":[]},"full":true}},"serverInfo":{"name":"ailc-rs","version":"2.0.1"}}"#;
 
 pub fn run_lsp_stdio() {
     let stdin = io::stdin();
@@ -3072,6 +3184,21 @@ pub fn run_lsp_stdio() {
                         .and_then(|td| td.get("uri"))
                         .and_then(|v| v.as_str())
                         .and_then(|uri| docs.get(uri).map(|text| handle_document_symbol(text)))
+                        .unwrap_or_else(|| "[]".to_string());
+                    let resp = jsonrpc_ok(&id_s, &result);
+                    let _ = write_lsp_message(&mut out, &resp);
+                }
+            }
+            "textDocument/codeLens" => {
+                if let Some(id_s) = id_opt {
+                    let result = params
+                        .and_then(|p| p.get("textDocument"))
+                        .and_then(|v| v.as_obj())
+                        .and_then(|td| td.get("uri"))
+                        .and_then(|v| v.as_str())
+                        .and_then(|uri| {
+                            docs.get(uri).map(|text| handle_code_lens(uri, text))
+                        })
                         .unwrap_or_else(|| "[]".to_string());
                     let resp = jsonrpc_ok(&id_s, &result);
                     let _ = write_lsp_message(&mut out, &resp);

@@ -51,6 +51,13 @@ tried to run, and highlighting keeps working.
 - **Inlay hints** — inferred types on unannotated `let` bindings
   (only where certain from the initializer) and parameter names at
   call sites of local functions.
+- **Code lenses + run/test commands** — "Run file" above `fn main`
+  and "Run tests in file" above `@test`/`@prop` functions, backed by
+  the `AIL: Run File` / `AIL: Run Tests in File` commands. They run
+  `ailc-rs run|test <file>` (same binary as `ail.server.path`) in a
+  reused integrated terminal, saving the file first if it is dirty.
+  `ailc-rs test` runs every test in the file; there is no per-test
+  filter. Selection formatting in a CRLF file keeps CRLF endings.
 
 ## Settings
 

@@ -171,11 +171,18 @@ HTTP on `127.0.0.1` only.
   signature help, document and range formatting (the range expands
   to whole lines and reuses the canonical formatter, so selected
   lines match full formatting exactly; an already-formatted or
-  reversed range is a no-op and out-of-bounds positions clamp),
+  reversed range is a no-op, out-of-bounds positions clamp, and a
+  partial range in a CRLF file keeps CRLF endings instead of leaving
+  mixed endings — whole-document formatting normalizes to LF),
   semantic tokens, folding and selection
   ranges, inlay hints (conservative inferred `let` types and
-  parameter names at call sites of local functions), and code
-  actions. Positions are UTF-16, correct after Persian/Arabic text
+  parameter names at call sites of local functions), code lenses
+  ("Run file" above `fn main`, "Run tests in file" above
+  `@test`/`@prop` fns — the CLI has no per-test filter, so every
+  test in the file runs; the VS Code extension registers the
+  `ail.runFile`/`ail.runTests` commands behind them, other clients
+  must map those ids to `ailc-rs run|test <file>` themselves), and
+  code actions. Positions are UTF-16, correct after Persian/Arabic text
   and emoji. References are single-document; generic parameter
   names and same-named fields/methods on different types are grouped
   lexically rather than by type identity.

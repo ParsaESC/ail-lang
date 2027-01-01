@@ -1,0 +1,5 @@
+source=fstring-hardening
+mode=check
+expect=error
+code=E0202
+note=.as_str() identity on an f-string does not mask undefined names inside the interpolation

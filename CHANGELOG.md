@@ -5,6 +5,22 @@ historical record from the Python-compiler era and are kept verbatim.
 
 ## [Unreleased] — integration branch (local, not a release)
 
+- LSP: `textDocument/codeLens` (`codeLensProvider`,
+  `resolveProvider: false`) — "Run file" above top-level `fn main`
+  and "Run tests in file" above `@test`/`@prop` fns only (plain fns,
+  impl/trait methods, `extern fn`s, and `@bench` fns get no lens;
+  the CLI cannot run them individually and has no per-test filter).
+  The VS Code extension now contributes and registers the
+  `ail.runFile`/`ail.runTests` commands behind the lenses, running
+  `ailc-rs run|test <file>` in a reused terminal (dirty files saved
+  first). Range formatting in a CRLF document now preserves CRLF
+  endings for partial ranges (was: touched lines converted to LF,
+  leaving mixed endings, plus a spurious edit on already-formatted
+  CRLF ranges); whole-document formatting still normalizes to LF.
+  `as_str` semantics defined in GAPS.md (identity on `str`/f-strings,
+  no diagnostic; unknown-method silent-0 on builtin receivers remains
+  an open gap, autofix does not mask it).
+
 - Stdlib: `std::collections` depth 2 — VecI64 swap/rotate/fill/
   slice/min-max index/starts-ends_with; VecF64 and VecStr parity
   (first/last/clone/extend/equals/insert/remove_at/is_sorted/
