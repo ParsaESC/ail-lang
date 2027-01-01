@@ -9,10 +9,12 @@
  *
  * Capability model (deny-by-default, docs/wasi.md): the only host
  * authority used is stdout/stderr (fd_write), argv/environ
- * (args and environ imports), clocks (clock_time_get, poll_oneoff for sleep)
- * and proc_exit. There is no filesystem or network access: @fs/@net
- * programs are rejected at compile time with E0603, so no preopens
- * are ever required or requested.
+ * (args and environ imports), clocks (clock_time_get, poll_oneoff
+ * for sleep), proc_exit, and @fs over a host-granted preopen
+ * (path_open under the first preopened dir; relative paths only,
+ * absolute/`..` denied lexically, no preopen = graceful failure).
+ * There is no network access: @net programs are rejected at compile
+ * time with E0603 (preview1 has no sockets).
  *
  * Allocation is a bump allocator over wasm linear memory (memory.grow
  * on demand); free() is a no-op and realloc() copies. Memory is

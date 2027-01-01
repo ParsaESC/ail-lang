@@ -966,7 +966,8 @@ This document separates what is **implemented & verified by execution**, **emitt
   arm and emitted undeclared C calls on every target (broke
   `use std::bench`/`std::async` programs); now lower to
   `ail_now_ms`/`ail_now_ns`.
-- **Remaining gaps**: no fs (needs a preopen capability design), no
+- **Remaining gaps** *(fs and CI items superseded by the @fs preopen
+  section below)*: no fs (needs a preopen capability design), no
   net (preview1 has no sockets), no threads/spawn, no libm
   transcendentals, bump allocator (free is a no-op, memory reclaimed
   at exit), f64 `%.6f` integer part approximate beyond 1e15,
@@ -993,3 +994,44 @@ This document separates what is **implemented & verified by execution**, **emitt
   dev VM); only first preopen visible; no mkdir/rename/append
   builtins on wasi (none exist natively either for mkdir/rename);
   intermediate-symlink resolution is host-sandbox-bound.
+
+## Playground WASI + std::json builders (2027-01-01, slice/ail-playground-wasi-stdlib)
+
+- **Playground WASI**: target selector runs the real
+  `ailc-codegen` E0603 validation in-browser (`ail_check_wasi`;
+  structured `WasiDiag` + `WASI_CAPABILITY_MAP` are now the single
+  source shared with the CLI, whose text output is unchanged).
+  Capability panel highlights declared effects; `@fs` allowed,
+  `@net`/`proc_run`/`spawn`/`use std::net` denied examples included.
+  Edited code is checked, not executed (no C compiler in browser —
+  stated on the page). Only prebuilt example modules
+  (`playground/wasi-examples/`, sources shipped, 5-13 KB) execute,
+  via `playground/wasi-shim.mjs`, a preview1 host implementing
+  exactly the AIL runtime's 14 imports with a host-granted in-memory
+  preopen or none. Shim fs output matches Node's WASI host on the
+  same module; `tests-rs/check_playground_wasi.sh` (in `make test`)
+  drives checker+shim+modules headlessly. The playground hello
+  example previously failed its own check (unresolved `std::io`
+  import); fixed.
+- **Stdlib depth**: `std::json` object/array builders + `quote` +
+  `count_objects` (pure AIL, wasm32-wasi supported): escaping by
+  construction, raw fragments validated before splicing, inf/nan
+  rejected with nothing appended, `finish` idempotent, adds after
+  finish refused. Case `stdlib_additive/json_builder`.
+  `std::serde` `json_quote` identity stub fixed to really quote.
+- **Docs honesty sweep**: README/QUICKSTART/ROADMAP no longer claim
+  WASM simply "retired" (old backend retired; `wasm32-wasi` via C11
+  is current); QUICKSTART gained a verified WASI section;
+  stdlib/README no longer lists `fs` as denied on wasi;
+  `runtime/wasi/ail_wasi.c` header no longer claims @fs is E0603;
+  CHANGELOG gained an Unreleased section (local integration, not a
+  release).
+- **Remaining gaps**: playground imports still unresolved (denied
+  std modules reported, supported ones noted unchecked); shim is
+  not a general WASI host (no stdin data/symlinks, poll_oneoff is
+  relative-clock sleep only, capped busy/Atomics wait); builder f64
+  formatting is 6 significant digits, not bit-exact (documented;
+  use add_raw for exact formatting); found while probing:
+  `let s = f"{x}"; s.as_str()` silently yields `0`/empty instead of
+  a diagnostic (f-string type is `str`, `.as_str()` on it is not
+  rejected) — compiler fix not in this slice.
