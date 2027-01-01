@@ -1,0 +1,3 @@
+pub fn load_label() -> String {
+    return fs_read_to_string("label.txt");
+}
