@@ -75,7 +75,7 @@ fn main() -> i64 {
     assert(equals_vec_str(&names, &nc), "str clone equals");
     assert(insert_vec_str(&mut nc, 2, "fig"), "str insert");
     assert(!insert_vec_str(&mut nc, 99, "x"), "str insert oob");
-    match remove_at_vec_str(&mut nc, 2) { Some(s) => assert(str_eq(s, "fig"), "str remove val"), None => assert(false, "str remove some") }
+    match remove_at_vec_str(&mut nc, 2) { Some(s) => assert(str_eq(s.as_str(), "fig"), "str remove val"), None => assert(false, "str remove some") }
     match remove_at_vec_str(&mut nc, 99) { Some(_) => assert(false, "str remove oob none"), None => {} }
     assert_eq(dedup_sorted_vec_str(&mut nc), 1);
     assert_eq(vec_str_len(&nc), 3);

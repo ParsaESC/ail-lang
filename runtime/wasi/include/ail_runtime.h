@@ -508,6 +508,7 @@ void ail_vec_f64_push(AilVecF64* v, double val);
 double ail_vec_f64_get(const AilVecF64* v, int64_t idx);
 void ail_vec_f64_set(AilVecF64* v, int64_t idx, double val);
 int64_t ail_vec_f64_len(const AilVecF64* v);
+double ail_vec_f64_pop(AilVecF64* v);
 void ail_vec_f64_clear(AilVecF64* v);
 void ail_vec_f64_free(AilVecF64* v);
 AilVecF64 ail_vec_f64_clone(const AilVecF64* v);
