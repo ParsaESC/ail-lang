@@ -418,92 +418,6 @@ fn builtin_ret_ty(name: &str) -> Ty {
     }
 }
 
-/// Extract value-position identifiers from `{...}` interpolations of an
-/// `f"..."` template. Skips field/method names (after `.`), path segments
-/// (after `::`), struct-literal field names (`name:`), call callees
-/// (`name(` — undefined fns are the symbol checker's E0202), string
-/// literals, and `true`/`false`. `{{`/`}}` are literal braces.
-fn extract_fstring_value_idents(raw: &str) -> Vec<String> {
-    let bytes = raw.as_bytes();
-    let n = bytes.len();
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < n {
-        if bytes[i] == b'{' && i + 1 < n && bytes[i + 1] == b'{' {
-            i += 2;
-            continue;
-        }
-        if bytes[i] != b'{' {
-            i += 1;
-            continue;
-        }
-        // Scan one interpolation, tracking brace depth and strings.
-        let mut depth = 1usize;
-        let mut j = i + 1;
-        let mut prev_sig = 0u8; // last significant byte before an ident
-        while j < n && depth > 0 {
-            let b = bytes[j];
-            if b == b'"' {
-                j += 1;
-                while j < n && bytes[j] != b'"' {
-                    if bytes[j] == b'\\' {
-                        j += 1;
-                    }
-                    j += 1;
-                }
-                j += 1;
-                prev_sig = b'"';
-                continue;
-            }
-            if b == b'{' {
-                depth += 1;
-                prev_sig = b;
-                j += 1;
-                continue;
-            }
-            if b == b'}' {
-                depth -= 1;
-                prev_sig = b;
-                j += 1;
-                continue;
-            }
-            if b == b'_' || b.is_ascii_alphabetic() {
-                let start = j;
-                while j < n && (bytes[j] == b'_' || bytes[j].is_ascii_alphanumeric()) {
-                    j += 1;
-                }
-                let name = &raw[start..j];
-                // Next significant byte decides call/field-name position.
-                let mut k = j;
-                while k < n && (bytes[k] == b' ' || bytes[k] == b'\t') {
-                    k += 1;
-                }
-                let next_sig = if k < n { bytes[k] } else { 0 };
-                let after_colons = prev_sig == b':';
-                let is_field_name = next_sig == b':' && !(k + 1 < n && bytes[k + 1] == b':');
-                if prev_sig != b'.'
-                    && !after_colons
-                    && next_sig != b'('
-                    && !is_field_name
-                    && name != "true"
-                    && name != "false"
-                {
-                    out.push(name.to_string());
-                }
-                prev_sig = b'a';
-                continue;
-            }
-            if b != b' ' && b != b'\t' {
-                // `::` collapses to prev_sig ':' for the segment after it.
-                prev_sig = b;
-            }
-            j += 1;
-        }
-        i = j;
-    }
-    out
-}
-
 fn split_top_level_commas(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut depth = 0i32;
@@ -598,23 +512,8 @@ fn collect_expr_idents(e: &Expr, out: &mut HashSet<String>) {
             for a in cfg_args.iter().chain(args.iter()) { collect_expr_idents(a, out); }
         }
         Expr::FString(raw) => {
-            // Interpolated idents: crude scan inside {..}
-            let mut rest = raw.as_str();
-            while let Some(open) = rest.find('{') {
-                if rest[open..].starts_with("{{") { rest = &rest[open + 2..]; continue; }
-                if let Some(close) = rest[open..].find('}') {
-                    let inner = &rest[open + 1..open + close];
-                    let mut cur = String::new();
-                    for c in inner.chars() {
-                        if c.is_ascii_alphanumeric() || c == '_' {
-                            cur.push(c);
-                        } else {
-                            if !cur.is_empty() { out.insert(cur.clone()); cur.clear(); }
-                        }
-                    }
-                    if !cur.is_empty() { out.insert(cur); }
-                    rest = &rest[open + close + 1..];
-                } else { break; }
+            for e in ailc_parser::fstring_interpolation_exprs(raw) {
+                collect_expr_idents(&e, out);
             }
         }
         _ => {}
@@ -1329,9 +1228,36 @@ impl<'a> TypeChecker<'a> {
             Expr::Bool(_) => Ty::Bool,
             Expr::Str(_) => Ty::Str,
             Expr::FString(raw) => {
-                for name in extract_fstring_value_idents(raw) {
-                    self.check_captured_ident(&name, line, col);
-                    self.check_defined(&name, line, col);
+                // Check each interpolation as a real expression:
+                // definedness (E0202, incl. nested f-strings) and a
+                // formattable type. Aggregates (struct/enum/Vec/Map/
+                // Tensor/...) have no f-string form; rejecting here
+                // keeps `check` honest instead of failing in codegen
+                // or emitting C that does not compile.
+                for e in ailc_parser::fstring_interpolation_exprs(raw) {
+                    let t = self.infer_expr(&e, line, col);
+                    match t {
+                        Ty::Int
+                        | Ty::Float
+                        | Ty::Bool
+                        | Ty::Str
+                        | Ty::OwnedString
+                        | Ty::Ptr(_)
+                        | Ty::TypeParam(_)
+                        | Ty::Any => {}
+                        other => {
+                            self.err(
+                                "E0201",
+                                line,
+                                col,
+                                format!(
+                                    "cannot interpolate value of type {} in f-string",
+                                    other.label()
+                                ),
+                                "interpolate a field or convert it to str/i64/f64/bool/char first",
+                            );
+                        }
+                    }
                 }
                 Ty::Str
             }

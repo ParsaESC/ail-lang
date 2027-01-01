@@ -774,6 +774,12 @@ impl<'a> Parser<'a> {
                 i += 2;
                 continue;
             }
+            if bytes[i] == b'}' {
+                return Err(format!(
+                    "E0002: Stray '}}' in f-string at {}:{}; use }}}} or \\}} for a literal brace",
+                    line, col
+                ));
+            }
             if bytes[i] == b'{' {
                 let mut depth = 1usize;
                 let mut j = i + 1;
@@ -806,7 +812,13 @@ impl<'a> Parser<'a> {
                     }
                     j += 1;
                 }
-                if in_quote.is_none() && depth == 0 && j > i + 1 {
+                if depth != 0 || in_quote.is_some() {
+                    return Err(format!(
+                        "E0002: Unclosed f-string interpolation at {}:{}; use {{{{ }}}} for literal braces",
+                        line, col
+                    ));
+                }
+                if j > i + 1 {
                     let inner = raw[i + 1..j - 1].trim();
                     if inner.is_empty() {
                         return Err(format!(
@@ -2436,7 +2448,7 @@ fn builtin_arities() -> HashMap<String, Arity> {
         ("vec_f64_clear", 1), ("vec_f64_free", 1), ("vec_f64_get", 2),
         ("vec_f64_len", 1), ("vec_f64_new", 0), ("vec_f64_push", 2), ("vec_f64_set", 3),
         ("vec_filter", 2), ("vec_fold", 3),
-        ("vec_i64_clear", 1), ("vec_i64_free", 1), ("vec_i64_get", 2),
+        ("vec_i64_clear", 1), ("vec_i64_clone", 1), ("vec_i64_free", 1), ("vec_i64_get", 2),
         ("vec_i64_len", 1), ("vec_i64_new", 0), ("vec_i64_pop", 1),
         ("vec_i64_push", 2), ("vec_i64_set", 3),
         ("vec_map", 2), ("vec_max", 1), ("vec_min", 1), ("vec_sum", 1),
@@ -5288,6 +5300,27 @@ fn fstring_interpolations(raw: &str) -> Vec<&str> {
             continue;
         }
         i += 1;
+    }
+    out
+}
+
+/// Parsed interpolation expressions of an f-string template, in order.
+/// Shared by typeck/borrow/tools so every phase sees the same
+/// interpolations (nested f-strings recurse through their own
+/// `Expr::FString` node) instead of re-scanning raw text. Malformed
+/// interpolations are omitted; `validate_fstring` rejects them at
+/// parse time with E0002.
+pub fn fstring_interpolation_exprs(raw: &str) -> Vec<Expr> {
+    let mut out = Vec::new();
+    for inner in fstring_interpolations(raw) {
+        if let Ok(toks) = ailc_lexer::tokenize(inner.trim()) {
+            let mut sub = Parser::new_with_fstring_depth(&toks, 1);
+            if let Ok(e) = sub.parse_expr() {
+                if sub.cur().kind == "EOF" {
+                    out.push(e);
+                }
+            }
+        }
     }
     out
 }

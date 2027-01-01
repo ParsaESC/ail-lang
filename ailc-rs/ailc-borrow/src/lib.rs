@@ -200,7 +200,7 @@ fn infer_expr_type_name(e: &Expr, scopes: &[HashMap<String, VarInfo>], fn_rets: 
         Expr::Path(segs) if segs.len() == 2 => segs[0].clone(),
         Expr::Call { callee, .. } => match callee.as_ref() {
             Expr::Ident(fname) => match fname.as_str() {
-                "vec_i64_new" | "vec_map" | "vec_filter" => "VecI64".to_string(),
+                "vec_i64_new" | "vec_i64_clone" | "vec_map" | "vec_filter" => "VecI64".to_string(),
                 "vec_f64_new" => "VecF64".to_string(),
                 "vec_str_new" | "vec_str_clone" | "map_i64_keys" | "fs_list_dir" | "fs_try_list_dir" | "env_args" => "VecStr".to_string(),
                 "map_i64_new" | "map_i64_clone" => "MapI64".to_string(),
@@ -248,20 +248,20 @@ fn extract_fstring_idents(raw: &str) -> Vec<String> {
             let start = i + 1;
             let mut depth = 1usize;
             let mut j = start;
-            let mut in_str = false;
+            let mut in_quote: Option<u8> = None;
             while j < n && depth > 0 {
                 let b = bytes[j];
-                if in_str {
+                if let Some(q) = in_quote {
                     if b == b'\\' && j + 1 < n {
                         j += 2;
                         continue;
                     }
-                    if b == b'"' {
-                        in_str = false;
+                    if b == q {
+                        in_quote = None;
                     }
                 } else {
-                    if b == b'"' {
-                        in_str = true;
+                    if b == b'"' || b == b'\'' {
+                        in_quote = Some(b);
                     } else if b == b'{' {
                         depth += 1;
                     } else if b == b'}' {
@@ -284,6 +284,11 @@ fn extract_fstring_idents(raw: &str) -> Vec<String> {
                         }
                         if t.kind == "IDENT" && !prev_was_dot {
                             idents.push(t.value.clone());
+                        }
+                        // Nested f-string: its interpolations are uses
+                        // too (move/borrow checks must see them).
+                        if t.kind == "FSTRING" {
+                            idents.extend(extract_fstring_idents(&t.value));
                         }
                         prev_was_dot = false;
                     }

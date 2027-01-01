@@ -912,6 +912,7 @@ void ail_prop_fail_i64(const char* fn, int64_t seed, int64_t iter, const int64_t
 const char* ail_fmt_i64(int64_t v);
 const char* ail_fmt_f64(double v);
 const char* ail_fmt_bool(bool v);
+const char* ail_fmt_char(int64_t v);
 const char* ail_str_join_n(int count, ...);
 
 

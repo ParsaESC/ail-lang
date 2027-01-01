@@ -1,0 +1,10 @@
+fn main() {
+    let x = 42;
+    let s = f"{x}";
+    println(s.as_str());
+    println(f"{x}".as_str());
+    let t = "hi";
+    println(t.as_str());
+    let owned = t.clone();
+    println(owned.as_str());
+}

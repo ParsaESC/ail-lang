@@ -1,0 +1,5 @@
+source=fstring-hardening
+mode=run
+expect=ok
+stdout_exact=42\n42\nhi\nhi
+note=GAPS remaining-gap: .as_str() on an f-string (type str) silently yielded 0

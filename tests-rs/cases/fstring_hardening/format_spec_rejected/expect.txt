@@ -1,0 +1,4 @@
+source=fstring-hardening
+mode=check
+expect=error
+code=E0002

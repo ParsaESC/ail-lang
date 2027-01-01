@@ -89,7 +89,7 @@ const WASI_BUILTINS: &[&str] = &[
     "string_eq", "string_free",
     // collections
     "vec_i64_new", "vec_i64_push", "vec_i64_get", "vec_i64_set",
-    "vec_i64_len", "vec_i64_pop", "vec_i64_clear",
+    "vec_i64_len", "vec_i64_pop", "vec_i64_clear", "vec_i64_clone",
     "vec_f64_new", "vec_f64_push", "vec_f64_get", "vec_f64_set",
     "vec_f64_len", "vec_f64_clear",
     "vec_str_new", "vec_str_push", "vec_str_get", "vec_str_set",
@@ -5839,17 +5839,38 @@ impl<'a> Codegen<'a> {
                 i += 1;
                 let mut depth = 1usize;
                 let mut expr_src = String::new();
+                // Quote-aware, mirroring validate_fstring: braces
+                // inside string/char literals (including a nested
+                // f-string's literal text) do not nest.
+                let mut in_quote: Option<char> = None;
                 while i < chars.len() && depth > 0 {
-                    if chars[i] == '{' {
+                    let c = chars[i];
+                    if let Some(q) = in_quote {
+                        expr_src.push(c);
+                        if c == '\\' && i + 1 < chars.len() {
+                            expr_src.push(chars[i + 1]);
+                            i += 2;
+                            continue;
+                        }
+                        if c == q {
+                            in_quote = None;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if c == '"' || c == '\'' {
+                        in_quote = Some(c);
+                        expr_src.push(c);
+                    } else if c == '{' {
                         depth += 1;
-                        expr_src.push(chars[i]);
-                    } else if chars[i] == '}' {
+                        expr_src.push(c);
+                    } else if c == '}' {
                         depth -= 1;
                         if depth > 0 {
-                            expr_src.push(chars[i]);
+                            expr_src.push(c);
                         }
                     } else {
-                        expr_src.push(chars[i]);
+                        expr_src.push(c);
                     }
                     i += 1;
                 }
@@ -5867,7 +5888,26 @@ impl<'a> Codegen<'a> {
                         "&String" | "&mut String" => format!("ail_string_as_str({})", ec),
                         "f64" | "f32" => format!("ail_fmt_f64((double)({}))", ec),
                         "bool" => format!("ail_fmt_bool({})", ec),
-                        _ => format!("ail_fmt_i64((int64_t)({}))", ec),
+                        "char" => format!("ail_fmt_char((int64_t)({}))", ec),
+                        // Integer widths and untyped/any values format
+                        // as i64; anything else (struct, enum, Vec,
+                        // Map, Tensor, tuple) has no f-string form and
+                        // must fail here with an AIL diagnostic instead
+                        // of emitting C that does not compile.
+                        "&str" => ec,
+                        "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64"
+                        | "usize" | "any" | "" => {
+                            format!("ail_fmt_i64((int64_t)({}))", ec)
+                        }
+                        other if other.starts_with('*') => {
+                            format!("ail_fmt_i64((int64_t)({}))", ec)
+                        }
+                        other => {
+                            return Err(format!(
+                                "E0201: cannot interpolate value of type {} in f-string; interpolate a field or convert it to str/i64/f64/bool/char first",
+                                other
+                            ));
+                        }
                     };
                     parts.push(fmt_expr);
                 }
@@ -6929,6 +6969,20 @@ impl<'a> Codegen<'a> {
             "vec_i64_set" => (format!("ail_vec_i64_set({}, {}, {})", ptrs[0], acs[1], acs[2]), "void"),
             "vec_i64_push" => (format!("ail_vec_i64_push({}, {})", ptrs[0], acs[1]), "void"),
             "vec_i64_pop" => (format!("ail_vec_i64_pop({})", ptrs[0]), "i64"),
+            "vec_i64_clear" => (format!("ail_vec_i64_clear({})", ptrs[0]), "void"),
+            "vec_i64_clone" => (format!("ail_vec_i64_clone({})", ptrs[0]), "VecI64"),
+            "map_i64_set" => (format!("ail_map_i64_set({}, {}, {})", ptrs[0], acs[1], acs[2]), "bool"),
+            "map_i64_has" => (format!("ail_map_i64_has({}, {})", ptrs[0], acs[1]), "bool"),
+            "map_i64_get" => (format!("ail_map_i64_get({}, {})", ptrs[0], acs[1]), "i64"),
+            "map_i64_del" => (format!("ail_map_i64_del({}, {})", ptrs[0], acs[1]), "bool"),
+            "map_i64_len" => (format!("ail_map_i64_len({})", ptrs[0]), "i64"),
+            "map_i64_clear" => (format!("ail_map_i64_clear({})", ptrs[0]), "void"),
+            "map_i64_clone" => (format!("ail_map_i64_clone({})", ptrs[0]), "MapI64"),
+            "map_i64_keys" => (format!("ail_map_i64_keys({})", ptrs[0]), "VecStr"),
+            "map_i64_free" => {
+                self.mark_moved_if_ident(&args[0], true);
+                (format!("ail_map_i64_free({})", ptrs[0]), "void")
+            }
             "vec_i64_free" => {
                 self.mark_moved_if_ident(&args[0], true);
                 (format!("ail_vec_i64_free({})", ptrs[0]), "void")
@@ -7541,6 +7595,11 @@ impl<'a> Codegen<'a> {
         // Builtin methods on `str`
         if inner == "str" {
             let (call, ret) = match method {
+                // Identity: f-string results and string literals are
+                // `str`, so `.as_str()` on them must not fall through
+                // to the silent-0 unknown-method arm.
+                "as_str" => (rc.clone(), "str"),
+                "clone" | "to_string" => (format!("ail_string_from({})", rc), "String"),
                 "len" => (format!("ail_str_len({})", rc), "i64"),
                 "is_empty" => (format!("(ail_str_len({}) == 0)", rc), "bool"),
                 "eq" => {
@@ -7562,6 +7621,10 @@ impl<'a> Codegen<'a> {
                 }
                 _ => (format!("0 /* unknown str.{} */", method), "i64"),
             };
+            if self.is_owned_type(ret) {
+                let tmp = self.register_owned_tmp(ret, call);
+                return Ok((tmp, ret.to_string()));
+            }
             return Ok((call, ret.to_string()));
         }
 
