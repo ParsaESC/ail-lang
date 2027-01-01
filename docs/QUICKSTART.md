@@ -168,7 +168,11 @@ HTTP on `127.0.0.1` only.
   completion, go-to-definition, scope-aware references and document
   highlight (shadowing respected; `includeDeclaration` honored),
   rename with prepare support, document and workspace symbols,
-  signature help, formatting, semantic tokens, folding and selection
+  signature help, document and range formatting (the range expands
+  to whole lines and reuses the canonical formatter, so selected
+  lines match full formatting exactly; an already-formatted or
+  reversed range is a no-op and out-of-bounds positions clamp),
+  semantic tokens, folding and selection
   ranges, inlay hints (conservative inferred `let` types and
   parameter names at call sites of local functions), and code
   actions. Positions are UTF-16, correct after Persian/Arabic text

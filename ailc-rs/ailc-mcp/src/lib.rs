@@ -219,7 +219,34 @@ impl<'a> JsonParser<'a> {
                         let code = u32::from_str_radix(hex, 16)
                             .map_err(|_| "invalid \\u hex digits".to_string())?;
                         self.pos += 4;
-                        if let Some(ch) = char::from_u32(code) {
+                        if (0xD800..0xDC00).contains(&code) {
+                            // High surrogate: combine with a following
+                            // \uDC00-\uDFFF escape (clients that escape
+                            // astral chars, e.g. emoji, send pairs);
+                            // a lone surrogate becomes U+FFFD.
+                            let lo = if self.pos + 6 <= self.bytes.len()
+                                && &self.bytes[self.pos..self.pos + 2] == b"\\u"
+                            {
+                                std::str::from_utf8(
+                                    &self.bytes[self.pos + 2..self.pos + 6],
+                                )
+                                .ok()
+                                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                                .filter(|c| (0xDC00..0xE000).contains(c))
+                            } else {
+                                None
+                            };
+                            match lo {
+                                Some(lo) => {
+                                    self.pos += 6;
+                                    let cp = 0x10000
+                                        + ((code - 0xD800) << 10)
+                                        + (lo - 0xDC00);
+                                    out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                                }
+                                None => out.push('\u{FFFD}'),
+                            }
+                        } else if let Some(ch) = char::from_u32(code) {
                             out.push(ch);
                         } else {
                             out.push('\u{FFFD}');

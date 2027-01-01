@@ -46,6 +46,8 @@ tried to run, and highlighting keeps working.
 - **Document symbols** — full file outline (`Ctrl+Shift+O` / `Cmd+Shift+O`).
 - **Scope-aware references & highlight** — shadowing is respected, so
   same-named locals in other scopes/functions are not conflated.
+- **Formatting** — document and selection (range) formatting via the
+  canonical `ailc-rs fmt` engine; a selection expands to whole lines.
 - **Inlay hints** — inferred types on unannotated `let` bindings
   (only where certain from the initializer) and parameter names at
   call sites of local functions.

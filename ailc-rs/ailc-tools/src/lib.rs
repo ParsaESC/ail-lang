@@ -22,22 +22,45 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 /// affect indentation. Idempotent: `format_source(format_source(x)) ==
 /// format_source(x)`.
 pub fn format_source(source: &str) -> String {
+    format_source_mapped(source).0
+}
+
+/// `format_source` plus a line map for range formatting: `map[i]` is
+/// the index of the formatted line produced by input line `i` (input
+/// lines are `source.split('\n')`, so a CRLF line still counts once),
+/// or `None` when the line is dropped (collapsed/leading/trailing
+/// blank). Formatted line indices count content lines only, i.e.
+/// `formatted.split('\n')` without its final empty element. Every
+/// non-blank input line produces exactly one formatted line, so the
+/// map is monotonic and range formatting can reuse this engine
+/// verbatim instead of forking the rules.
+pub fn format_source_mapped(source: &str) -> (String, Vec<Option<usize>>) {
     let normalized = source.replace("\r\n", "\n");
     let mut out: Vec<String> = Vec::new();
+    // Input line that produced each output line (to unmap the
+    // trailing blank popped at the end).
+    let mut out_src: Vec<usize> = Vec::new();
+    let mut map: Vec<Option<usize>> = Vec::new();
     let mut indent: i64 = 0;
     let mut prev_blank = false;
     let mut in_block_comment = false;
 
-    for raw in normalized.split('\n') {
+    for (line_idx, raw) in normalized.split('\n').enumerate() {
         let stripped = raw.trim();
         if stripped.is_empty() {
             if !prev_blank && !out.is_empty() {
+                map.push(Some(out.len()));
                 out.push(String::new());
+                out_src.push(line_idx);
                 prev_blank = true;
+            } else {
+                map.push(None);
             }
             continue;
         }
         prev_blank = false;
+        map.push(Some(out.len()));
+        out_src.push(line_idx);
 
         // Dedent before leading closing braces (not inside block comments).
         let leading_closes = if in_block_comment {
@@ -111,10 +134,13 @@ pub fn format_source(source: &str) -> String {
 
     while out.last().map(|l| l.is_empty()).unwrap_or(false) {
         out.pop();
+        if let Some(src_line) = out_src.pop() {
+            map[src_line] = None;
+        }
     }
     let mut result = out.join("\n");
     result.push('\n');
-    result
+    (result, map)
 }
 
 // ── Linter ──────────────────────────────────────────────────────────────
