@@ -98,6 +98,11 @@ const WASI_BUILTINS: &[&str] = &[
     "map_i64_new", "map_i64_set", "map_i64_has", "map_i64_get",
     "map_i64_del", "map_i64_len", "map_i64_clear", "map_i64_clone",
     "map_i64_keys", "map_i64_free",
+    // filesystem over host-granted preopen (path_open under preopen fd)
+    "fs_read", "fs_read_to_string", "fs_read_string", "fs_write_string",
+    "fs_exists", "fs_remove", "fs_list_dir",
+    "fs_try_read_to_string", "fs_try_write_string", "fs_try_remove",
+    "fs_try_list_dir", "fs_last_error",
     // environment + process exit (args/environ/proc_exit imports)
     "argc", "argv", "env_args", "env_get", "env_has", "proc_exit",
     // time (clock_time_get; sleep via poll_oneoff)
@@ -251,7 +256,7 @@ fn wasi_check_fn(f: &FnDecl, builtins: &HashSet<String>, errs: &mut Vec<String>)
     // sockets in preview1 — so declaring them is denied outright,
     // including via std::fs/std::net imports (deny-by-default).
     for eff in &f.effects {
-        if eff == "fs" || eff == "net" {
+        if eff == "net" {
             errs.push(wasi_diag(f.line, f.col,
                 format!("capability @{} (fn `{}`) is not available on target wasm32-wasi", eff, f.name),
                 "remove the @fs/@net dependency, or build for native"));

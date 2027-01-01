@@ -974,3 +974,22 @@ This document separates what is **implemented & verified by execution**, **emitt
   host verified (wasmtime/wasmer/browser unverified), no CI wasm job
   yet. `make test` now also runs registry + WASI suites (WASI skips
   cleanly without clang-wasm32/node).
+
+## WASI @fs preopen (2027-01-01, slice/ail-wasi-fs-preopen)
+
+- **@fs now supported on wasm32-wasi** over a host-granted preopen:
+  relative paths resolve under the first preopened dir
+  (`path_open`/`fd_read`/`fd_write`/`path_filestat_get`/
+  `path_unlink_file`/`fd_readdir`); absolute paths, `..` components
+  and backslashes are denied lexically before any host call, and
+  symlink-follow is never requested on the final component. No
+  preopen granted = graceful empty/false + `fs_last_error`
+  (NOTCAPABLE), never a trap. `use std::fs` works on wasi.
+  Runner: `AIL_WASI_PREOPEN=<dir>` in tools/wasi/run.mjs (sole
+  preopen, guest /sandbox); tools/wasi/run-wasmtime.sh mirrors it
+  and skips cleanly without wasmtime. CI wasm32-wasi job prepared
+  in .github/workflows/ci.yml (local file only, not pushed).
+- **Remaining**: wasmtime execution unverified locally (absent in
+  dev VM); only first preopen visible; no mkdir/rename/append
+  builtins on wasi (none exist natively either for mkdir/rename);
+  intermediate-symlink resolution is host-sandbox-bound.

@@ -46,6 +46,31 @@ jobs:
           set -euo pipefail
           ./ailc-rs/target/ailc-rs fuzz-gen --seed 4180 --count 15000 | ./ailc-rs/target/ailc-rs fuzz-batch
 
+  wasm32-wasi:
+    name: wasm32-wasi (clang + Node WASI + wasmtime)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang (wasm32 target) and wasmtime
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq clang
+          curl -sSf https://wasmtime.dev/install.sh | bash
+          echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
+      - name: Build ailc-rs (zero-cargo)
+        run: sh ailc-rs/build.sh
+      - name: WASI differential suite (Node host, @fs preopen included)
+        run: sh tests-rs/check_wasi.sh
+      - name: wasmtime smoke (fs preopen roundtrip)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/wasi-sandbox
+          printf '@fs fn main() -> i64 { let w = fs_try_write_string("note.txt", "via wasmtime"); let s = fs_read_to_string("note.txt"); println(s.as_str()); return 0; }\n' > /tmp/fsprobe.ail
+          ./ailc-rs/target/ailc-rs build --target wasm32-wasi /tmp/fsprobe.ail -o /tmp/fsprobe.wasm
+          out=$(AIL_WASI_PREOPEN=/tmp/wasi-sandbox sh tools/wasi/run-wasmtime.sh /tmp/fsprobe.wasm)
+          echo "$out"
+          test "$out" = "via wasmtime"
+          test "$(cat /tmp/wasi-sandbox/note.txt)" = "via wasmtime"
+
   windows-x86_64:
     name: Windows x86_64 (windows-latest)
     runs-on: windows-latest

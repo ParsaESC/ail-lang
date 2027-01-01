@@ -4,9 +4,10 @@
 //   node tools/wasi/run.mjs <program.wasm> [args...]
 //
 // argv[0] is the .wasm path, matching native argv conventions.
-// The host environment is passed through. No filesystem preopens are
-// granted: AIL WASI modules have no @fs capability (docs/wasi.md), so
-// they neither need nor get directory access. Exit code is the
+// The host environment is passed through. Filesystem access is
+// deny-by-default: no preopen unless AIL_WASI_PREOPEN=<host dir> is
+// set, in which case that dir is the sole preopen (guest '/sandbox')
+// and @fs relative paths resolve under it (docs/wasi.md). Exit code is the
 // program's proc_exit/main-return code; a trap (e.g. bounds-check
 // abort) exits 134, mirroring native SIGABRT.
 import { readFileSync } from 'node:fs';
@@ -22,7 +23,7 @@ const wasi = new WASI({
   version: 'preview1',
   args: [wasmPath, ...args],
   env: process.env,
-  preopens: {},
+  preopens: process.env.AIL_WASI_PREOPEN ? { '/sandbox': process.env.AIL_WASI_PREOPEN } : {},
 });
 
 const bytes = readFileSync(wasmPath);

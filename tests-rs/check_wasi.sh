@@ -225,6 +225,62 @@ ERR=$(node --no-warnings tools/wasi/run.mjs "$TMP/panic.wasm" 2>&1 >/dev/null); 
 [ "$RC" = 1 ] && echo "$ERR" | grep -q "AIL PANIC" \
     && ok panic_overflow || { bad panic_overflow; echo "rc=$RC err=$ERR"; }
 
+# --- @fs over host-granted preopen (deny-by-default capability) -------
+# No preopen granted -> fs ops fail gracefully (empty/false + error code),
+# never trap. With AIL_WASI_PREOPEN=<dir> the runner grants that dir as
+# the sole preopen; relative paths resolve under it, absolute paths and
+# ".." escapes are denied by the runtime before any host call.
+cat > "$TMP/fsprobe.ail" <<'EOF'
+@fs fn main() -> i64 {
+    let w = fs_try_write_string("note.txt", "hello wasi fs");
+    println(f"write={w} err={fs_last_error()}");
+    let s = fs_try_read_to_string("note.txt");
+    println(f"read={s.as_str()} err={fs_last_error()}");
+    println(f"exists={fs_exists(\"note.txt\")} missing={fs_exists(\"nope.txt\")}");
+    let names = fs_try_list_dir(".");
+    println(f"list_len={vec_str_len(&names)} err={fs_last_error()}");
+    let esc = fs_try_read_to_string("../secret.txt");
+    println(f"escape_len={esc.len()} escape_err={fs_last_error()}");
+    let abs = fs_try_read_to_string("/etc/passwd");
+    println(f"abs_len={abs.len()} abs_err={fs_last_error()}");
+    println(f"remove={fs_try_remove(\"note.txt\")} gone={fs_exists(\"note.txt\")}");
+    return 0;
+}
+EOF
+if "$BIN" build --target wasm32-wasi "$TMP/fsprobe.ail" -o "$TMP/fsprobe.wasm" 2>"$TMP/build.err"; then
+    ok build_wasi_fs
+else
+    bad build_wasi_fs; cat "$TMP/build.err"
+fi
+mkdir -p "$TMP/sandbox/sub"
+printf 'top secret' > "$TMP/secret.txt"
+printf 'nested data' > "$TMP/sandbox/sub/inner.txt"
+FS_OUT=$(AIL_WASI_PREOPEN="$TMP/sandbox" node --no-warnings tools/wasi/run.mjs "$TMP/fsprobe.wasm" 2>/dev/null); FS_RC=$?
+echo "$FS_OUT" | grep -q "write=true err=0" && echo "$FS_OUT" | grep -q "read=hello wasi fs err=0" \
+    && echo "$FS_OUT" | grep -q "exists=true missing=false" \
+    && echo "$FS_OUT" | grep -q "escape_len=0" && ! echo "$FS_OUT" | grep -q "escape_err=0" \
+    && echo "$FS_OUT" | grep -q "abs_len=0" && ! echo "$FS_OUT" | grep -q "abs_err=0" \
+    && echo "$FS_OUT" | grep -q "remove=true gone=false" && [ "$FS_RC" = 0 ] \
+    && ok wasi_fs_preopen_roundtrip || { bad wasi_fs_preopen_roundtrip; echo "rc=$FS_RC out=$FS_OUT"; }
+[ ! -f "$TMP/sandbox/note.txt" ] && ok wasi_fs_remove_on_host || bad wasi_fs_remove_on_host
+# nested relative path under preopen
+printf '@fs fn main() -> i64 { let s = fs_read_to_string("sub/inner.txt"); println(s.as_str()); return 0; }\n' > "$TMP/fsnested.ail"
+"$BIN" build --target wasm32-wasi "$TMP/fsnested.ail" -o "$TMP/fsnested.wasm" 2>/dev/null
+NESTED=$(AIL_WASI_PREOPEN="$TMP/sandbox" node --no-warnings tools/wasi/run.mjs "$TMP/fsnested.wasm" 2>/dev/null)
+[ "$NESTED" = "nested data" ] && ok wasi_fs_nested_path || { bad wasi_fs_nested_path; echo "$NESTED"; }
+# no preopen: graceful failure, no trap, exit 0
+NOPRE=$(node --no-warnings tools/wasi/run.mjs "$TMP/fsprobe.wasm" 2>/dev/null); NOPRE_RC=$?
+echo "$NOPRE" | grep -q "write=false" && [ "$NOPRE_RC" = 0 ] \
+    && ok wasi_fs_no_preopen_graceful || { bad wasi_fs_no_preopen_graceful; echo "rc=$NOPRE_RC out=$NOPRE"; }
+# std::fs import now allowed on wasi (capability comes from host preopen)
+printf 'use std::fs;\n@fs fn main() -> i64 { let s = read_to_string("sub/inner.txt"); println(s.as_str()); return 0; }\n' > "$TMP/fsstd.ail"
+if "$BIN" build --target wasm32-wasi "$TMP/fsstd.ail" -o "$TMP/fsstd.wasm" 2>"$TMP/build.err"; then
+    STD_OUT=$(AIL_WASI_PREOPEN="$TMP/sandbox" node --no-warnings tools/wasi/run.mjs "$TMP/fsstd.wasm" 2>/dev/null)
+    [ "$STD_OUT" = "nested data" ] && ok wasi_std_fs_import || { bad wasi_std_fs_import; echo "$STD_OUT"; }
+else
+    bad wasi_std_fs_import; cat "$TMP/build.err"
+fi
+
 # --- deny-by-default: unsupported capability = E0603, no .wasm --------
 deny() {
     # $1 name, $2 source, $3 substring expected in diagnostic
@@ -238,7 +294,6 @@ deny() {
         bad "deny_$1"; echo "rc=$RC out=$OUT"
     fi
 }
-deny fs '@fs fn main() -> i64 { let s = fs_read_to_string("x.txt"); println(s.as_str()); return 0; }' "fs"
 deny net '@net fn main() -> i64 { let fd = net_tcp_connect("127.0.0.1", 80, 1000); return fd; }' "net"
 deny proc_run '@proc fn main() -> i64 { return proc_run("true"); }' "proc_run"
 deny spawn 'fn main() -> i64 { spawn { println("x"); } return 0; }' "spawn"
@@ -249,7 +304,7 @@ deny libm 'fn main() -> i64 { println(sin(1.0)); return 0; }' "sin"
 deny arena '@unsafe fn main() -> i64 { let a = arena_new(1024); return 0; }' "arena"
 
 # emit-c --target validates too (diagnostic before any C is written)
-printf '@fs fn main() -> i64 { let s = fs_read_to_string("x"); return s.len(); }\n' > "$TMP/deny.ail"
+printf '@net fn main() -> i64 { let fd = net_tcp_connect("127.0.0.1", 80, 1000); return fd; }\n' > "$TMP/deny.ail"
 OUT=$("$BIN" emit-c --target wasm32-wasi "$TMP/deny.ail" 2>&1); RC=$?
 [ "$RC" != 0 ] && echo "$OUT" | grep -q "E0603" && ok emit_c_target_validates || { bad emit_c_target_validates; echo "$OUT"; }
 OUT=$("$BIN" emit-c --target wasm32-wasi "$TMP/hello.ail" 2>&1); RC=$?

@@ -563,6 +563,22 @@ bool ail_string_eq(const AilString* a, const AilString* b);
 bool ail_string_eq_str(const AilString* a, const char* b);
 void ail_string_free(AilString* s);
 
+/* ── Filesystem over host-granted preopen (@fs) ──────────────────
+ * Relative paths only, resolved under the first preopened directory;
+ * absolute paths and ".." escapes are denied (error set, empty/false
+ * returned). With no preopen granted every op fails gracefully. */
+char* ail_fs_read_to_string(const char* path);
+AilString ail_fs_read_string(const char* path);
+AilString ail_fs_try_read_string(const char* path);
+bool ail_fs_write_string(const char* path, const char* content);
+bool ail_fs_try_write_string(const char* path, const char* content);
+bool ail_fs_exists(const char* path);
+bool ail_fs_remove(const char* path);
+bool ail_fs_try_remove(const char* path);
+AilVecStr ail_fs_list_dir(const char* path);
+AilVecStr ail_fs_try_list_dir(const char* path);
+int64_t ail_fs_last_error(void);
+
 /* ── Environment + process exit (args/environ/proc_exit) ─────── */
 AilVecStr ail_env_args(void);
 AilString ail_env_get(const char* key);
@@ -618,6 +634,7 @@ int64_t ail_str_char_len(const char* s, int64_t idx);
 bool ail_str_is_i64(const char* s);
 int64_t ail_str_parse_i64(const char* s);
 int64_t ail_str_hash(const char* s);
+int64_t ail_count_lines(const char* s);
 int64_t ail_count_words(const char* s);
 
 

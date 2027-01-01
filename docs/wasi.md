@@ -22,8 +22,12 @@ imports. No libc and no wasi-sdk are required; the only build
 dependency beyond `ailc-rs` is a clang with the wasm32 target
 (`AIL_CLANG` overrides the binary name). The module exports `_start`
 and `memory` (a standard WASI command module) and runs under any
-preview1 host; verification here used Node 24's WASI host
-(`tools/wasi/run.mjs`, which grants **no** filesystem preopens).
+preview1 host; verification here used Node 24's WASI host (`tools/wasi/run.mjs`:
+no preopen by default; `AIL_WASI_PREOPEN=<dir>` grants that dir as
+the sole preopen). `tools/wasi/run-wasmtime.sh` does the same under
+wasmtime and skips cleanly when wasmtime is absent; CI prep for a
+wasm32-wasi job (clang + Node suite + wasmtime smoke) is in
+`.github/workflows/ci.yml`.
 
 Pure-compute runtime sections (Vec/Map/String, deterministic rand,
 hex/base64, bounded JSON, `str_*`) are adapted from the native
@@ -43,7 +47,7 @@ fn/builtin and line — never emitted as a stub, never a link error.
 | `@env` | `args_sizes_get`/`args_get`, `environ_sizes_get`/`environ_get` | supported (`argc`/`argv`/`env_args`/`env_get`/`env_has`) |
 | `@proc` | `proc_exit` only | reduced: `proc_exit` supported; `proc_run`/`proc_exec`/`py_*` denied (E0603) |
 | `@unsafe` | — | reduced: no arena/slab (`arena_*` denied, E0603); `extern "C"` denied |
-| `@fs` | would need host-granted preopens (`path_open` under a preopened dir) | **denied** (E0603), including via `use std::fs` |
+| `@fs` | host-granted preopen (`path_open` under first preopened dir) | supported: relative paths only; absolute/`..` denied lexically, no symlink-follow on final component; no preopen = graceful empty/false + `fs_last_error` |
 | `@net` | preview1 has no sockets | **denied** (E0603), including via `use std::net` |
 
 stdout/stderr (`fd_write`), clocks (`clock_time_get`; `time_sleep_ms`
@@ -90,8 +94,9 @@ imported fns are never called, because codegen emits every merged fn.
 - `json_get_f64`/`str_parse_i64` use hand-written parsers (no libc
   `strtod`/`strtoll`): i64 parsing is exact; f64 parsing may differ
   by 1 ulp from libc on hard cases.
-- No stdin builtin exists in AIL, so `fd_read` is unused; no
-  filesystem, network, threads, signals, or environment mutation.
+- No stdin builtin exists in AIL; `fd_read` serves @fs file reads.
+  No network, threads, signals, or environment mutation. @fs sees
+  only the first preopen; `env_cwd` remains denied.
 - A program with no `main` fails at link time (undefined `main`),
   as on native.
 
@@ -103,10 +108,14 @@ wasm32-wasi and compare stdout + exit code under Node WASI —
 compute/fib, Vec/Map/String methods, closures/HOF, generic
 Vec/HashMap + sort, f64 formatting edges, JSON/hex/base64, rand
 stream, args+env, sleep timing, 200k-element allocation (memory
-growth), exit codes, panic path — plus E0603 deny tests for
-fs/net/proc_run/spawn/extern/tensor/libm/arena, `emit-c --target`
+growth), exit codes, panic path — @fs preopen roundtrip (write/read/exists/list/remove, nested path,
+`..`/absolute escape denied, no-preopen graceful, `use std::fs`),
+plus E0603 deny tests for net/proc_run/spawn/extern/tensor/libm/arena, `emit-c --target`
 validation, unknown-target rejection, and native-build regression.
 
-Unverified: non-Node WASI hosts (wasmtime/wasmer not installed in
-the dev VM), browser execution, size/perf vs native, and CI
-coverage (no wasm job yet).
+Unverified: wasmtime execution locally (not installed in the dev VM;
+CI job prepared, run-wasmtime.sh skips cleanly), browser execution,
+size/perf vs native. Symlink-escape defence is lexical + no
+final-component symlink-follow + host capability sandbox; a host
+that resolves intermediate symlinks outside the preopen would still
+be bound by its own sandbox, not by AIL.

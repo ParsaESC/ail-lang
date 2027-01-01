@@ -1843,3 +1843,186 @@ void _start(void) {
     int rc = main(g_argc, g_argv);
     wasi_proc_exit((uint32_t)rc);
 }
+
+/* ── Filesystem over host-granted preopen (@fs) ────────────────────
+ * Capability model: the host grants zero or more preopened dirs.
+ * AIL paths are relative and resolve under the FIRST preopen; the
+ * runtime lexically denies absolute paths and any ".." component
+ * before any host call, and never requests symlink-follow on the
+ * final component, so a symlink inside the sandbox cannot be used
+ * to read/write outside it through these builtins. The host's own
+ * capability sandbox is the second line of defence. With no preopen
+ * every op fails gracefully (empty/false + fs_last_error), matching
+ * native error semantics — never a trap. */
+typedef struct { const void* buf; uint32_t buf_len; } wasi_ciovec_t;
+__attribute__((import_module("wasi_snapshot_preview1"), import_name("fd_prestat_get")))
+wasi_errno_t wasi_fd_prestat_get(wasi_fd_t fd, void* buf);
+__attribute__((import_module("wasi_snapshot_preview1"), import_name("path_open")))
+wasi_errno_t wasi_path_open(wasi_fd_t dirfd, uint32_t dirflags, const char* path,
+    uint32_t path_len, uint32_t oflags, uint64_t rights_base,
+    uint64_t rights_inheriting, uint32_t fdflags, wasi_fd_t* opened);
+__attribute__((import_module("wasi_snapshot_preview1"), import_name("fd_read")))
+wasi_errno_t wasi_fd_read(wasi_fd_t fd, const wasi_iovec_t* iovs, uint32_t iovs_len, uint32_t* nread);
+__attribute__((import_module("wasi_snapshot_preview1"), import_name("fd_close")))
+wasi_errno_t wasi_fd_close(wasi_fd_t fd);
+__attribute__((import_module("wasi_snapshot_preview1"), import_name("path_filestat_get")))
+wasi_errno_t wasi_path_filestat_get(wasi_fd_t fd, uint32_t flags, const char* path, uint32_t path_len, void* buf);
+__attribute__((import_module("wasi_snapshot_preview1"), import_name("path_unlink_file")))
+wasi_errno_t wasi_path_unlink_file(wasi_fd_t fd, const char* path, uint32_t path_len);
+__attribute__((import_module("wasi_snapshot_preview1"), import_name("fd_readdir")))
+wasi_errno_t wasi_fd_readdir(wasi_fd_t fd, void* buf, uint32_t buf_len, uint64_t cookie, uint32_t* bufused);
+
+#define WASI_ERR_NOENT 44
+#define WASI_ERR_INVAL 28
+#define WASI_ERR_NOTCAPABLE 76
+#define WASI_RIGHT_FD_READ (1ull << 1)
+#define WASI_RIGHT_FD_WRITE (1ull << 6)
+#define WASI_RIGHT_PATH_OPEN (1ull << 13)
+#define WASI_RIGHT_FD_READDIR (1ull << 14)
+#define WASI_RIGHT_PATH_FILESTAT_GET (1ull << 18)
+#define WASI_RIGHT_PATH_UNLINK_FILE (1ull << 26)
+#define WASI_O_CREAT 1
+#define WASI_O_DIRECTORY 2
+#define WASI_O_TRUNC 8
+
+static int64_t g_fs_last_error = 0;
+int64_t ail_fs_last_error(void) { return g_fs_last_error; }
+static void fs_set_err(wasi_errno_t e) { g_fs_last_error = (int64_t)e; }
+
+/* First preopen fd (3,4,...), or -1 when the host granted none. */
+static int64_t fs_preopen_fd(void) {
+    static int64_t cached = -2;
+    if (cached != -2) return cached;
+    cached = -1;
+    for (wasi_fd_t fd = 3; fd < 64; fd++) {
+        unsigned char prestat[8];
+        if (wasi_fd_prestat_get(fd, prestat) == 0 && prestat[0] == 0) { cached = (int64_t)fd; break; }
+    }
+    return cached;
+}
+/* Lexical sandbox check: relative, non-empty, no ".." component, no
+ * backslash (Windows separator smuggling), no NUL (C string anyway). */
+static bool fs_path_ok(const char* path) {
+    if (!path || !*path) return false;
+    if (path[0] == '/') return false;
+    const char* p = path;
+    while (*p) {
+        const char* start = p;
+        while (*p && *p != '/') { if (*p == '\\') return false; p++; }
+        size_t n = (size_t)(p - start);
+        if (n == 2 && start[0] == '.' && start[1] == '.') return false;
+        if (*p == '/') p++;
+    }
+    return true;
+}
+/* Resolve "." (preopen root) for list_dir; other paths as-is. */
+static bool fs_open(const char* path, uint32_t oflags, uint64_t rights, wasi_fd_t* out) {
+    int64_t pre = fs_preopen_fd();
+    if (pre < 0) { fs_set_err(WASI_ERR_NOTCAPABLE); return false; }
+    if (!fs_path_ok(path)) { fs_set_err(WASI_ERR_INVAL); return false; }
+    size_t n = 0; while (path[n]) n++;
+    wasi_errno_t e = wasi_path_open((wasi_fd_t)pre, 0, path, (uint32_t)n,
+        oflags, rights, rights, 0, out);
+    if (e != 0) { fs_set_err(e); return false; }
+    fs_set_err(0);
+    return true;
+}
+AilString ail_fs_try_read_string(const char* path) {
+    AilString out = ail_string_new("");
+    wasi_fd_t fd;
+    if (!fs_open(path, 0, WASI_RIGHT_FD_READ, &fd)) return out;
+    char chunk[4096];
+    for (;;) {
+        wasi_iovec_t iov = { chunk, sizeof(chunk) - 1 };
+        uint32_t nread = 0;
+        wasi_errno_t e = wasi_fd_read(fd, &iov, 1, &nread);
+        if (e != 0) { fs_set_err(e); wasi_fd_close(fd); ail_string_clear(&out); return out; }
+        if (nread == 0) break;
+        chunk[nread] = 0;
+        ail_string_push_str(&out, chunk);
+    }
+    wasi_fd_close(fd);
+    fs_set_err(0);
+    return out;
+}
+AilString ail_fs_read_string(const char* path) { return ail_fs_try_read_string(path); }
+char* ail_fs_read_to_string(const char* path) {
+    AilString s = ail_fs_try_read_string(path);
+    const char* c = ail_string_as_str(&s);
+    size_t n = 0; while (c[n]) n++;
+    char* dup = (char*)malloc(n + 1);
+    for (size_t i = 0; i <= n; i++) dup[i] = c[i];
+    return dup;
+}
+bool ail_fs_try_write_string(const char* path, const char* content) {
+    if (!content) content = "";
+    wasi_fd_t fd;
+    if (!fs_open(path, WASI_O_CREAT | WASI_O_TRUNC, WASI_RIGHT_FD_WRITE, &fd)) return false;
+    size_t n = 0; while (content[n]) n++;
+    size_t off = 0;
+    while (off < n) {
+        wasi_ciovec_t iov = { content + off, (uint32_t)(n - off) };
+        uint32_t written = 0;
+        wasi_errno_t e = wasi_fd_write(fd, (const wasi_iovec_t*)&iov, 1, &written);
+        if (e != 0 || written == 0) { fs_set_err(e ? e : WASI_ERR_INVAL); wasi_fd_close(fd); return false; }
+        off += written;
+    }
+    wasi_errno_t e = wasi_fd_close(fd);
+    if (e != 0) { fs_set_err(e); return false; }
+    fs_set_err(0);
+    return true;
+}
+bool ail_fs_write_string(const char* path, const char* content) {
+    return ail_fs_try_write_string(path, content);
+}
+bool ail_fs_exists(const char* path) {
+    int64_t pre = fs_preopen_fd();
+    if (pre < 0) { fs_set_err(WASI_ERR_NOTCAPABLE); return false; }
+    if (!fs_path_ok(path)) { fs_set_err(WASI_ERR_INVAL); return false; }
+    unsigned char statbuf[64];
+    size_t n = 0; while (path[n]) n++;
+    wasi_errno_t e = wasi_path_filestat_get((wasi_fd_t)pre, 0, path, (uint32_t)n, statbuf);
+    fs_set_err(e);
+    return e == 0;
+}
+bool ail_fs_try_remove(const char* path) {
+    int64_t pre = fs_preopen_fd();
+    if (pre < 0) { fs_set_err(WASI_ERR_NOTCAPABLE); return false; }
+    if (!fs_path_ok(path)) { fs_set_err(WASI_ERR_INVAL); return false; }
+    size_t n = 0; while (path[n]) n++;
+    wasi_errno_t e = wasi_path_unlink_file((wasi_fd_t)pre, path, (uint32_t)n);
+    fs_set_err(e);
+    return e == 0;
+}
+bool ail_fs_remove(const char* path) { return ail_fs_try_remove(path); }
+AilVecStr ail_fs_try_list_dir(const char* path) {
+    AilVecStr out = ail_vec_str_new();
+    wasi_fd_t fd;
+    if (!fs_open(path, WASI_O_DIRECTORY, WASI_RIGHT_FD_READDIR, &fd)) return out;
+    static unsigned char buf[8192];
+    uint64_t cookie = 0;
+    for (;;) {
+        uint32_t used = 0;
+        wasi_errno_t e = wasi_fd_readdir(fd, buf, sizeof(buf), cookie, &used);
+        if (e != 0) { fs_set_err(e); wasi_fd_close(fd); ail_vec_str_clear(&out); return out; }
+        if (used == 0) break;
+        uint32_t off = 0;
+        while (off + 24 <= used) {
+            uint64_t next; __builtin_memcpy(&next, buf + off, 8);
+            uint32_t namlen; __builtin_memcpy(&namlen, buf + off + 16, 4);
+            if (off + 24 + namlen > used) { off = used; break; } /* partial tail: refetch */
+            char name[512];
+            uint32_t m = namlen < sizeof(name) - 1 ? namlen : sizeof(name) - 1;
+            __builtin_memcpy(name, buf + off + 24, m); name[m] = 0;
+            if (!(m == 1 && name[0] == '.') && !(m == 2 && name[0] == '.' && name[1] == '.'))
+                ail_vec_str_push(&out, name);
+            cookie = next;
+            off += 24 + namlen;
+        }
+        if (used < sizeof(buf)) break;
+    }
+    wasi_fd_close(fd);
+    fs_set_err(0);
+    return out;
+}
+AilVecStr ail_fs_list_dir(const char* path) { return ail_fs_try_list_dir(path); }
