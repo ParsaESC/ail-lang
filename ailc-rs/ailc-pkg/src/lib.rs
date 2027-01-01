@@ -23,6 +23,9 @@ pub struct DepSpec {
     pub name: String,
     pub path: String,
     pub version: String,
+    /// False when `version` is the 0.1.0 default (field omitted): an
+    /// omitted version is not a constraint and is never checked.
+    pub version_explicit: bool,
     pub source: DepSource,
 }
 
@@ -94,8 +97,19 @@ fn esc_json(s: &str) -> String {
 }
 
 pub fn format_pkg_error_json(msg: &str, line: usize, fix: &str) -> String {
+    format_pkg_error_json_code(msg, line, fix, pkg_error_code(msg))
+}
+
+/// Compact diagnostic code for a package error: E0502 for version
+/// conflicts (diamond deps resolving one name two ways), E0501 otherwise.
+pub fn pkg_error_code(msg: &str) -> &'static str {
+    if msg.starts_with("version conflict") { "E0502" } else { "E0501" }
+}
+
+pub fn format_pkg_error_json_code(msg: &str, line: usize, fix: &str, code: &str) -> String {
     format!(
-        "{{\"ok\":false,\"e\":[{{\"c\":\"E0501\",\"l\":{},\"col\":1,\"m\":\"{}\",\"fix\":\"{}\"}}]}}",
+        "{{\"ok\":false,\"e\":[{{\"c\":\"{}\",\"l\":{},\"col\":1,\"m\":\"{}\",\"fix\":\"{}\"}}]}}",
+        code,
         line.max(1),
         esc_json(msg),
         esc_json(fix)
@@ -550,6 +564,7 @@ pub fn parse_manifest_str(content: &str) -> Result<Manifest, (usize, String)> {
                         ));
                     }
                 }
+                let dep_ver_explicit = tbl.contains_key("version");
                 let dep_ver = tbl
                     .get("version")
                     .cloned()
@@ -618,6 +633,7 @@ pub fn parse_manifest_str(content: &str) -> Result<Manifest, (usize, String)> {
                         name: key.to_string(),
                         path: dep_path,
                         version: dep_ver,
+                        version_explicit: dep_ver_explicit,
                         source,
                     },
                 );
@@ -642,13 +658,11 @@ pub fn parse_manifest_str(content: &str) -> Result<Manifest, (usize, String)> {
         return Err((1, format!("unsafe 'build.entry' path '{}': must stay inside project directory", entry)));
     }
     for (dep_k, dep_v) in dependencies.iter_mut() {
-        if matches!(dep_v.source, DepSource::Registry { .. }) {
-            solver::Constraint::parse(&dep_v.version)
-                .map_err(|m| (1, format!("dependency '{}': {}", dep_k, m)))?;
-        } else {
-            validate_version(&dep_v.version)
-                .map_err(|m| (1, format!("dependency '{}': {}", dep_k, m)))?;
-        }
+        // Every source kind accepts a semver constraint (bare = exact);
+        // it is checked against the resolved package version at lock
+        // time, so a path/git dep can no longer drift silently.
+        solver::Constraint::parse(&dep_v.version)
+            .map_err(|m| (1, format!("dependency '{}': {}", dep_k, m)))?;
         match &mut dep_v.source {
             DepSource::Path => {
                 if dep_v.path.contains('\0') || Path::new(&dep_v.path).is_absolute() {
@@ -1332,11 +1346,63 @@ pub fn publish_dry_run(project_dir: &Path) -> Result<PublishReport, String> {
     })
 }
 
+/// Who resolved a package name, and to what. One name = one version =
+/// one source tree in a lockfile; a second, different resolution is a
+/// version conflict (E0502), never a silent overwrite.
+#[derive(Clone)]
+struct Provenance {
+    version: String,
+    source: String,
+    canon: PathBuf,
+    requirer: String,
+    constraint: String,
+}
+
+fn check_constraint(dep_name: &str, dep: &DepSpec, eff_version: &str, requirer: &str) -> Result<(), String> {
+    if !dep.version_explicit {
+        return Ok(());
+    }
+    let c = solver::Constraint::parse(&dep.version)?;
+    let v = solver::Version::parse(eff_version)
+        .map_err(|_| format!("dependency '{}' has unparseable version '{}'", dep_name, eff_version))?;
+    if c.satisfies(&v) {
+        Ok(())
+    } else {
+        Err(format!(
+            "version conflict for '{}': {} requires {} {}, but resolved version is {}",
+            dep_name, requirer, dep_name, dep.version, eff_version
+        ))
+    }
+}
+
+fn check_provenance(
+    provenance: &mut BTreeMap<String, Provenance>,
+    dep_name: &str,
+    prov: Provenance,
+) -> Result<bool, String> {
+    match provenance.get(dep_name) {
+        None => {
+            provenance.insert(dep_name.to_string(), prov);
+            Ok(true)
+        }
+        Some(prev) if prev.version == prov.version && prev.source == prov.source && prev.canon == prov.canon => {
+            Ok(false)
+        }
+        Some(prev) => Err(format!(
+            "version conflict for '{}': {} requires {} {} (resolved {}), but {} requires {} {} (resolved {}); one version per package, align the constraints",
+            dep_name, prev.requirer, dep_name, prev.constraint, prev.version,
+            prov.requirer, dep_name, prov.constraint, prov.version
+        )),
+    }
+}
+
 fn collect_transitive_deps(
     base_dir: &Path,
     manifest: &Manifest,
+    requirer: &str,
     visited: &mut HashSet<PathBuf>,
     entries: &mut BTreeMap<String, LockEntry>,
+    provenance: &mut BTreeMap<String, Provenance>,
     search_paths: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     for (dep_name, dep) in &manifest.dependencies {
@@ -1350,7 +1416,6 @@ fn collect_transitive_deps(
             ));
         }
         let canon = fs::canonicalize(&dep_dir).unwrap_or_else(|_| dep_dir.clone());
-        // Add dep_dir and dep_dir/src to search_paths
         if !search_paths.contains(&canon) {
             search_paths.push(canon.clone());
         }
@@ -1359,25 +1424,46 @@ fn collect_transitive_deps(
             search_paths.push(src_sub);
         }
 
-        if !visited.insert(canon.clone()) {
-            continue;
-        }
-
         let dep_manifest_path = canon.join("ail.toml");
         let (eff_version, dep_manifest_opt) = if dep_manifest_path.is_file() {
             let dm = parse_manifest(&dep_manifest_path)
                 .map_err(|(l, m)| format!("{}:{}: {}", dep_manifest_path.display(), l, m))?;
             (dm.version.clone(), Some(dm))
+        } else if dep.version_explicit
+            && !solver::Constraint::parse(&dep.version).map(|c| c.is_exact()).unwrap_or(false)
+        {
+            return Err(format!(
+                "dependency '{}': constraint '{}' cannot be verified, {} has no ail.toml",
+                dep_name,
+                dep.version,
+                canon.display()
+            ));
         } else {
             (dep.version.clone(), None)
         };
+        check_constraint(dep_name, dep, &eff_version, requirer)?;
+        let is_new = check_provenance(
+            provenance,
+            dep_name,
+            Provenance {
+                version: eff_version.clone(),
+                source: dep_source.clone(),
+                canon: canon.clone(),
+                requirer: requirer.to_string(),
+                constraint: if dep.version_explicit { dep.version.clone() } else { "*".to_string() },
+            },
+        )?;
+
+        if !is_new || !visited.insert(canon.clone()) {
+            continue;
+        }
 
         let (sha256, files) = hash_package_dir(&canon)?;
         entries.insert(
             dep_name.clone(),
             LockEntry {
                 name: dep_name.clone(),
-                version: eff_version,
+                version: eff_version.clone(),
                 path: if dep_source.is_empty() {
                     dep.path.replace('\\', "/")
                 } else {
@@ -1390,7 +1476,8 @@ fn collect_transitive_deps(
         );
 
         if let Some(dm) = dep_manifest_opt {
-            collect_transitive_deps(&canon, &dm, visited, entries, search_paths)?;
+            let child_requirer = format!("{}@{}", dep_name, eff_version);
+            collect_transitive_deps(&canon, &dm, &child_requirer, visited, entries, provenance, search_paths)?;
         }
     }
     Ok(())
@@ -1426,11 +1513,25 @@ pub fn compute_lockfile(project_dir: &Path) -> Result<(Lockfile, Vec<PathBuf>), 
         },
     );
 
+    let mut provenance: BTreeMap<String, Provenance> = BTreeMap::new();
+    provenance.insert(
+        manifest.name.clone(),
+        Provenance {
+            version: manifest.version.clone(),
+            source: String::new(),
+            canon: canon_root.clone(),
+            requirer: "root".to_string(),
+            constraint: manifest.version.clone(),
+        },
+    );
+    let root_requirer = format!("{}@{}", manifest.name, manifest.version);
     collect_transitive_deps(
         &canon_root,
         &manifest,
+        &root_requirer,
         &mut visited,
         &mut entries,
+        &mut provenance,
         &mut search_paths,
     )?;
 
@@ -1637,4 +1738,294 @@ pub fn load_workspace(project_dir: &Path, locked: bool) -> Result<WorkspaceConte
         entry_file,
         search_paths,
     })
+}
+
+// ── `ailc-rs pkg tree` / `ailc-rs pkg audit` ─────────────────────────────
+
+#[derive(Debug, Clone)]
+pub struct PkgNode {
+    pub name: String,
+    pub version: String,
+    pub constraint: String,
+    pub source: String, // "root" | "path" | "git" | "registry"
+    pub deduped: bool,
+    pub children: Vec<PkgNode>,
+}
+
+fn dep_source_kind(dep: &DepSpec) -> &'static str {
+    match dep.source {
+        DepSource::Path => "path",
+        DepSource::Git { .. } => "git",
+        DepSource::Registry { .. } => "registry",
+    }
+}
+
+fn build_tree_node(
+    base_dir: &Path,
+    manifest: &Manifest,
+    name: &str,
+    constraint: &str,
+    source: &str,
+    expanded: &mut HashSet<PathBuf>,
+    provenance: &mut BTreeMap<String, Provenance>,
+) -> Result<PkgNode, String> {
+    let requirer = format!("{}@{}", name, manifest.version);
+    let mut children = Vec::new();
+    for (dep_name, dep) in &manifest.dependencies {
+        let (dep_dir, dep_source) = resolve_dep_dir(base_dir, dep)
+            .map_err(|e| format!("dependency '{}': {}", dep_name, e))?;
+        if !dep_dir.is_dir() {
+            return Err(format!(
+                "dependency '{}' path not found: {}",
+                dep_name,
+                dep_dir.display()
+            ));
+        }
+        let canon = fs::canonicalize(&dep_dir).unwrap_or_else(|_| dep_dir.clone());
+        let dep_manifest_path = canon.join("ail.toml");
+        let (eff_version, dep_manifest) = if dep_manifest_path.is_file() {
+            let dm = parse_manifest(&dep_manifest_path)
+                .map_err(|(l, m)| format!("{}:{}: {}", dep_manifest_path.display(), l, m))?;
+            (dm.version.clone(), dm)
+        } else {
+            (
+                dep.version.clone(),
+                Manifest {
+                    name: dep_name.clone(),
+                    version: dep.version.clone(),
+                    edition: String::new(),
+                    entry: String::new(),
+                    release: false,
+                    registry_index: None,
+                    dependencies: BTreeMap::new(),
+                },
+            )
+        };
+        check_constraint(dep_name, dep, &eff_version, &requirer)?;
+        let is_new = check_provenance(
+            provenance,
+            dep_name,
+            Provenance {
+                version: eff_version.clone(),
+                source: dep_source,
+                canon: canon.clone(),
+                requirer: requirer.clone(),
+                constraint: if dep.version_explicit { dep.version.clone() } else { "*".to_string() },
+            },
+        )?;
+        let dep_constraint = if dep.version_explicit { dep.version.clone() } else { "*".to_string() };
+        if !is_new || !expanded.insert(canon.clone()) {
+            children.push(PkgNode {
+                name: dep_name.clone(),
+                version: eff_version,
+                constraint: dep_constraint,
+                source: dep_source_kind(dep).to_string(),
+                deduped: true,
+                children: Vec::new(),
+            });
+            continue;
+        }
+        children.push(build_tree_node(
+            &canon,
+            &dep_manifest,
+            dep_name,
+            &dep_constraint,
+            dep_source_kind(dep),
+            expanded,
+            provenance,
+        )?);
+    }
+    Ok(PkgNode {
+        name: name.to_string(),
+        version: manifest.version.clone(),
+        constraint: constraint.to_string(),
+        source: source.to_string(),
+        deduped: false,
+        children,
+    })
+}
+
+/// Resolved dependency tree. Fails (E0502) on a diamond conflict instead
+/// of printing a tree that quietly picked one side.
+pub fn pkg_tree(project_dir: &Path) -> Result<PkgNode, String> {
+    let manifest_path = project_dir.join("ail.toml");
+    let manifest = parse_manifest(&manifest_path)
+        .map_err(|(l, m)| format!("{}:{}: {}", manifest_path.display(), l, m))?;
+    let canon_root = fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+    let mut expanded = HashSet::new();
+    expanded.insert(canon_root.clone());
+    let mut provenance: BTreeMap<String, Provenance> = BTreeMap::new();
+    provenance.insert(
+        manifest.name.clone(),
+        Provenance {
+            version: manifest.version.clone(),
+            source: String::new(),
+            canon: canon_root,
+            requirer: "root".to_string(),
+            constraint: manifest.version.clone(),
+        },
+    );
+    build_tree_node(
+        project_dir,
+        &manifest,
+        &manifest.name.clone(),
+        &manifest.version.clone(),
+        "root",
+        &mut expanded,
+        &mut provenance,
+    )
+}
+
+pub fn render_pkg_tree_text(node: &PkgNode) -> String {
+    fn walk(node: &PkgNode, prefix: &str, is_last: bool, is_root: bool, out: &mut String) {
+        let branch = if is_root { "" } else if is_last { "└── " } else { "├── " };
+        let mut line = format!("{}{}{} {}", prefix, branch, node.name, node.version);
+        if !is_root && node.constraint != node.version {
+            line.push_str(&format!(" ({})", node.constraint));
+        }
+        if node.source != "root" && node.source != "path" {
+            line.push_str(&format!(" [{}]", node.source));
+        }
+        if node.deduped {
+            line.push_str(" (*)");
+        }
+        out.push_str(&line);
+        out.push('\n');
+        let child_prefix = if is_root {
+            String::new()
+        } else if is_last {
+            format!("{}    ", prefix)
+        } else {
+            format!("{}│   ", prefix)
+        };
+        let n = node.children.len();
+        for (i, child) in node.children.iter().enumerate() {
+            walk(child, &child_prefix, i + 1 == n, false, out);
+        }
+    }
+    let mut out = String::new();
+    walk(node, "", true, true, &mut out);
+    out
+}
+
+pub fn render_pkg_tree_json(node: &PkgNode) -> String {
+    fn node_json(node: &PkgNode) -> String {
+        let kids: Vec<String> = node.children.iter().map(node_json).collect();
+        format!(
+            "{{\"name\":\"{}\",\"version\":\"{}\",\"constraint\":\"{}\",\"source\":\"{}\",\"deduped\":{},\"children\":[{}]}}",
+            esc_json(&node.name),
+            esc_json(&node.version),
+            esc_json(&node.constraint),
+            esc_json(&node.source),
+            node.deduped,
+            kids.join(",")
+        )
+    }
+    format!("{{\"ok\":true,\"tree\":{}}}", node_json(node))
+}
+
+#[derive(Debug, Clone)]
+pub struct AuditFinding {
+    pub code: &'static str,
+    pub package: String,
+    pub message: String,
+}
+
+/// Fails-closed audit: a missing/unparseable lockfile, lock drift
+/// (including a tampered dependency), an unpinned remote source, or a
+/// version conflict are findings, never a pass. Never writes ail.lock.
+pub fn pkg_audit(project_dir: &Path) -> Vec<AuditFinding> {
+    let mut findings: Vec<AuditFinding> = Vec::new();
+    let mut push = |code: &'static str, package: &str, message: String| {
+        findings.push(AuditFinding { code, package: package.to_string(), message });
+    };
+    let computed = match compute_lockfile(project_dir) {
+        Ok((lock, _)) => Some(lock),
+        Err(e) => {
+            push(pkg_error_code(&e), "", e);
+            None
+        }
+    };
+    let lock_path = project_dir.join("ail.lock");
+    if !lock_path.is_file() {
+        push("E0503", "", format!("ail.lock missing in {}: run `ailc-rs lock`", project_dir.display()));
+        return findings;
+    }
+    let existing = match fs::read_to_string(&lock_path)
+        .map_err(|e| e.to_string())
+        .and_then(|t| parse_lockfile_str(&t))
+    {
+        Ok(l) => l,
+        Err(e) => {
+            push("E0503", "", format!("ail.lock unparseable: {}", e));
+            return findings;
+        }
+    };
+    // Duplicate names at different versions inside the lockfile itself.
+    let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
+    for pkg in &existing.packages {
+        if let Some(prev) = seen.insert(pkg.name.as_str(), pkg.version.as_str()) {
+            if prev != pkg.version {
+                push("E0502", &pkg.name, format!(
+                    "version conflict for '{}' in ail.lock: {} and {}",
+                    pkg.name, prev, pkg.version
+                ));
+            }
+        }
+        // Remote sources must carry their pin, or drift is undetectable.
+        if pkg.source.starts_with("registry+") && !pkg.source.contains(" sha256:") {
+            push("E0503", &pkg.name, format!("registry source for '{}' has no sha256 pin", pkg.name));
+        }
+        if pkg.source.starts_with("git+") && !pkg.source.contains(" tree:") {
+            push("E0503", &pkg.name, format!("git source for '{}' has no tree pin", pkg.name));
+        }
+        if pkg.sha256.len() != 64 || !pkg.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+            push("E0503", &pkg.name, format!("lock entry '{}' has a malformed sha256", pkg.name));
+        }
+    }
+    if let Some(computed) = computed {
+        let locked: BTreeMap<&str, &LockEntry> =
+            existing.packages.iter().map(|p| (p.name.as_str(), p)).collect();
+        let actual: BTreeMap<&str, &LockEntry> =
+            computed.packages.iter().map(|p| (p.name.as_str(), p)).collect();
+        for (name, want) in &locked {
+            match actual.get(name) {
+                None => push("E0503", name, format!(
+                    "locked package '{}' {} no longer resolves", name, want.version
+                )),
+                Some(got) if got.version != want.version || got.source != want.source
+                    || got.sha256 != want.sha256 || got.files != want.files =>
+                {
+                    push("E0503", name, format!(
+                        "lock drift for '{}': locked {} sha256={} files={}, actual {} sha256={} files={} (tampered or stale; re-run `ailc-rs lock` only if intended)",
+                        name, want.version, want.sha256, want.files, got.version, got.sha256, got.files
+                    ))
+                }
+                _ => {}
+            }
+        }
+        for name in actual.keys() {
+            if !locked.contains_key(name) {
+                push("E0503", name, format!("package '{}' resolves but is not in ail.lock", name));
+            }
+        }
+    }
+    findings
+}
+
+pub fn render_pkg_audit_json(findings: &[AuditFinding]) -> String {
+    let items: Vec<String> = findings
+        .iter()
+        .map(|f| format!(
+            "{{\"code\":\"{}\",\"package\":\"{}\",\"m\":\"{}\"}}",
+            f.code,
+            esc_json(&f.package),
+            esc_json(&f.message)
+        ))
+        .collect();
+    format!(
+        "{{\"ok\":{},\"findings\":[{}]}}",
+        findings.is_empty(),
+        items.join(",")
+    )
 }

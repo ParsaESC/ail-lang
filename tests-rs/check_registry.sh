@@ -253,5 +253,57 @@ else
   echo "ok   symlink_dirs_not_walked (skipped: cannot create symlinks)"
 fi
 
+# --- pkg tree / audit / diamond conflict (registry depth) ---
+mkpkg() { # dir name version deps-block
+  mkdir -p "$1/src"
+  cat > "$1/ail.toml" <<EOF
+[package]
+name = "$2"
+version = "$3"
+edition = "2024"
+
+[dependencies]
+$4
+[build]
+entry = "src/$2.ail"
+release = false
+EOF
+  printf 'pub fn %s_fn() -> i64 = 1;\n' "$2" > "$1/src/$2.ail"
+}
+mkpkg "$TMP/tree/c" c 1.5.0 ""
+mkpkg "$TMP/tree/a" a 1.0.0 'c = { path = "../c", version = "1.5.0" }'
+mkpkg "$TMP/tree/b" b 2.0.0 ""
+mkpkg "$TMP/tree/app" app 0.1.0 'a = { path = "../a", version = "1.0.0" }
+b = { path = "../b", version = "2.0.0" }'
+printf 'fn main() { println("x"); }\n' > "$TMP/tree/app/src/app.ail"
+OUT=$("$AILC" pkg tree "$TMP/tree/app" 2>&1) && echo "$OUT" | grep -q 'a 1.0.0' \
+  && echo "$OUT" | grep -q 'c 1.5.0' && ok pkg_tree_text || { bad pkg_tree_text; echo "$OUT"; }
+OUT=$("$AILC" pkg tree --json "$TMP/tree/app" 2>&1) && echo "$OUT" | grep -q '"ok":true' \
+  && echo "$OUT" | grep -q '"name":"c"' && echo "$OUT" | grep -q '"constraint":"1.5.0"' \
+  && ok pkg_tree_json || { bad pkg_tree_json; echo "$OUT"; }
+# audit fails closed without a lockfile, passes clean after lock
+"$AILC" pkg audit --json "$TMP/tree/app" >/dev/null 2>&1 && bad pkg_audit_no_lock_fails || ok pkg_audit_no_lock_fails
+"$AILC" lock "$TMP/tree/app" >/dev/null && ok pkg_tree_lock || bad pkg_tree_lock
+OUT=$("$AILC" pkg audit --json "$TMP/tree/app" 2>&1) && echo "$OUT" | grep -q '"ok":true' \
+  && ok pkg_audit_clean || { bad pkg_audit_clean; echo "$OUT"; }
+# tampered transitive dep after locking: audit must fail and name it
+printf 'pub fn c_fn() -> i64 = 99;\n' > "$TMP/tree/c/src/c.ail"
+OUT=$("$AILC" pkg audit --json "$TMP/tree/app" 2>&1) && bad pkg_audit_tamper_fails \
+  || { echo "$OUT" | grep -q '"package":"c"' && ok pkg_audit_tamper_fails || { bad pkg_audit_tamper_fails; echo "$OUT"; }; }
+# diamond: a wants x 1.0.0, b wants x 2.0.0 -> conflict, never silent overwrite
+mkpkg "$TMP/dia/x1" x 1.0.0 ""
+mkpkg "$TMP/dia/x2" x 2.0.0 ""
+mkpkg "$TMP/dia/a" a 1.0.0 'x = { path = "../x1", version = "1.0.0" }'
+mkpkg "$TMP/dia/b" b 1.0.0 'x = { path = "../x2", version = "2.0.0" }'
+mkpkg "$TMP/dia/app" app 0.1.0 'a = { path = "../a", version = "1.0.0" }
+b = { path = "../b", version = "1.0.0" }'
+printf 'fn main() { println("x"); }\n' > "$TMP/dia/app/src/app.ail"
+OUT=$("$AILC" lock "$TMP/dia/app" 2>&1) && bad diamond_conflict_rejected \
+  || { echo "$OUT" | grep -q '"c":"E0502"' && echo "$OUT" | grep -q "x" \
+       && echo "$OUT" | grep -q 'a@1.0.0' && echo "$OUT" | grep -q 'b@1.0.0' \
+       && ok diamond_conflict_rejected || { bad diamond_conflict_rejected; echo "$OUT"; }; }
+"$AILC" pkg tree "$TMP/dia/app" >/dev/null 2>&1 && bad diamond_tree_rejected || ok diamond_tree_rejected
+"$AILC" pkg bogus "$TMP/tree/app" >/dev/null 2>&1 && bad pkg_unknown_subcommand || ok pkg_unknown_subcommand
+
 [ "$FAIL" = 0 ] && echo "ALL REGISTRY TESTS PASSED" || echo "REGISTRY TESTS FAILED"
 exit "$FAIL"

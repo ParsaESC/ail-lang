@@ -2317,7 +2317,7 @@ fn repl_eval(src: &str) -> Result<String, String> {
 
 pub const AIL_VERSION: &str = "2.0.1";
 
-const USAGE: &str = "Usage: ailc-rs <init|lock|publish|lex|parse|ast|hir|check|fix|emit-c|build|run|bench|test|fmt|lint|explain|index|context|query|refactor|verify|repl|doc|map|mcp|lsp|fuzz-gen|fuzz-batch> [options] [file]";
+const USAGE: &str = "Usage: ailc-rs <init|lock|publish|pkg|lex|parse|ast|hir|check|fix|emit-c|build|run|bench|test|fmt|lint|explain|index|context|query|refactor|verify|repl|doc|map|mcp|lsp|fuzz-gen|fuzz-batch> [options] [file]";
 
 /// One-line usage for the subcommands a new user meets first; anything
 /// else falls back to the top-level usage line. Printed for
@@ -2328,6 +2328,7 @@ fn print_help(cmd: Option<&str>) {
     let line = match cmd {
         Some("init") => "Usage: ailc-rs init <name> [--template cli|lib]",
         Some("lock") => "Usage: ailc-rs lock [project-dir]",
+        Some("pkg") => "Usage: ailc-rs pkg <tree|audit> [--json] [project-dir]",
         Some("check") => "Usage: ailc-rs check [--compact-json] [--locked] [file|project-dir]",
         Some("fix") => "Usage: ailc-rs fix <file> [--all] [--json]",
         Some("build") => "Usage: ailc-rs build [--locked] [--release] [--target native|wasm32-wasi] [file|project-dir] [-o <output>]",
@@ -2434,7 +2435,54 @@ fn main() {
                 return;
             }
             Err(e) => {
-                println!("{}", ailc_pkg::format_pkg_error_json(&e, 1, "verify ail.toml and dependency paths"));
+                println!("{}", ailc_pkg::format_pkg_error_json(&e, 1, "verify ail.toml and dependency paths; align conflicting constraints"));
+                process::exit(1);
+            }
+        }
+    }
+
+    if opts.mode == "pkg" {
+        let sub = opts.positionals.first().map(|s| s.as_str()).unwrap_or("");
+        let proj_dir = opts
+            .positionals
+            .get(1)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        match sub {
+            "tree" => match ailc_pkg::pkg_tree(&proj_dir) {
+                Ok(tree) => {
+                    if opts.json {
+                        println!("{}", ailc_pkg::render_pkg_tree_json(&tree));
+                    } else {
+                        print!("{}", ailc_pkg::render_pkg_tree_text(&tree));
+                    }
+                    return;
+                }
+                Err(e) => {
+                    println!("{}", ailc_pkg::format_pkg_error_json(&e, 1, "align the conflicting constraints, then re-run `ailc-rs lock`"));
+                    process::exit(1);
+                }
+            },
+            "audit" => {
+                let findings = ailc_pkg::pkg_audit(&proj_dir);
+                if opts.json {
+                    println!("{}", ailc_pkg::render_pkg_audit_json(&findings));
+                } else if findings.is_empty() {
+                    println!("audit ok: ail.lock matches the resolved dependency graph");
+                } else {
+                    for f in &findings {
+                        println!("{} {}: {}", f.code, f.package, f.message);
+                    }
+                }
+                if findings.is_empty() {
+                    return;
+                }
+                process::exit(1);
+            }
+            _ => {
+                println!("{}", ailc_pkg::format_pkg_error_json(
+                    &format!("unknown pkg subcommand '{}'", sub), 1,
+                    "run: ailc-rs pkg <tree|audit> [--json] [project-dir]"));
                 process::exit(1);
             }
         }
@@ -2556,7 +2604,7 @@ fn main() {
     let path = match resolved_path {
         Some(p) => p,
         None => {
-            eprintln!("Usage: ailc-rs <init|lock|publish|lex|parse|ast|hir|check|fix|emit-c|build|run|bench|test|fmt|lint|explain|index|context|query|refactor|verify|repl|doc|map|mcp|lsp|fuzz-gen|fuzz-batch> [options] [file]");
+            eprintln!("Usage: ailc-rs <init|lock|publish|pkg|lex|parse|ast|hir|check|fix|emit-c|build|run|bench|test|fmt|lint|explain|index|context|query|refactor|verify|repl|doc|map|mcp|lsp|fuzz-gen|fuzz-batch> [options] [file]");
             process::exit(2);
         }
     };
