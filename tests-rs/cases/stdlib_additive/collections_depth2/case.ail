@@ -1,0 +1,188 @@
+use std::collections;
+
+fn main() -> i64 {
+    // VecI64: swap / rotate / fill / slice / argmin-max / affixes
+    let mut v = [1, 2, 3, 4, 5];
+    assert(swap_vec_i64(&mut v, 0, 4), "swap ok");
+    assert_eq(vec_i64_get(&v, 0), 5);
+    assert_eq(vec_i64_get(&v, 4), 1);
+    assert(!swap_vec_i64(&mut v, 0, 5), "swap oob refused");
+    assert(!swap_vec_i64(&mut v, 0 - 1, 0), "swap negative refused");
+    rotate_left_vec_i64(&mut v, 1);
+    assert_eq(vec_i64_get(&v, 0), 2);
+    assert_eq(vec_i64_get(&v, 4), 5);
+    rotate_right_vec_i64(&mut v, 1);
+    assert_eq(vec_i64_get(&v, 0), 5);
+    rotate_left_vec_i64(&mut v, 7);
+    assert_eq(vec_i64_get(&v, 0), 3);
+    rotate_left_vec_i64(&mut v, 0 - 2);
+    assert_eq(vec_i64_get(&v, 0), 5);
+    let mut empty = vec_i64_new();
+    rotate_left_vec_i64(&mut empty, 3);
+    assert_eq(vec_i64_len(&empty), 0);
+    let sl = slice_vec_i64(&v, 1, 3);
+    assert_eq(vec_i64_len(&sl), 2);
+    assert_eq(vec_i64_get(&sl, 0), 2);
+    let sl_clamp = slice_vec_i64(&v, 0 - 10, 99);
+    assert_eq(vec_i64_len(&sl_clamp), 5);
+    let sl_rev = slice_vec_i64(&v, 3, 1);
+    assert_eq(vec_i64_len(&sl_rev), 0);
+    assert_eq(min_index_vec_i64(&v), 4);
+    assert_eq(max_index_vec_i64(&v), 0);
+    assert_eq(min_index_vec_i64(&empty), 0 - 1);
+    assert_eq(max_index_vec_i64(&empty), 0 - 1);
+    let pre = [5, 2];
+    let suf = [4, 1];
+    let bad = [5, 9];
+    assert(starts_with_vec_i64(&v, &pre), "starts_with");
+    assert(ends_with_vec_i64(&v, &suf), "ends_with");
+    assert(!starts_with_vec_i64(&v, &bad), "not starts_with");
+    assert(starts_with_vec_i64(&v, &empty), "empty prefix");
+    assert(!starts_with_vec_i64(&pre, &v), "longer prefix refused");
+    fill_vec_i64(&mut v, 7);
+    assert_eq(sum_vec_i64(&v), 35);
+
+    // VecF64 parity + vec_f64_pop builtin
+    let mut f = [1.5, 2.5, 2.5, 4.5];
+    assert_eq(count_vec_f64(&f, 2.5), 2);
+    assert_eq(last_index_of_vec_f64(&f, 2.5), 2);
+    assert(is_sorted_vec_f64(&f), "f64 sorted");
+    match first_vec_f64(&f) { Some(x) => assert(x == 1.5, "f64 first"), None => assert(false, "f64 first some") }
+    match last_vec_f64(&f) { Some(x) => assert(x == 4.5, "f64 last"), None => assert(false, "f64 last some") }
+    let mut fc = clone_vec_f64(&f);
+    assert(equals_vec_f64(&f, &fc), "f64 clone equals");
+    assert(insert_vec_f64(&mut fc, 0, 0.5), "f64 insert");
+    assert(!insert_vec_f64(&mut fc, 99, 0.0), "f64 insert oob");
+    match remove_at_vec_f64(&mut fc, 0) { Some(x) => assert(x == 0.5, "f64 remove val"), None => assert(false, "f64 remove some") }
+    match remove_at_vec_f64(&mut fc, 99) { Some(_) => assert(false, "f64 remove oob none"), None => {} }
+    assert_eq(dedup_sorted_vec_f64(&mut fc), 1);
+    assert_eq(vec_f64_len(&fc), 3);
+    let mut fe = vec_f64_new();
+    extend_vec_f64(&mut fe, &fc);
+    assert_eq(vec_f64_len(&fe), 3);
+    assert(vec_f64_pop(&mut fe) == 4.5, "vec_f64_pop value");
+    assert_eq(vec_f64_len(&fe), 2);
+    assert(!is_sorted_vec_f64(&[2.0, 1.0]), "f64 unsorted");
+
+    // VecStr parity
+    let mut names = ["apple", "apple", "kiwi", "pear"];
+    assert_eq(count_vec_str(&names, "apple"), 2);
+    assert_eq(last_index_of_vec_str(&names, "apple"), 1);
+    assert(is_sorted_vec_str(&names), "str sorted");
+    match first_vec_str(&names) { Some(s) => assert(str_eq(s, "apple"), "str first"), None => assert(false, "str first some") }
+    match last_vec_str(&names) { Some(s) => assert(str_eq(s, "pear"), "str last"), None => assert(false, "str last some") }
+    let mut nc = clone_vec_str(&names);
+    assert(equals_vec_str(&names, &nc), "str clone equals");
+    assert(insert_vec_str(&mut nc, 2, "fig"), "str insert");
+    assert(!insert_vec_str(&mut nc, 99, "x"), "str insert oob");
+    match remove_at_vec_str(&mut nc, 2) { Some(s) => assert(str_eq(s.as_str(), "fig"), "str remove val"), None => assert(false, "str remove some") }
+    match remove_at_vec_str(&mut nc, 99) { Some(_) => assert(false, "str remove oob none"), None => {} }
+    assert_eq(dedup_sorted_vec_str(&mut nc), 1);
+    assert_eq(vec_str_len(&nc), 3);
+    let mut ne = vec_str_new();
+    extend_vec_str(&mut ne, &nc);
+    assert_eq(vec_str_len(&ne), 3);
+    assert(!is_sorted_vec_str(&["b", "a"]), "str unsorted");
+
+    // MapI64 depth
+    let mut m = map_i64_new();
+    assert(is_empty_map_i64(&m), "map empty");
+    m.set("b", 2);
+    m.set("a", 1);
+    m.set("c", 3);
+    assert_eq(len_map_i64(&m), 3);
+    assert(!is_empty_map_i64(&m), "map not empty");
+    let keys = sorted_keys_map_i64(&m);
+    assert(str_eq(vec_str_get(&keys, 0), "a"), "sorted key 0");
+    assert(str_eq(vec_str_get(&keys, 2), "c"), "sorted key 2");
+    let vals = values_vec_map_i64(&m);
+    assert_eq(vec_i64_get(&vals, 0), 1);
+    assert_eq(vec_i64_get(&vals, 2), 3);
+    let mut m2 = map_i64_new();
+    m2.set("c", 3);
+    m2.set("a", 1);
+    m2.set("b", 2);
+    assert(equals_map_i64(&m, &m2), "map equals order-free");
+    m2.set("b", 20);
+    assert(!equals_map_i64(&m, &m2), "map not equals");
+    match min_value_map_i64(&m) { Some(x) => assert_eq(x, 1), None => assert(false, "map min some") }
+    match max_value_map_i64(&m) { Some(x) => assert_eq(x, 3), None => assert(false, "map max some") }
+    let me = map_i64_new();
+    match min_value_map_i64(&me) { Some(_) => assert(false, "map min empty none"), None => {} }
+
+    // BitSet64 depth
+    let mut bs = bitset_empty();
+    assert(bitset_toggle(&mut bs, 3), "toggle on");
+    assert(bitset_contains(&bs, 3), "toggled set");
+    assert(bitset_toggle(&mut bs, 3), "toggle off");
+    assert(!bitset_contains(&bs, 3), "toggled clear");
+    assert(!bitset_toggle(&mut bs, 64), "toggle oob refused");
+    let src = [1, 4, 4, 63, 99, 0 - 1];
+    let from = bitset_from_vec_i64(&src);
+    assert_eq(bitset_count(&from), 3);
+    let idxs = bitset_to_vec_i64(&from);
+    assert_eq(vec_i64_len(&idxs), 3);
+    assert_eq(vec_i64_get(&idxs, 0), 1);
+    assert_eq(vec_i64_get(&idxs, 2), 63);
+    match bitset_lowest(&from) { Some(x) => assert_eq(x, 1), None => assert(false, "lowest some") }
+    match bitset_highest(&from) { Some(x) => assert_eq(x, 63), None => assert(false, "highest some") }
+    match bitset_lowest(&bs) { Some(_) => assert(false, "lowest empty none"), None => {} }
+    let comp = bitset_complement(&from);
+    assert_eq(bitset_count(&comp), 61);
+    assert(bitset_contains(&comp, 0), "complement has 0");
+    let all = bitset_all();
+    assert_eq(bitset_count(&all), 64);
+    assert(bitset_is_superset(&all, &from), "all superset");
+    assert(!bitset_is_superset(&from, &all), "not superset");
+    let mut other = bitset_empty();
+    bitset_insert(&mut other, 4);
+    bitset_insert(&mut other, 9);
+    let sym = bitset_symmetric_difference(&from, &other);
+    assert_eq(bitset_count(&sym), 3);
+    assert(bitset_contains(&sym, 9), "symdiff has 9");
+    assert(!bitset_contains(&sym, 4), "symdiff drops shared");
+    assert(bitset_is_disjoint(&sym, &other) == false, "not disjoint");
+    let mut only9 = bitset_empty();
+    bitset_insert(&mut only9, 9);
+    assert(bitset_is_disjoint(&from, &only9), "disjoint");
+    assert(bitset_equals(&from, &from), "bitset equals self");
+    assert(!bitset_equals(&from, &other), "bitset not equals");
+    let mut cleared = bitset_all();
+    bitset_clear(&mut cleared);
+    assert(bitset_is_empty(&cleared), "bitset cleared");
+
+    // Stack / Queue depth
+    let mut st = stack_i64_new();
+    assert(!stack_i64_dup_top(&mut st), "dup empty refused");
+    assert(!stack_i64_swap_top(&mut st), "swap_top empty refused");
+    stack_i64_push(&mut st, 1);
+    stack_i64_push(&mut st, 2);
+    assert(stack_i64_contains(&st, 1), "stack contains");
+    assert(!stack_i64_contains(&st, 9), "stack not contains");
+    assert(stack_i64_swap_top(&mut st), "swap_top ok");
+    match stack_i64_peek(&st) { Some(x) => assert_eq(x, 1), None => assert(false, "swap_top peek") }
+    assert(stack_i64_dup_top(&mut st), "dup_top ok");
+    assert_eq(stack_i64_len(&st), 3);
+    let snap = stack_i64_to_vec(&st);
+    assert_eq(vec_i64_get(&snap, 0), 2);
+    assert_eq(vec_i64_get(&snap, 2), 1);
+
+    let mut q = queue_i64_new();
+    assert(!queue_i64_rotate(&mut q), "rotate empty refused");
+    queue_i64_push(&mut q, 10);
+    queue_i64_push(&mut q, 20);
+    queue_i64_push(&mut q, 30);
+    match queue_i64_pop(&mut q) { Some(x) => assert_eq(x, 10), None => assert(false, "q pop") }
+    assert(queue_i64_contains(&q, 30), "queue contains");
+    assert(!queue_i64_contains(&q, 10), "queue popped gone");
+    match queue_i64_peek_back(&q) { Some(x) => assert_eq(x, 30), None => assert(false, "peek_back") }
+    let qsnap = queue_i64_to_vec(&q);
+    assert_eq(vec_i64_len(&qsnap), 2);
+    assert_eq(vec_i64_get(&qsnap, 0), 20);
+    assert(queue_i64_rotate(&mut q), "queue rotate ok");
+    match queue_i64_peek(&q) { Some(x) => assert_eq(x, 30), None => assert(false, "rotated front") }
+    match queue_i64_peek_back(&q) { Some(x) => assert_eq(x, 20), None => assert(false, "rotated back") }
+
+    println("collections_depth2_ok");
+    return 0;
+}

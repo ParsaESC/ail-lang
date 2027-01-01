@@ -914,6 +914,10 @@ void ail_vec_f64_set(AilVecF64* v, int64_t idx, double val) {
     v->data[idx] = val;
 }
 int64_t ail_vec_f64_len(const AilVecF64* v) { return v ? v->len : 0; }
+double ail_vec_f64_pop(AilVecF64* v) {
+    if (!v || !v->data || v->len <= 0) ail_index_abort("ail_vec_f64_pop", v ? v->len - 1 : -1, v ? v->len : 0);
+    return v->data[--v->len];
+}
 void ail_vec_f64_clear(AilVecF64* v) { if (v) v->len = 0; }
 AilVecF64 ail_vec_f64_clone(const AilVecF64* v) {
     AilVecF64 out = ail_vec_f64_new();

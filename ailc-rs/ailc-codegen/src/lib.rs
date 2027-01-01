@@ -91,7 +91,7 @@ const WASI_BUILTINS: &[&str] = &[
     "vec_i64_new", "vec_i64_push", "vec_i64_get", "vec_i64_set",
     "vec_i64_len", "vec_i64_pop", "vec_i64_clear", "vec_i64_clone",
     "vec_f64_new", "vec_f64_push", "vec_f64_get", "vec_f64_set",
-    "vec_f64_len", "vec_f64_clear",
+    "vec_f64_len", "vec_f64_pop", "vec_f64_clear", "vec_f64_clone",
     "vec_str_new", "vec_str_push", "vec_str_get", "vec_str_set",
     "vec_str_len", "vec_str_pop", "vec_str_clear", "vec_str_clone", "vec_str_free",
     "vec_map", "vec_filter", "vec_fold", "vec_sum", "vec_min", "vec_max",
@@ -6996,6 +6996,7 @@ impl<'a> Codegen<'a> {
             "vec_f64_get" => (format!("ail_vec_f64_get({}, {})", ptrs[0], acs[1]), "f64"),
             "vec_f64_set" => (format!("ail_vec_f64_set({}, {}, (double)({}))", ptrs[0], acs[1], acs[2]), "void"),
             "vec_f64_push" => (format!("ail_vec_f64_push({}, (double)({}))", ptrs[0], acs[1]), "void"),
+            "vec_f64_pop" => (format!("ail_vec_f64_pop({})", ptrs[0]), "f64"),
             "vec_f64_clear" => (format!("ail_vec_f64_clear({})", ptrs[0]), "void"),
             "vec_f64_clone" => (format!("ail_vec_f64_clone({})", ptrs[0]), "VecF64"),
             "vec_f64_free" => {

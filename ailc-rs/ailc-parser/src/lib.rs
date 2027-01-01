@@ -2446,7 +2446,8 @@ fn builtin_arities() -> HashMap<String, Arity> {
         ("tensor_sum", 1), ("tensor_tanh", 1), ("tensor_transpose", 1),
         ("tensor_zeros", 2), ("thread_idx_x", 0),
         ("vec_f64_clear", 1), ("vec_f64_free", 1), ("vec_f64_get", 2),
-        ("vec_f64_len", 1), ("vec_f64_new", 0), ("vec_f64_push", 2), ("vec_f64_set", 3),
+        ("vec_f64_len", 1), ("vec_f64_new", 0), ("vec_f64_pop", 1), ("vec_f64_push", 2),
+        ("vec_f64_set", 3),
         ("vec_filter", 2), ("vec_fold", 3),
         ("vec_i64_clear", 1), ("vec_i64_clone", 1), ("vec_i64_free", 1), ("vec_i64_get", 2),
         ("vec_i64_len", 1), ("vec_i64_new", 0), ("vec_i64_pop", 1),
@@ -5828,7 +5829,7 @@ fn builtin_ret_ty(name: &str) -> SimpleTy {
         | "json_is_valid" | "json_has_key" | "json_get_bool" => SimpleTy::Bool,
         "str_concat" | "str_slice" | "argv" | "fs_read" | "vec_str_get" | "vec_str_pop" | "string_as_str" => SimpleTy::Str,
         "sqrt" | "sin" | "cos" | "exp" | "log" | "tanh" | "fabs" | "abs" | "pow"
-        | "vec_f64_get" | "ad_scalar" | "now_ms" | "rand_f64" | "json_get_f64" => SimpleTy::Float,
+        | "vec_f64_get" | "vec_f64_pop" | "ad_scalar" | "now_ms" | "rand_f64" | "json_get_f64" => SimpleTy::Float,
         "vec_i64_new" => SimpleTy::VecI64,
         "vec_f64_new" => SimpleTy::VecF64,
         "vec_str_new" | "vec_str_clone" | "map_i64_keys" | "fs_list_dir" | "fs_try_list_dir" | "env_args" | "str_split_lines" => SimpleTy::VecStr,
