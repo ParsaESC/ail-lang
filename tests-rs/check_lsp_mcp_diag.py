@@ -102,6 +102,7 @@ def test_lsp(tmp):
     ok("lsp_cap_workspace_symbol", bool(caps.get("workspaceSymbolProvider")), str(caps))
     ok("lsp_cap_signature_help", bool(caps.get("signatureHelpProvider")), str(caps))
     ok("lsp_cap_formatting", bool(caps.get("documentFormattingProvider")), str(caps))
+    ok("lsp_cap_inlay_hint", bool(caps.get("inlayHintProvider")), str(caps))
     lsp.notify("initialized", {})
 
     # Persian (BMP, 2-byte) + emoji (astral, surrogate pair) before the error.
@@ -203,6 +204,221 @@ def test_lsp(tmp):
     ok("lsp_formatting",
        bool(edits) and "    println(1);" in edits[0].get("newText", ""),
        json.dumps(edits))
+
+    # Scope-aware references: shadowing, other functions, param vs local.
+    refs_src = (
+        "fn helper(x: i64) -> i64 { return x + 1; }\n"          # 0
+        "fn other(x: i64) -> i64 { let y = x; return y; }\n"    # 1
+        "fn main() -> i64 {\n"                                  # 2
+        "    let x = 10;\n"                                     # 3
+        "    let a = x + helper(x);\n"                          # 4
+        "    if a > 0 {\n"                                      # 5
+        "        let x = 20;\n"                                 # 6
+        "        println(x);\n"                                 # 7
+        "    }\n"                                               # 8
+        "    println(x);\n"                                     # 9
+        "    return x;\n"                                       # 10
+        "}\n"                                                   # 11
+    )
+    uri7 = root_uri + "/refs.ail"
+    lsp.notify("textDocument/didOpen",
+               {"textDocument": {"uri": uri7, "languageId": "ail", "version": 1, "text": refs_src}})
+    lsp.next_diag(uri7)
+    rid = [100]
+
+    def ref_lines(uri, src, line, needle, include_decl=True, occurrence=0):
+        text_line = src.split("\n")[line]
+        idx = -1
+        for _ in range(occurrence + 1):
+            idx = text_line.index(needle, idx + 1)
+        rid[0] += 1
+        r = lsp.request(rid[0], "textDocument/references", {
+            "textDocument": {"uri": uri},
+            "position": {"line": line, "character": idx},
+            "context": {"includeDeclaration": include_decl}})
+        return sorted(loc["range"]["start"]["line"] for loc in (r.get("result") or []))
+
+    ok("lsp_refs_outer_local_shadowed_inner",
+       ref_lines(uri7, refs_src, 4, "x") == [3, 4, 4, 9, 10],
+       str(ref_lines(uri7, refs_src, 4, "x")))
+    ok("lsp_refs_exclude_declaration",
+       ref_lines(uri7, refs_src, 4, "x", include_decl=False) == [4, 4, 9, 10])
+    ok("lsp_refs_inner_shadow_only",
+       ref_lines(uri7, refs_src, 7, "x") == [6, 7])
+    ok("lsp_refs_param_not_other_fn",
+       ref_lines(uri7, refs_src, 0, "x", occurrence=1) == [0, 0])
+    ok("lsp_refs_top_level_fn",
+       ref_lines(uri7, refs_src, 4, "helper") == [0, 4])
+    ok("lsp_refs_top_level_fn_excl_decl",
+       ref_lines(uri7, refs_src, 0, "helper", include_decl=False) == [4])
+
+    # Inner let's RHS still reads the outer binding; a local shadowing a
+    # top-level function name is not a reference to that function.
+    refs2_src = (
+        "fn compute(v: i64) -> i64 { return v * 2; }\n"         # 0
+        "fn rhs() -> i64 {\n"                                   # 1
+        "    let v = 1;\n"                                      # 2
+        "    if v > 0 {\n"                                      # 3
+        "        let v = v + 1;\n"                              # 4
+        "        println(v);\n"                                 # 5
+        "    }\n"                                               # 6
+        "    let compute = 7;\n"                                # 7
+        "    println(compute);\n"                               # 8
+        "    return v + compute(3);\n"                          # 9
+        "}\n"                                                   # 10
+    )
+    uri8 = root_uri + "/refs2.ail"
+    lsp.notify("textDocument/didOpen",
+               {"textDocument": {"uri": uri8, "languageId": "ail", "version": 1, "text": refs2_src}})
+    lsp.next_diag(uri8)
+    ok("lsp_refs_let_rhs_outer_binding",
+       ref_lines(uri8, refs2_src, 2, "v") == [2, 3, 4, 9],
+       str(ref_lines(uri8, refs2_src, 2, "v")))
+    ok("lsp_refs_local_shadows_fn_name",
+       ref_lines(uri8, refs2_src, 8, "compute") == [7, 8, 9])
+    # compute(3) on line 9 resolves to the local (shadowing), not the fn:
+    ok("lsp_refs_shadowed_call_is_local",
+       ref_lines(uri8, refs2_src, 0, "compute") == [0])
+
+    # Inlay hints: inferred let types + parameter names at call sites.
+    inlay_src = (
+        "fn add(a: i64, b: i64) -> i64 { return a + b; }\n"     # 0
+        "fn use_it(a: i64) -> i64 { return add(a, 5); }\n"      # 1
+        "fn main() -> i64 {\n"                                  # 2
+        "    let total = add(1, 2);\n"                          # 3
+        "    let ratio = 1.5;\n"                                # 4
+        "    let label: str = \"x\";\n"                         # 5
+        "    let flag = true;\n"                                # 6
+        "    let mystery = unknown_thing(1);\n"                 # 7
+        "    println(add(total, 3));\n"                         # 8
+        "    return total;\n"                                   # 9
+        "}\n"                                                   # 10
+    )
+    uri9 = root_uri + "/inlay.ail"
+    lsp.notify("textDocument/didOpen",
+               {"textDocument": {"uri": uri9, "languageId": "ail", "version": 1, "text": inlay_src}})
+    lsp.next_diag(uri9)
+
+    def inlay(uri, start_line, end_line):
+        rid[0] += 1
+        r = lsp.request(rid[0], "textDocument/inlayHint", {
+            "textDocument": {"uri": uri},
+            "range": {"start": {"line": start_line, "character": 0},
+                      "end": {"line": end_line, "character": 0}}})
+        return r.get("result") or []
+
+    hints = inlay(uri9, 0, 11)
+    by_label = [(h["position"]["line"], h["label"], h.get("kind")) for h in hints]
+    ok("lsp_inlay_let_type_from_call",
+       (3, ": i64", 1) in by_label, json.dumps(hints))
+    ok("lsp_inlay_let_type_literals",
+       (4, ": f64", 1) in by_label and (6, ": bool", 1) in by_label,
+       json.dumps(hints))
+    ok("lsp_inlay_no_hint_annotated_or_unknown",
+       not any(line in (5, 7) and kind == 1 for line, _, kind in by_label),
+       json.dumps(hints))
+    ok("lsp_inlay_param_names",
+       (3, "a:", 2) in by_label and (3, "b:", 2) in by_label
+       and (8, "a:", 2) in by_label and (8, "b:", 2) in by_label,
+       json.dumps(hints))
+    # add(a, 5): first arg already named like the parameter -> no a: hint
+    # on line 1, but b: for the literal.
+    ok("lsp_inlay_param_name_skips_same_name_arg",
+       (1, "b:", 2) in by_label and (1, "a:", 2) not in by_label,
+       json.dumps(hints))
+    # Type hint sits right after the binding name (UTF-16 column).
+    total_hint = [h for h in hints if h["position"]["line"] == 3 and h["label"] == ": i64"]
+    exp_col = inlay_src.split("\n")[3].index("total") + len("total")
+    ok("lsp_inlay_type_hint_position",
+       bool(total_hint) and total_hint[0]["position"]["character"] == exp_col,
+       json.dumps(total_hint))
+    # Range restriction: only hints inside the requested range.
+    ranged = inlay(uri9, 4, 5)
+    ok("lsp_inlay_range_restricted",
+       bool(ranged) and all(h["position"]["line"] == 4 for h in ranged),
+       json.dumps(ranged))
+    # UTF-16: emoji before the binding on the same line.
+    uni_src = 'fn main() { let s = "😀"; let n = 42; println(n); }\n'
+    uri10 = root_uri + "/inlay_uni.ail"
+    lsp.notify("textDocument/didOpen",
+               {"textDocument": {"uri": uri10, "languageId": "ail", "version": 1, "text": uni_src}})
+    lsp.next_diag(uri10)
+    uhints = inlay(uri10, 0, 1)
+    n_hint = [h for h in uhints if h["label"] == ": i64"]
+    exp_u16 = u16(uni_src[:uni_src.index("let n") + len("let n")])
+    ok("lsp_inlay_utf16_position",
+       bool(n_hint) and n_hint[0]["position"]["character"] == exp_u16,
+       f"expected {exp_u16}, got {json.dumps(uhints)}")
+
+    # More scope edges: sequential shadow, param vs local, closure and
+    # for/match bindings, fields and shadowed builtins not conflated.
+    refs3_src = (
+        "fn f(p: i64) -> i64 {\n"                               # 0
+        "    let a = p;\n"                                      # 1
+        "    let p = 2;\n"                                      # 2
+        "    let b = p;\n"                                      # 3
+        "    let q = 1;\n"                                      # 4
+        "    println(q);\n"                                     # 5
+        "    let q = 2;\n"                                      # 6
+        "    println(q);\n"                                     # 7
+        "    let g = |q: i64| q + 1;\n"                         # 8
+        "    for q in 0..3 { println(q); }\n"                   # 9
+        "    let len = 5;\n"                                    # 10
+        "    println(len + b.len());\n"                         # 11
+        "    return a + b + q;\n"                               # 12
+        "}\n"                                                   # 13
+    )
+    uri11 = root_uri + "/refs3.ail"
+    lsp.notify("textDocument/didOpen",
+               {"textDocument": {"uri": uri11, "languageId": "ail", "version": 1, "text": refs3_src}})
+    lsp.next_diag(uri11)
+    ok("lsp_refs_param_vs_shadowing_local",
+       ref_lines(uri11, refs3_src, 1, "p") == [0, 1]
+       and ref_lines(uri11, refs3_src, 3, "p") == [2, 3])
+    ok("lsp_refs_sequential_shadow",
+       ref_lines(uri11, refs3_src, 5, "q") == [4, 5]
+       and ref_lines(uri11, refs3_src, 7, "q") == [6, 7, 12])
+    ok("lsp_refs_closure_param",
+       ref_lines(uri11, refs3_src, 8, "q", occurrence=1) == [8, 8])
+    ok("lsp_refs_for_var",
+       ref_lines(uri11, refs3_src, 9, "q", occurrence=1) == [9, 9])
+    ok("lsp_refs_field_not_local",
+       ref_lines(uri11, refs3_src, 11, "len") == [10, 11])
+    # documentHighlight is scope-aware too (same binding only).
+    rid[0] += 1
+    r = lsp.request(rid[0], "textDocument/documentHighlight", {
+        "textDocument": {"uri": uri11},
+        "position": {"line": 5, "character": refs3_src.split("\n")[5].index("q")}})
+    hl = sorted(h["range"]["start"]["line"] for h in (r.get("result") or []))
+    ok("lsp_highlight_scope_aware", hl == [4, 5], str(hl))
+
+    # Inlay edges: inferred-from-ident, cast, comparison; no param
+    # hints for a shadowed callee or a method call.
+    inlay2_src = (
+        "fn add(a: i64, b: i64) -> i64 { return a + b; }\n"     # 0
+        "fn main() -> i64 {\n"                                  # 1
+        "    let total = add(1, 2);\n"                          # 2
+        "    let copy = total;\n"                               # 3
+        "    let wide = total as f64;\n"                        # 4
+        "    let big = total > 10;\n"                           # 5
+        "    let add = 9;\n"                                    # 6
+        "    println(add(1, 2));\n"                             # 7
+        "    println(total.add(1));\n"                          # 8
+        "    return copy;\n"                                    # 9
+        "}\n"                                                   # 10
+    )
+    uri12 = root_uri + "/inlay2.ail"
+    lsp.notify("textDocument/didOpen",
+               {"textDocument": {"uri": uri12, "languageId": "ail", "version": 1, "text": inlay2_src}})
+    lsp.next_diag(uri12)
+    hints2 = inlay(uri12, 0, 11)
+    by2 = [(h["position"]["line"], h["label"], h.get("kind")) for h in hints2]
+    ok("lsp_inlay_inferred_from_ident_cast_compare",
+       (3, ": i64", 1) in by2 and (4, ": f64", 1) in by2
+       and (5, ": bool", 1) in by2, json.dumps(hints2))
+    ok("lsp_inlay_no_param_hints_shadowed_or_method",
+       not any(line in (7, 8) and kind == 2 for line, _, kind in by2),
+       json.dumps(hints2))
     lsp.close()
 
 

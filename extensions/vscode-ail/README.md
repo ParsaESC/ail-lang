@@ -44,6 +44,11 @@ tried to run, and highlighting keeps working.
 - **Hover** with formatted AIL signatures and declared/inferred types.
 - **Quick-fix code actions** (e.g. missing `mut`, syntax repairs).
 - **Document symbols** — full file outline (`Ctrl+Shift+O` / `Cmd+Shift+O`).
+- **Scope-aware references & highlight** — shadowing is respected, so
+  same-named locals in other scopes/functions are not conflated.
+- **Inlay hints** — inferred types on unannotated `let` bindings
+  (only where certain from the initializer) and parameter names at
+  call sites of local functions.
 
 ## Settings
 

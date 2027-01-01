@@ -15,6 +15,13 @@ historical record from the Python-compiler era and are kept verbatim.
   snapshot/peek_back/rotate. New `vec_f64_pop` builtin (native +
   WASI; it was the only vec type without pop), and `vec_f64_clone`
   added to the WASI allowlist (runtime already implemented it).
+- LSP: scope-aware `textDocument/references` (lexical binding
+  resolution — shadowing, per-function params/locals, closure/`for`/
+  match bindings, fields and shadowed builtins not conflated;
+  `context.includeDeclaration` honored) and scope-aware
+  `documentHighlight`; `textDocument/inlayHint` with conservative
+  inferred `let` type hints and parameter-name hints at call sites
+  of uniquely declared local functions (range-restricted, UTF-16).
 - LSP: `textDocument/documentHighlight` (read/write kinds),
   `textDocument/foldingRange` (brace blocks + doc-comment runs),
   `textDocument/selectionRange` (word → line → block → document),
