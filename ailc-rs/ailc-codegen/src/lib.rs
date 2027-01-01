@@ -3312,6 +3312,9 @@ impl<'a> Codegen<'a> {
             Expr::Float(s) => s.clone(),
             Expr::Bool(b) => if *b { "true" } else { "false" }.to_string(),
             Expr::Str(s) => c_escape_str(s),
+            Expr::Unary { op, operand } if op == "await" => {
+                format!("({})", self.emit_const_expr(operand))
+            }
             Expr::Unary { op, operand } => format!("({}{})", op, self.emit_const_expr(operand)),
             Expr::Binary { op, left, right } => format!(
                 "({} {} {})",
@@ -4925,6 +4928,11 @@ impl<'a> Codegen<'a> {
                 Ok((joined, "i64".to_string()))
             }
             Expr::Unary { op, operand } => {
+                // `.await` is a synchronous no-op today (W0602, RFC 0001):
+                // lower to the operand itself, never a C `await(...)` call.
+                if op == "await" {
+                    return self.emit_expr(operand, expected_ty);
+                }
                 if op == "&" || op == "&mut" {
                     let (oc, oty) = self.emit_expr(operand, None)?;
                     let (is_ref, _, _) = strip_ref(&oty);

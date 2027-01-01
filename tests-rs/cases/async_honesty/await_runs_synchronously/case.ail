@@ -1,0 +1,7 @@
+async fn work(i: i64) -> i64 { return i * i; }
+fn main() -> i64 {
+    let s = work(3).await + work(4).await;
+    println(s);
+    println("await_sync_ok");
+    return 0;
+}

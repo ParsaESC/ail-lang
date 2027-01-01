@@ -1,0 +1,7 @@
+# W0602 promises .await evaluates synchronously; it must also compile/run.
+source=async-decision-packet-2027-01-01
+mode=run
+expect=ok
+stdout_contains=25
+stdout_contains=await_sync_ok
+stderr_contains=W0602
