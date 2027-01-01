@@ -1,0 +1,5 @@
+# Additive stdlib slice: vec_str_* procedural builtins lower to runtime
+source=stdlib-additive
+mode=run
+expect=ok
+stdout_contains=vec_str_procedural_ok

@@ -1,0 +1,6 @@
+# Checked shifts / wrapping / narrow-int regression
+source=checked-shifts-day2
+mode=run
+expect=error
+stderr_contains=does not fit
+stdout_not_contains=unreachable

@@ -1,0 +1,8 @@
+fn main() -> i64 {
+    let mut a = 1;
+    let n = 64;
+    a <<= n;
+    println(a);
+    println("unreachable");
+    return 0;
+}

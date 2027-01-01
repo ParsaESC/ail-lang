@@ -95,22 +95,32 @@ fn strip_outer_parens(mut s: &str) -> &str {
 fn is_primitive_type(ty: &str) -> bool {
     matches!(
         ty,
-        "i64" | "i32" | "u64" | "usize" | "f64" | "f32" | "bool" | "str" | "void" | "()" | ""
+        "i64" | "i32" | "i16" | "i8" | "u64" | "u32" | "u16" | "u8" | "usize" | "isize" | "f64"
+            | "f32" | "bool" | "str" | "void" | "()" | ""
     )
 }
 
 // ── Checked Integer Arithmetic ──────────────────────────────────────────
-// Integer +, -, *, /, % and unary - lower to ail_<ty>_<op> helpers in
-// ail_runtime.h, which trap (AIL PANIC, exit 1) on overflow and on
-// division/modulo by zero instead of invoking C UB or wrapping.
-// `usize`/`isize` share the int64_t representation, so they use the i64
-// helpers. Rank mimics C usual arithmetic conversions for mixed widths.
+// Integer +, -, *, /, %, <<, >>, compound assignment, and unary - lower
+// to ail_<ty>_<op> helpers in ail_runtime.h, which trap (AIL PANIC,
+// exit 1) on overflow, division/modulo by zero, and shift counts
+// outside 0 <= n < width instead of invoking C UB or wrapping. The
+// explicit wrapping_add/sub/mul/shl/shr builtins are the only wrapping
+// arithmetic. `usize`/`isize` share the int64_t representation, so they
+// use the i64 helpers (usize therefore traps at INT64_MAX, not
+// UINT64_MAX). Rank mimics C usual arithmetic conversions for mixed
+// widths; shifts are the exception — the result type and the count
+// limit come from the left operand alone, like Rust.
 fn checked_int_rank(ty: &str) -> Option<u8> {
     match ty {
-        "i32" => Some(1),
-        "u32" => Some(2),
-        "i64" | "usize" | "isize" => Some(3),
-        "u64" => Some(4),
+        "i8" => Some(1),
+        "u8" => Some(2),
+        "i16" => Some(3),
+        "u16" => Some(4),
+        "i32" => Some(5),
+        "u32" => Some(6),
+        "i64" | "usize" | "isize" => Some(7),
+        "u64" => Some(8),
         _ => None,
     }
 }
@@ -118,6 +128,10 @@ fn checked_int_rank(ty: &str) -> Option<u8> {
 /// Canonical checked-arithmetic type name for an AIL integer type.
 fn checked_int_ty(ty: &str) -> Option<&'static str> {
     match ty {
+        "i8" => Some("i8"),
+        "u8" => Some("u8"),
+        "i16" => Some("i16"),
+        "u16" => Some("u16"),
         "i32" => Some("i32"),
         "u32" => Some("u32"),
         "i64" | "usize" | "isize" => Some("i64"),
@@ -128,6 +142,10 @@ fn checked_int_ty(ty: &str) -> Option<&'static str> {
 
 fn checked_int_c_ty(ty: &str) -> &'static str {
     match ty {
+        "i8" => "int8_t",
+        "u8" => "uint8_t",
+        "i16" => "int16_t",
+        "u16" => "uint16_t",
         "i32" => "int32_t",
         "u32" => "uint32_t",
         "u64" => "uint64_t",
@@ -135,7 +153,23 @@ fn checked_int_c_ty(ty: &str) -> &'static str {
     }
 }
 
+/// (min, max, width) of a canonical checked integer type, as i128.
+fn checked_int_range(ty: &str) -> (i128, i128, u32) {
+    match ty {
+        "i8" => (i8::MIN as i128, i8::MAX as i128, 8),
+        "u8" => (0, u8::MAX as i128, 8),
+        "i16" => (i16::MIN as i128, i16::MAX as i128, 16),
+        "u16" => (0, u16::MAX as i128, 16),
+        "i32" => (i32::MIN as i128, i32::MAX as i128, 32),
+        "u32" => (0, u32::MAX as i128, 32),
+        "u64" => (0, u64::MAX as i128, 64),
+        _ => (i64::MIN as i128, i64::MAX as i128, 64),
+    }
+}
+
 /// Helper name for a binary/compound arithmetic op, e.g. ail_i64_add.
+/// Shift helpers take the count as int64_t (callers cast), so `<<=` and
+/// `<<` share this table.
 fn checked_binop_helper(ty: &str, op: &str) -> Option<String> {
     let name = match op {
         "+" | "+=" => "add",
@@ -143,9 +177,23 @@ fn checked_binop_helper(ty: &str, op: &str) -> Option<String> {
         "*" | "*=" => "mul",
         "/" | "/=" => "div",
         "%" | "%=" => "mod",
+        "<<" | "<<=" => "shl",
+        ">>" | ">>=" => "shr",
         _ => return None,
     };
     Some(format!("ail_{}_{}", ty, name))
+}
+
+/// Dereference a borrowed integer operand for arithmetic: `v[0] + 1`
+/// where index yields `&i64` must pass the value, not the pointer, to
+/// the checked helpers. Non-ref and non-integer operands pass through.
+fn deref_int_operand(c: String, ty: &str) -> String {
+    let (is_ref, _, inner) = strip_ref(ty);
+    if is_ref && checked_int_ty(inner).is_some() {
+        format!("(*({}))", c)
+    } else {
+        c
+    }
 }
 
 /// Parse an integer literal token (decimal/hex/octal/binary, `_` separators)
@@ -164,61 +212,222 @@ fn parse_int_literal_mag(s: &str) -> Option<u128> {
     u128::from_str_radix(digits, radix).ok()
 }
 
-/// Evaluate a literal-only integer const expression with checked i128
-/// arithmetic. None = not literal-evaluable (caller keeps the raw C
-/// constant-expression path); Some(Err) = overflow / division by zero,
-/// with a message fragment like "constant integer overflow".
-fn eval_const_int(e: &Expr) -> Option<Result<i128, &'static str>> {
+/// Wrap an i128 to a canonical checked integer type's two's-complement
+/// range (the `wrapping_*` / shift-bit-pattern / cast semantics).
+fn wrap_to_int_ty(v: i128, ty: &str) -> i128 {
+    let (lo, _, width) = checked_int_range(ty);
+    let mask: u128 = if width >= 128 { u128::MAX } else { (1u128 << width) - 1 };
+    let u = (v as u128) & mask;
+    if lo < 0 && u >= (1u128 << (width - 1)) {
+        u as i128 - (1i128 << width)
+    } else {
+        u as i128
+    }
+}
+
+fn const_range_check(v: i128, ty: &str) -> Result<i128, &'static str> {
+    let (lo, hi, _) = checked_int_range(ty);
+    if v < lo || v > hi {
+        Err("constant integer overflow")
+    } else {
+        Ok(v)
+    }
+}
+
+/// Wider of two optional operand types (None = untyped literal subtree,
+/// which adapts to the other side or to the const's declared type).
+fn combine_const_ty(
+    a: Option<&'static str>,
+    b: Option<&'static str>,
+) -> Option<&'static str> {
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            if checked_int_rank(x) >= checked_int_rank(y) {
+                Some(x)
+            } else {
+                Some(y)
+            }
+        }
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+/// Evaluate an integer const expression with the same checked semantics
+/// as runtime code: `+ - * / %` and unary `-` are range-checked at
+/// every step against the effective type width, shift counts must
+/// satisfy 0 <= n < width ("shift out of range"), and only
+/// `wrapping_*`, shift bit patterns, bitwise ops, and `as` casts wrap.
+/// References to other integer consts fold recursively (depth-capped,
+/// so cycles are a compile error, not a hang). Returns the value and
+/// the subtree's type if it has one (None = pure literals, which adapt
+/// to `ctx_ty`, the enclosing const's canonical type). None overall =
+/// not const-evaluable (caller keeps the raw C constant-expression
+/// path, e.g. float/str consts); Some(Err) = a checked-arithmetic
+/// violation that must be a compile error.
+fn eval_const_int(
+    e: &Expr,
+    ctx_ty: &'static str,
+    consts: &HashMap<String, &ConstDecl>,
+    depth: usize,
+) -> Option<Result<(i128, Option<&'static str>), &'static str>> {
+    if depth > 64 {
+        return Some(Err("constant reference cycle or nesting too deep"));
+    }
     match e {
         Expr::Int(s) => parse_int_literal_mag(s).map(|m| {
-            i128::try_from(m).map_err(|_| "constant integer overflow")
+            i128::try_from(m)
+                .map(|v| (v, None))
+                .map_err(|_| "constant integer overflow")
         }),
-        Expr::Unary { op, operand } if op == "-" => match eval_const_int(operand)? {
-            Ok(v) => Some(v.checked_neg().ok_or("constant integer overflow")),
-            Err(e) => Some(Err(e)),
-        },
+        Expr::Ident(name) => {
+            let decl = consts.get(name)?;
+            let decl_ty = if decl.ty.is_empty() {
+                "i64"
+            } else {
+                checked_int_ty(&decl.ty)?
+            };
+            match eval_const_int(&decl.value, decl_ty, consts, depth + 1)? {
+                Ok((v, _)) => Some(const_range_check(v, decl_ty).map(|v| (v, Some(decl_ty)))),
+                Err(err) => Some(Err(err)),
+            }
+        }
+        Expr::Cast { expr, ty } => {
+            let target = checked_int_ty(ty.trim())?;
+            match eval_const_int(expr, ctx_ty, consts, depth + 1)? {
+                Ok((v, _)) => Some(Ok((wrap_to_int_ty(v, target), Some(target)))),
+                Err(err) => Some(Err(err)),
+            }
+        }
+        Expr::Unary { op, operand } if op == "-" || op == "~" => {
+            let (v, ty) = match eval_const_int(operand, ctx_ty, consts, depth + 1)? {
+                Ok(pair) => pair,
+                Err(err) => return Some(Err(err)),
+            };
+            let eff = ty.unwrap_or(ctx_ty);
+            let res = if op == "~" {
+                Ok(wrap_to_int_ty(!v, eff))
+            } else {
+                match v.checked_neg() {
+                    Some(nv) => const_range_check(nv, eff),
+                    None => Err("constant integer overflow"),
+                }
+            };
+            Some(res.map(|v| (v, ty)))
+        }
         Expr::Binary { op, left, right } => {
-            let l = match eval_const_int(left)? {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
+            let (l, lty) = match eval_const_int(left, ctx_ty, consts, depth + 1)? {
+                Ok(pair) => pair,
+                Err(err) => return Some(Err(err)),
             };
-            let r = match eval_const_int(right)? {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
+            let (r, rty) = match eval_const_int(right, ctx_ty, consts, depth + 1)? {
+                Ok(pair) => pair,
+                Err(err) => return Some(Err(err)),
             };
-            let res = match op.as_str() {
-                "+" => l.checked_add(r).ok_or("constant integer overflow"),
-                "-" => l.checked_sub(r).ok_or("constant integer overflow"),
-                "*" => l.checked_mul(r).ok_or("constant integer overflow"),
+            let combined = combine_const_ty(lty, rty);
+            let eff = combined.unwrap_or(ctx_ty);
+            let res: Result<(i128, Option<&'static str>), &'static str> = match op.as_str() {
+                "+" => l
+                    .checked_add(r)
+                    .ok_or("constant integer overflow")
+                    .and_then(|v| const_range_check(v, eff))
+                    .map(|v| (v, combined)),
+                "-" => l
+                    .checked_sub(r)
+                    .ok_or("constant integer overflow")
+                    .and_then(|v| const_range_check(v, eff))
+                    .map(|v| (v, combined)),
+                "*" => l
+                    .checked_mul(r)
+                    .ok_or("constant integer overflow")
+                    .and_then(|v| const_range_check(v, eff))
+                    .map(|v| (v, combined)),
                 "/" => {
                     if r == 0 {
                         Err("constant integer division by zero")
                     } else {
-                        l.checked_div(r).ok_or("constant integer overflow")
+                        l.checked_div(r)
+                            .ok_or("constant integer overflow")
+                            .and_then(|v| const_range_check(v, eff))
+                            .map(|v| (v, combined))
                     }
                 }
                 "%" => {
                     if r == 0 {
                         Err("constant integer modulo by zero")
                     } else {
-                        l.checked_rem(r).ok_or("constant integer overflow")
+                        l.checked_rem(r)
+                            .ok_or("constant integer overflow")
+                            .and_then(|v| const_range_check(v, eff))
+                            .map(|v| (v, combined))
                     }
                 }
-                "&" => Ok(l & r),
-                "|" => Ok(l | r),
-                "^" => Ok(l ^ r),
+                "&" => Ok((wrap_to_int_ty(l & r, eff), combined)),
+                "|" => Ok((wrap_to_int_ty(l | r, eff), combined)),
+                "^" => Ok((wrap_to_int_ty(l ^ r, eff), combined)),
                 "<<" | ">>" => {
-                    if !(0..128).contains(&r) {
+                    // Width and result type come from the left operand.
+                    let lhs_ty = lty.unwrap_or(ctx_ty);
+                    let (_, _, width) = checked_int_range(lhs_ty);
+                    if r < 0 || r >= width as i128 {
                         Err("constant integer overflow: shift out of range")
                     } else if op == "<<" {
-                        l.checked_shl(r as u32).ok_or("constant integer overflow")
+                        // Bit-pattern result, matching runtime `<<`:
+                        // 1i64 << 63 == INT64_MIN, not an overflow.
+                        Ok((wrap_to_int_ty(l << (r as u32), lhs_ty), lty))
                     } else {
-                        l.checked_shr(r as u32).ok_or("constant integer overflow")
+                        // i128 >> is arithmetic; for unsigned lhs_ty the
+                        // value is non-negative, so it is logical too.
+                        Ok((l >> (r as u32), lty))
                     }
                 }
                 _ => return None,
             };
             Some(res)
+        }
+        Expr::Call { callee, args, .. } => {
+            let name = match callee.as_ref() {
+                Expr::Ident(n) => n.as_str(),
+                _ => return None,
+            };
+            if !matches!(
+                name,
+                "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "wrapping_shl"
+                    | "wrapping_shr"
+            ) || args.len() != 2
+            {
+                return None;
+            }
+            let (l, lty) = match eval_const_int(&args[0], ctx_ty, consts, depth + 1)? {
+                Ok(pair) => pair,
+                Err(err) => return Some(Err(err)),
+            };
+            let (r, rty) = match eval_const_int(&args[1], ctx_ty, consts, depth + 1)? {
+                Ok(pair) => pair,
+                Err(err) => return Some(Err(err)),
+            };
+            let combined = combine_const_ty(lty, rty);
+            let eff = combined.unwrap_or(ctx_ty);
+            let (lo, _, width) = checked_int_range(eff);
+            let v = match name {
+                "wrapping_add" => wrap_to_int_ty(l.wrapping_add(r), eff),
+                "wrapping_sub" => wrap_to_int_ty(l.wrapping_sub(r), eff),
+                "wrapping_mul" => wrap_to_int_ty(l.wrapping_mul(r), eff),
+                "wrapping_shl" => {
+                    let m = ((r as u128) & ((width as u128) - 1)) as u32;
+                    wrap_to_int_ty(l << m, eff)
+                }
+                _ => {
+                    let m = ((r as u128) & ((width as u128) - 1)) as u32;
+                    if lo < 0 {
+                        wrap_to_int_ty(l, eff) >> m
+                    } else {
+                        (wrap_to_int_ty(l, eff) as u128 >> m) as i128
+                    }
+                }
+            };
+            Some(Ok((v, combined)))
         }
         _ => None,
     }
@@ -645,7 +854,8 @@ fn is_generic_coll(ty: &str) -> bool {
 fn is_copy_elem(ty: &str) -> bool {
     matches!(
         strip_ref(ty).2,
-        "i64" | "i32" | "u64" | "usize" | "f64" | "f32" | "bool" | "str"
+        "i64" | "i32" | "i16" | "i8" | "u64" | "u32" | "u16" | "u8" | "usize" | "isize" | "f64"
+            | "f32" | "bool" | "str"
     )
 }
 
@@ -764,6 +974,10 @@ struct Codegen<'a> {
     type_subst: HashMap<String, String>,         // active generic type param subst
     stmts_buf: Vec<String>,                      // hoisted statements before current expression
     indent: usize,
+    // Set only while lowering the literal operand of unary `-`, so
+    // -128i8 / -9223372036854775808i64 are accepted even though the
+    // positive magnitude alone does not fit the signed type.
+    neg_min_literal_ok: bool,
 }
 
 impl<'a> Codegen<'a> {
@@ -847,6 +1061,7 @@ impl<'a> Codegen<'a> {
             type_subst: HashMap::new(),
             stmts_buf: Vec::new(),
             indent: 1,
+            neg_min_literal_ok: false,
         }
     }
 
@@ -924,8 +1139,12 @@ impl<'a> Codegen<'a> {
         match inner {
             "i64" | "usize" | "isize" => "int64_t".to_string(),
             "i32" => "int32_t".to_string(),
+            "i16" => "int16_t".to_string(),
+            "i8" => "int8_t".to_string(),
             "u64" => "uint64_t".to_string(),
             "u32" => "uint32_t".to_string(),
+            "u16" => "uint16_t".to_string(),
+            "u8" => "uint8_t".to_string(),
             "f64" => "double".to_string(),
             "f32" => "float".to_string(),
             "bool" => "bool".to_string(),
@@ -1559,7 +1778,8 @@ impl<'a> Codegen<'a> {
                     ));
                     // sort: scalar/str/String only (typeck enforces)
                     match elem.as_str() {
-                        "i64" | "i32" | "u64" | "usize" | "bool" | "f64" | "f32" => {
+                        "i64" | "i32" | "i16" | "i8" | "u64" | "u32" | "u16" | "u8" | "usize"
+                        | "isize" | "bool" | "f64" | "f32" => {
                             out.push_str(&format!(
                                 "static int {p}_cmp(const void* a, const void* b) {{ {ect} x = *(const {ect}*)a; {ect} y = *(const {ect}*)b; return (x > y) - (x < y); }}\n"
                             ));
@@ -2053,7 +2273,7 @@ impl<'a> Codegen<'a> {
         out.push_str("#include <math.h>\n");
         out.push_str("#include \"ail_runtime.h\"\n");
         // clang warns on unused static inline AIL_UNUSED_FN helpers; gcc does not.
-        out.push_str("#if defined(__GNUC__) || defined(__clang__)\n#define AIL_UNUSED_FN __attribute__((unused))\n#else\n#define AIL_UNUSED_FN\n#endif\n\n");
+        out.push_str("#if defined(__GNUC__) || defined(__clang__)\n#define AIL_UNUSED_FN __attribute__((unused))\n#define AIL_UNUSED_VAR __attribute__((unused))\n#else\n#define AIL_UNUSED_FN\n#define AIL_UNUSED_VAR\n#endif\n\n");
 
         // Dual number helpers if @diff is used
         if has_diff_fns {
@@ -2537,41 +2757,55 @@ impl<'a> Codegen<'a> {
             }
         }
 
-        // Top-level constants. Literal integer const expressions are
-        // folded here with checked arithmetic: overflow / division by
-        // zero is a compile error, never a wrapping C constant.
+        // Top-level constants. Integer const expressions (including
+        // references to other integer consts and wrapping_* calls) are
+        // folded here with checked arithmetic: overflow, division by
+        // zero, and out-of-range shift counts are compile errors,
+        // never wrapping or UB C constants.
+        let const_map: HashMap<String, &ConstDecl> =
+            self.prog.consts.iter().map(|c| (c.name.clone(), c)).collect();
         for c in &self.prog.consts.clone() {
             let ct = self.c_type(&c.ty);
-            let cv = match eval_const_int(&c.value) {
-                Some(Ok(v)) if c.ty.is_empty() || checked_int_ty(&c.ty).is_some() => {
-                    let (lo, hi): (i128, i128) = match c.ty.as_str() {
-                        "i32" => (i32::MIN as i128, i32::MAX as i128),
-                        "u32" => (0, u32::MAX as i128),
-                        "u64" => (0, u64::MAX as i128),
-                        _ => (i64::MIN as i128, i64::MAX as i128),
-                    };
-                    if v < lo || v > hi {
-                        return Err(format!(
-                            "constant integer overflow in const {}: value {} does not fit {}",
-                            c.name,
-                            v,
-                            if c.ty.is_empty() { "i64" } else { &c.ty }
-                        ));
-                    }
-                    match c.ty.as_str() {
-                        "i32" => format!("((int32_t){})", v),
-                        "u32" => format!("UINT32_C({})", v),
-                        "u64" => format!("UINT64_C({})", v),
-                        _ if v == i64::MIN as i128 => "INT64_MIN".to_string(),
-                        _ => format!("INT64_C({})", v),
-                    }
-                }
-                Some(Err(kind)) if c.ty.is_empty() || checked_int_ty(&c.ty).is_some() => {
-                    return Err(format!("{} in const {}", kind, c.name));
-                }
-                _ => self.emit_const_expr(&c.value),
+            let ctx_ty = if c.ty.is_empty() {
+                Some("i64")
+            } else {
+                checked_int_ty(&c.ty)
             };
-            out.push_str(&format!("static const {} __ail_const_{} = {};\n", ct, c.name, cv));
+            let cv = match ctx_ty {
+                Some(ctx) => match eval_const_int(&c.value, ctx, &const_map, 0) {
+                    Some(Ok((v, _))) => {
+                        let (lo, hi, _) = checked_int_range(ctx);
+                        if v < lo || v > hi {
+                            return Err(format!(
+                                "constant integer overflow in const {}: value {} does not fit {}",
+                                c.name,
+                                v,
+                                if c.ty.is_empty() { "i64" } else { &c.ty }
+                            ));
+                        }
+                        match ctx {
+                            "i8" => format!("((int8_t){})", v),
+                            "u8" => format!("((uint8_t){})", v),
+                            "i16" => format!("((int16_t){})", v),
+                            "u16" => format!("((uint16_t){})", v),
+                            "i32" => format!("((int32_t){})", v),
+                            "u32" => format!("UINT32_C({})", v),
+                            "u64" => format!("UINT64_C({})", v),
+                            _ if v == i64::MIN as i128 => "INT64_MIN".to_string(),
+                            _ => format!("INT64_C({})", v),
+                        }
+                    }
+                    Some(Err(kind)) => {
+                        return Err(format!("{} in const {}", kind, c.name));
+                    }
+                    None => self.emit_const_expr(&c.value),
+                },
+                None => self.emit_const_expr(&c.value),
+            };
+            out.push_str(&format!(
+                "static const {} __ail_const_{} AIL_UNUSED_VAR = {};\n",
+                ct, c.name, cv
+            ));
         }
         if !self.prog.consts.is_empty() {
             out.push('\n');
@@ -2708,7 +2942,11 @@ impl<'a> Codegen<'a> {
         let mut out = String::new();
         for bfn in &bench_fns {
             let ret = bfn.return_type.trim();
-            let call = if matches!(ret, "i64" | "i32" | "u64" | "usize" | "bool") {
+            let call = if matches!(
+                ret,
+                "i64" | "i32" | "i16" | "i8" | "u64" | "u32" | "u16" | "u8" | "usize" | "isize"
+                    | "bool"
+            ) {
                 format!("__sink += (int64_t)__ail_fn_{}();", bfn.name)
             } else if matches!(ret, "f64" | "f32") {
                 format!("__sink += (int64_t)__ail_fn_{}();", bfn.name)
@@ -4113,6 +4351,12 @@ impl<'a> Codegen<'a> {
                 let checked_compound = checked_int_ty(&lhs_ty)
                     .and_then(|hty| checked_binop_helper(hty, op).map(|h| (hty, h)));
                 if let Some((hty, helper)) = checked_compound {
+                    // Shift helpers take the count as int64_t.
+                    let rhs_c = if matches!(op.as_str(), "<<=" | ">>=") {
+                        format!("(int64_t)({})", rhs_c)
+                    } else {
+                        rhs_c
+                    };
                     if lhs_c.contains('(') {
                         let ptr = self.fresh_tmp("lhs");
                         out.push_str(&format!(
@@ -4590,20 +4834,37 @@ impl<'a> Codegen<'a> {
     fn emit_expr_inner(&mut self, expr: &Expr, expected_ty: Option<&str>) -> Result<(String, String), String> {
         match expr {
             Expr::Int(s) => {
+                // A literal in a typed integer context takes that type
+                // and must fit it: `let x: u8 = 300;` is a compile
+                // error, not a silent C truncation to 44. The sole
+                // exception is the magnitude of a signed minimum under
+                // unary `-` (neg_min_literal_ok), which the unary arm
+                // folds to the negative literal.
                 let ty = match expected_ty {
-                    Some("i32") => "i32",
-                    Some("u64") => "u64",
-                    Some("usize") => "usize",
-                    _ => "i64",
+                    Some(t) if checked_int_ty(strip_ref(t).2).is_some() => {
+                        strip_ref(t).2.to_string()
+                    }
+                    _ => "i64".to_string(),
                 };
-                let lit = if ty == "u64" {
-                    format!("UINT64_C({})", s)
-                } else if ty == "i32" {
-                    format!("((int32_t){})", s)
-                } else {
-                    format!("INT64_C({})", s)
+                let canon = checked_int_ty(&ty).unwrap();
+                if let Some(mag) = parse_int_literal_mag(s) {
+                    let (lo, hi, _) = checked_int_range(canon);
+                    let min_mag = if lo < 0 { (-lo) as u128 } else { 0 };
+                    if mag > hi as u128
+                        && !(self.neg_min_literal_ok && lo < 0 && mag == min_mag)
+                    {
+                        return Err(format!(
+                            "E0201: integer literal {} does not fit {} (range {}..={}); use an explicit `as` cast to truncate",
+                            s, ty, lo, hi
+                        ));
+                    }
+                }
+                let lit = match canon {
+                    "u64" => format!("UINT64_C({})", s),
+                    "i64" => format!("INT64_C({})", s),
+                    _ => format!("(({}){})", checked_int_c_ty(canon), s),
                 };
-                Ok((lit, ty.to_string()))
+                Ok((lit, ty))
             }
             Expr::Float(s) => {
                 let ty = if expected_ty == Some("f32") { "f32" } else { "f64" };
@@ -4671,7 +4932,13 @@ impl<'a> Codegen<'a> {
                     };
                     return Ok((format!("(&({}))", oc), rty));
                 }
-                let (oc, oty) = self.emit_expr(operand, expected_ty)?;
+                let saved_neg_ok = self.neg_min_literal_ok;
+                if op == "-" && matches!(operand.as_ref(), Expr::Int(_)) {
+                    self.neg_min_literal_ok = true;
+                }
+                let emitted = self.emit_expr(operand, expected_ty);
+                self.neg_min_literal_ok = saved_neg_ok;
+                let (oc, oty) = emitted?;
                 // Checked integer negation. A negated literal folds to a
                 // negative literal (so -9223372036854775808 emits INT64_MIN
                 // instead of an out-of-range positive constant); any other
@@ -4679,15 +4946,25 @@ impl<'a> Codegen<'a> {
                 if op == "-" {
                     if let Expr::Int(s) = operand.as_ref() {
                         if let Some(mag) = parse_int_literal_mag(s) {
-                            match oty.as_str() {
-                                "i32" if mag <= 2147483648 => {
+                            if let Some(hty) = checked_int_ty(strip_ref(&oty).2) {
+                                let (lo, _, _) = checked_int_range(hty);
+                                if lo < 0 && mag <= (-lo) as u128 {
+                                    if hty == "i64" && mag == 9223372036854775808 {
+                                        return Ok(("INT64_MIN".to_string(), oty));
+                                    }
+                                    if hty == "i64" {
+                                        return Ok((format!("INT64_C(-{})", mag), oty));
+                                    }
                                     return Ok((
-                                        format!("((int32_t)-{})", mag),
+                                        format!(
+                                            "(({})-{})",
+                                            checked_int_c_ty(hty),
+                                            mag
+                                        ),
                                         oty,
                                     ));
                                 }
-                                "u64" | "u32" if mag != 0 => {
-                                    let hty = checked_int_ty(&oty).unwrap();
+                                if lo == 0 && mag != 0 {
                                     return Ok((
                                         format!(
                                             "ail_{}_neg(({} )({}))",
@@ -4698,21 +4975,30 @@ impl<'a> Codegen<'a> {
                                         oty,
                                     ));
                                 }
-                                "i64" | "usize" | "isize" if mag == 9223372036854775808 => {
-                                    return Ok(("INT64_MIN".to_string(), oty));
-                                }
-                                "i64" | "usize" | "isize" if mag < 9223372036854775808 => {
-                                    return Ok((format!("INT64_C(-{})", mag), oty));
-                                }
-                                _ => {}
                             }
                         }
                     }
-                    let (is_ref, _, inner) = strip_ref(&oty);
-                    if !is_ref {
-                        if let Some(hty) = checked_int_ty(inner) {
-                            return Ok((format!("ail_{}_neg({})", hty, oc), oty));
-                        }
+                    let (_, _, inner) = strip_ref(&oty);
+                    if let Some(hty) = checked_int_ty(inner) {
+                        return Ok((
+                            format!("ail_{}_neg({})", hty, deref_int_operand(oc, &oty)),
+                            inner.to_string(),
+                        ));
+                    }
+                }
+                // Bitwise not on a narrow integer must stay narrow:
+                // ~(255u8) is 0, not C's promoted -256.
+                if op == "~" {
+                    let (_, _, inner) = strip_ref(&oty);
+                    if let Some(hty) = checked_int_ty(inner) {
+                        return Ok((
+                            format!(
+                                "(({})~({}))",
+                                checked_int_c_ty(hty),
+                                deref_int_operand(oc, &oty)
+                            ),
+                            inner.to_string(),
+                        ));
                     }
                 }
                 let cop = match op.as_str() {
@@ -4784,8 +5070,58 @@ impl<'a> Codegen<'a> {
                     self.stmts_buf.push(format!("{}}}\n", pad));
                     return Ok((res, "bool".to_string()));
                 }
-                let (lc, lty) = self.emit_expr(left, None)?;
-                let (rc, rty) = self.emit_expr(right, Some(&lty))?;
+                // Shifts: result type and count limit come from the
+                // left operand alone; the count is any integer, passed
+                // as int64_t to the checked helper (a u64 count above
+                // INT64_MAX converts negative and traps, which is the
+                // correct outcome for an out-of-range count). Other
+                // arithmetic propagates a typed integer expectation to
+                // the left operand so `let x: u8 = 200 + 100;` checks
+                // at u8 width instead of truncating an i64 result.
+                let (lc, lty, rc, rty) = if matches!(op.as_str(), "<<" | ">>") {
+                    let (lc, lty) = self.emit_expr(left, expected_ty)?;
+                    let (rc, rty) = self.emit_expr(right, Some("i64"))?;
+                    let li = strip_ref(&lty).2;
+                    let ri = strip_ref(&rty).2;
+                    if let (Some(hty), Some(_)) =
+                        (checked_int_ty(li), checked_int_ty(ri))
+                    {
+                        let helper = checked_binop_helper(hty, op).unwrap();
+                        return Ok((
+                            format!(
+                                "{}({}, (int64_t)({}))",
+                                helper,
+                                deref_int_operand(lc, &lty),
+                                deref_int_operand(rc, &rty)
+                            ),
+                            strip_ref(&lty).2.to_string(),
+                        ));
+                    }
+                    (lc, lty, rc, rty)
+                } else {
+                    let left_expected = expected_ty.filter(|t| {
+                        checked_int_ty(strip_ref(t).2).is_some()
+                            && matches!(
+                                op.as_str(),
+                                "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^"
+                            )
+                    });
+                    let (lc, lty) = self.emit_expr(left, left_expected)?;
+                    let (rc, rty) = self.emit_expr(right, Some(&lty))?;
+                    (lc, lty, rc, rty)
+                };
+                // Borrowed integer operands (`v[0] + 1`, `&x < y`) deref
+                // to values for numeric ops; structural equality and
+                // owned types keep the reference for addr_of below.
+                let (lc, rc) = if matches!(
+                    op.as_str(),
+                    "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "==" | "!=" | "<"
+                        | "<=" | ">" | ">="
+                ) {
+                    (deref_int_operand(lc, &lty), deref_int_operand(rc, &rty))
+                } else {
+                    (lc, rc)
+                };
                 if (op == "==" || op == "!=") && (lty == "str" || rty == "str") {
                     let eq = format!("ail_str_eq({}, {})", lc, rc);
                     let res = if op == "!=" { format!("(!{})", eq) } else { eq };
@@ -4831,6 +5167,22 @@ impl<'a> Codegen<'a> {
                 }
                 if op == "+" && lty == "str" && rty == "str" {
                     return Ok((format!("ail_str_concat({}, {})", lc, rc), "str".to_string()));
+                }
+                // Bitwise ops on narrow integers cast back to the
+                // result width (C would promote u8|u8 to int).
+                if matches!(op.as_str(), "&" | "|" | "^") {
+                    let li = strip_ref(&lty).2;
+                    let ri = strip_ref(&rty).2;
+                    if let (Some(lrank), Some(rrank)) =
+                        (checked_int_rank(li), checked_int_rank(ri))
+                    {
+                        let res_ty = if lrank >= rrank { li } else { ri };
+                        let ct = checked_int_c_ty(checked_int_ty(res_ty).unwrap());
+                        return Ok((
+                            format!("(({})(({}) {} ({})))", ct, lc, op, rc),
+                            res_ty.to_string(),
+                        ));
+                    }
                 }
                 // Checked integer arithmetic: trap on overflow / div-by-zero
                 // instead of C UB or silent wrapping (see ail_runtime.h).
@@ -5887,6 +6239,74 @@ impl<'a> Codegen<'a> {
             return self.emit_user_fn_call(&format!("__ail_fn_{}", name), fd, args, None);
         }
 
+        // Wrapping arithmetic builtins: the explicit two's-complement
+        // escape hatch from checked arithmetic. Width comes from the
+        // operands (wider wins for + - *; left operand for shifts) or
+        // from a typed integer expectation for literal operands, e.g.
+        // `let b: i32 = wrapping_add(2147483647, 1);` wraps at i32.
+        // Shift counts are masked modulo the width, never trap.
+        if matches!(
+            name.as_str(),
+            "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "wrapping_shl"
+                | "wrapping_shr"
+        ) && args.len() == 2
+        {
+            let is_shift = matches!(name.as_str(), "wrapping_shl" | "wrapping_shr");
+            let arg0_expected = expected_ty
+                .filter(|t| checked_int_ty(strip_ref(t).2).is_some());
+            let (ac, aty) = self.emit_expr(&args[0], arg0_expected)?;
+            let (bc, bty) = if is_shift {
+                self.emit_expr(&args[1], Some("i64"))?
+            } else {
+                self.emit_expr(&args[1], Some(&aty))?
+            };
+            let ai = strip_ref(&aty).2;
+            let bi = strip_ref(&bty).2;
+            let (res_ty, helper_ty) = if is_shift {
+                match checked_int_ty(ai) {
+                    Some(h) => (ai.to_string(), h),
+                    None => {
+                        return Err(format!(
+                            "E0201: {} requires an integer left operand, got {}",
+                            name, aty
+                        ))
+                    }
+                }
+            } else {
+                match (checked_int_rank(ai), checked_int_rank(bi)) {
+                    (Some(ar), Some(br)) => {
+                        let res = if ar >= br { ai } else { bi };
+                        (res.to_string(), checked_int_ty(res).unwrap())
+                    }
+                    _ => {
+                        return Err(format!(
+                            "E0201: {} requires integer operands, got {} and {}",
+                            name, aty, bty
+                        ))
+                    }
+                }
+            };
+            let ct = checked_int_c_ty(helper_ty);
+            let ac = deref_int_operand(ac, &aty);
+            let bc = deref_int_operand(bc, &bty);
+            let ac = if checked_int_ty(ai) == Some(helper_ty) {
+                ac
+            } else {
+                format!("({})({})", ct, ac)
+            };
+            let bc = if is_shift {
+                format!("(int64_t)({})", bc)
+            } else if checked_int_ty(bi) == Some(helper_ty) {
+                bc
+            } else {
+                format!("({})({})", ct, bc)
+            };
+            return Ok((
+                format!("ail_{}_{}({}, {})", helper_ty, name, ac, bc),
+                res_ty,
+            ));
+        }
+
         // Check `@diff` synthesized derivative functions `<fn>_grad` or `<fn>_d<k>`
         if let Some(base) = name.strip_suffix("_grad") {
             if self.fn_defs.get(base).map_or(false, |f| f.is_diff) {
@@ -6073,7 +6493,12 @@ impl<'a> Codegen<'a> {
             "to_f32" | "f32" => (format!("((float)({}))", acs[0]), "f32"),
             "to_i64" | "i64" => (format!("((int64_t)({}))", acs[0]), "i64"),
             "to_i32" | "i32" => (format!("((int32_t)({}))", acs[0]), "i32"),
+            "to_i16" | "i16" => (format!("((int16_t)({}))", acs[0]), "i16"),
+            "to_i8" | "i8" => (format!("((int8_t)({}))", acs[0]), "i8"),
             "to_u64" | "u64" => (format!("((uint64_t)({}))", acs[0]), "u64"),
+            "to_u32" | "u32" => (format!("((uint32_t)({}))", acs[0]), "u32"),
+            "to_u16" | "u16" => (format!("((uint16_t)({}))", acs[0]), "u16"),
+            "to_u8" | "u8" => (format!("((uint8_t)({}))", acs[0]), "u8"),
             "to_usize" | "usize" => (format!("((int64_t)({}))", acs[0]), "usize"),
 
             // Strings (borrowed `str`)
@@ -6195,6 +6620,20 @@ impl<'a> Codegen<'a> {
                 self.mark_moved_if_ident(&args[0], true);
                 (format!("ail_vec_f64_free({})", ptrs[0]), "void")
             }
+            // Procedural VecStr aliases (same missing-arm class:
+            // declared in the arity table, fell through to undeclared
+            // C calls; needed to build proc_exec argv vectors)
+            "vec_str_len" => (format!("ail_vec_str_len({})", ptrs[0]), "i64"),
+            "vec_str_get" => (format!("ail_vec_str_get({}, {})", ptrs[0], acs[1]), "str"),
+            "vec_str_set" => (format!("ail_vec_str_set({}, {}, {})", ptrs[0], acs[1], acs[2]), "void"),
+            "vec_str_push" => (format!("ail_vec_str_push({}, {})", ptrs[0], acs[1]), "void"),
+            "vec_str_pop" => (format!("ail_vec_str_pop({})", ptrs[0]), "str"),
+            "vec_str_clear" => (format!("ail_vec_str_clear({})", ptrs[0]), "void"),
+            "vec_str_clone" => (format!("ail_vec_str_clone({})", ptrs[0]), "VecStr"),
+            "vec_str_free" => {
+                self.mark_moved_if_ident(&args[0], true);
+                (format!("ail_vec_str_free({})", ptrs[0]), "void")
+            }
             "gguf_save_header" => (format!("ail_gguf_save_header({}, {}, {})", acs[0], acs[1], acs[2]), "bool"),
             "gguf_verify_magic" => (format!("ail_gguf_verify_magic({})", acs[0]), "bool"),
             "http_serve" => {
@@ -6241,6 +6680,13 @@ impl<'a> Codegen<'a> {
             "fs_exists" => (format!("ail_fs_exists({})", acs[0]), "bool"),
             "fs_remove" => (format!("ail_fs_remove({})", acs[0]), "bool"),
             "fs_list_dir" => (format!("ail_fs_list_dir({})", acs[0]), "VecStr"),
+            // fs_try_*: same operations; outcome (0 or OS error code)
+            // is read back with fs_last_error() immediately after.
+            "fs_try_read_to_string" => (format!("ail_fs_try_read_string({})", acs[0]), "String"),
+            "fs_try_write_string" => (format!("ail_fs_try_write_string({}, {})", acs[0], acs[1]), "bool"),
+            "fs_try_remove" => (format!("ail_fs_try_remove({})", acs[0]), "bool"),
+            "fs_try_list_dir" => (format!("ail_fs_try_list_dir({})", acs[0]), "VecStr"),
+            "fs_last_error" => ("ail_fs_last_error()".to_string(), "i64"),
 
             "env_args" => ("ail_env_args()".to_string(), "VecStr"),
             "env_get" => (format!("ail_env_get({})", acs[0]), "String"),
@@ -6249,6 +6695,23 @@ impl<'a> Codegen<'a> {
 
             "proc_exit" => (format!("ail_proc_exit({})", acs[0]), "void"),
             "proc_run" => (format!("ail_proc_run({})", acs[0]), "i64"),
+            // proc_exec(program, &args): direct exec, argv literal, no shell.
+            "proc_exec" => (format!("ail_proc_exec({}, {})", acs[0], ptrs[1]), "i64"),
+
+            // Deterministic rand (SplitMix64): state is &mut i64.
+            "rand_next" => (format!("ail_rand_next({})", ptrs[0]), "i64"),
+            "rand_below" => (format!("ail_rand_below({}, {})", ptrs[0], acs[1]), "i64"),
+            "rand_range" => (format!("ail_rand_range({}, {}, {})", ptrs[0], acs[1], acs[2]), "i64"),
+            "rand_f64" => (format!("ail_rand_f64({})", ptrs[0]), "f64"),
+            "rand_bool" => (format!("ail_rand_bool({})", ptrs[0]), "bool"),
+
+            // Hex / base64 (std::encoding)
+            "hex_encode" => (format!("ail_hex_encode({})", acs[0]), "String"),
+            "hex_decode" => (format!("ail_hex_decode({})", acs[0]), "String"),
+            "hex_is_valid" => (format!("ail_hex_is_valid({})", acs[0]), "bool"),
+            "base64_encode" => (format!("ail_base64_encode({})", acs[0]), "String"),
+            "base64_decode" => (format!("ail_base64_decode({})", acs[0]), "String"),
+            "base64_is_valid" => (format!("ail_base64_is_valid({})", acs[0]), "bool"),
 
             "time_monotonic_ms" => ("ail_time_monotonic_ms()".to_string(), "i64"),
             "time_unix_ms" => ("ail_time_unix_ms()".to_string(), "i64"),

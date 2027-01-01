@@ -1,0 +1,16 @@
+fn main() -> i64 {
+    let mx = 9223372036854775807;
+    let mn = -9223372036854775808;
+    assert_eq(wrapping_add(mx, 1), mn);
+    assert_eq(wrapping_add(mx, mx), -2);
+    assert_eq(wrapping_add(40, 2), 42);
+    let a32: i32 = 2147483647;
+    let b32: i32 = wrapping_add(a32, 1);
+    assert_eq(b32, -2147483648);
+    let au: u64 = 9223372036854775807;
+    let bu: u64 = au + au + 1;
+    let zero: u64 = 0;
+    assert_eq(wrapping_add(bu, 1), zero);
+    println("wrapping_add_ok");
+    return 0;
+}

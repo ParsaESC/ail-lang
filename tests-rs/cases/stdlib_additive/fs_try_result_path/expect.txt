@@ -1,0 +1,5 @@
+# Additive stdlib slice: fs_try_* Result structs carrying path + code
+source=stdlib-additive
+mode=run
+expect=ok
+stdout_contains=fs_try_ok

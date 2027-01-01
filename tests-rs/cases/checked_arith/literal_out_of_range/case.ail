@@ -1,0 +1,6 @@
+fn main() -> i64 {
+    let a: u8 = 300;
+    println(a);
+    println("unreachable");
+    return 0;
+}

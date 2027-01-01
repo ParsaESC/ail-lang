@@ -383,21 +383,25 @@ fn builtin_ret_ty(name: &str) -> Ty {
         | "argc" | "now_ns" | "count_lines" | "count_words"
         | "vec_i64_len" | "vec_i64_get" | "vec_i64_pop" | "vec_f64_len"
         | "vec_str_len" | "map_i64_len" | "map_i64_get" | "string_len"
-        | "proc_run" | "time_monotonic_ms" | "time_unix_ms" | "json_get_i64"
+        | "proc_run" | "proc_exec" | "fs_last_error" | "rand_next" | "rand_below" | "rand_range"
+        | "time_monotonic_ms" | "time_unix_ms" | "json_get_i64"
         | "net_tcp_listen" | "net_tcp_local_port" | "net_tcp_accept" | "net_tcp_connect" | "net_tcp_send" | "http_serve"
-        | "min" | "max" | "clamp" | "vec_sum" | "vec_min" | "vec_max" => Ty::Int,
+        | "min" | "max" | "clamp" | "vec_sum" | "vec_min" | "vec_max"
+        | "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "wrapping_shl" | "wrapping_shr" => Ty::Int,
         "str_eq" | "str_starts_with" | "str_is_i64" | "fs_write"
         | "map_i64_set" | "map_i64_has" | "map_i64_del"
         | "string_is_empty" | "string_eq" | "fs_write_string" | "fs_exists" | "fs_remove" | "env_has"
+        | "fs_try_write_string" | "fs_try_remove" | "rand_bool" | "hex_is_valid" | "base64_is_valid"
         | "json_is_valid" | "json_has_key" | "gguf_save_header" | "gguf_verify_magic" => Ty::Bool,
         "str_concat" | "str_slice" | "argv" | "fs_read" | "vec_str_get" | "vec_str_pop" | "string_as_str" => Ty::Str,
         "sqrt" | "sin" | "cos" | "exp" | "log" | "tanh" | "fabs" | "abs" | "pow"
-        | "vec_f64_get" | "ad_scalar" | "now_ms" => Ty::Float,
+        | "vec_f64_get" | "ad_scalar" | "now_ms" | "rand_f64" => Ty::Float,
         "vec_i64_new" => Ty::VecI64,
         "vec_f64_new" => Ty::VecF64,
-        "vec_str_new" | "vec_str_clone" | "map_i64_keys" | "fs_list_dir" | "env_args" | "str_split_lines" => Ty::VecStr,
+        "vec_str_new" | "vec_str_clone" | "map_i64_keys" | "fs_list_dir" | "fs_try_list_dir" | "env_args" | "str_split_lines" => Ty::VecStr,
         "map_i64_new" | "map_i64_clone" => Ty::MapI64,
-        "string_new" | "string_from" | "string_clone" | "fs_read_to_string" | "env_get" | "env_cwd"
+        "string_new" | "string_from" | "string_clone" | "fs_read_to_string" | "fs_try_read_to_string" | "env_get" | "env_cwd"
+        | "hex_encode" | "hex_decode" | "base64_encode" | "base64_decode"
         | "json_escape" | "json_get_str" | "net_tcp_recv" => Ty::OwnedString,
         "tensor_zeros" | "tensor_ones" | "tensor_fill" | "tensor_randn" | "tensor_clone"
         | "tensor_add" | "tensor_sub" | "tensor_mul" | "tensor_matmul" | "tensor_transpose"

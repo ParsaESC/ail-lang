@@ -1,0 +1,11 @@
+fn main() -> i64 {
+    assert_eq(wrapping_shr(-8, 2), -2);
+    assert_eq(wrapping_shr(-8, 64), -8);
+    assert_eq(wrapping_shr(-8, 0 - 1), -1);
+    assert_eq(wrapping_shr(256, 8), 1);
+    let au: u32 = 2147483648;
+    let bu: u32 = wrapping_shr(au, 32);
+    assert_eq(bu, au);
+    println("wrapping_shr_ok");
+    return 0;
+}

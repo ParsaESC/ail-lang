@@ -491,7 +491,45 @@ fn unique_tmp_stem(prefix: &str) -> PathBuf {
     env::temp_dir().join(format!("{}_{}_{}", prefix, process::id(), nanos))
 }
 
-fn compile_c_to_bin(c_path: &Path, out_bin: &Path, runtime_dir: &Path, release: bool) -> Result<(), String> {
+/// Compile + link generated C under one shared deadline
+/// (`compile_timeout_ms` covers both stages together) and a per-stream
+/// output cap on compiler diagnostics. A stage that exceeds the
+/// remaining budget has its whole process group killed (the compiler
+/// driver spawns cc1/as/ld children).
+fn compile_c_to_bin(
+    c_path: &Path,
+    out_bin: &Path,
+    runtime_dir: &Path,
+    release: bool,
+    compile_timeout_ms: u64,
+    cap: usize,
+) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_millis(compile_timeout_ms);
+    let remaining = |stage: &str| -> Result<Duration, String> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            Err(format!(
+                "C compile timed out after {} ms ({} stage); process tree killed",
+                compile_timeout_ms, stage
+            ))
+        } else {
+            Ok(left)
+        }
+    };
+    let stage_error = |stage: &str, out: &RunOutcome| -> String {
+        let mut msg = format!(
+            "C {} failed: {}",
+            stage,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if out.stderr_truncated {
+            msg.push_str(&format!(
+                "\n[compiler output truncated at {} bytes; {} bytes total]",
+                cap, out.stderr_bytes
+            ));
+        }
+        msg
+    };
     let cc = env::var("AIL_CC").unwrap_or_else(|_| "gcc".to_string());
     let rt_c = runtime_dir.join("src/ail_runtime.c");
     let ai_c = runtime_dir.join("src/ail_ai.c");
@@ -513,10 +551,18 @@ fn compile_c_to_bin(c_path: &Path, out_bin: &Path, runtime_dir: &Path, release: 
         cmd1.arg(f);
     }
     cmd1.arg("-I").arg(&rt_inc).arg(c_path).arg("-o").arg(&obj_path);
-    let out1 = cmd1.output().map_err(|e| format!("failed to run {}: {}", cc, e))?;
-    if !out1.status.success() {
+    let out1 = run_bounded(cmd1, remaining("compile")?, cap)
+        .map_err(|e| format!("failed to run {}: {}", cc, e))?;
+    if out1.timed_out {
         let _ = fs::remove_file(&obj_path);
-        return Err(format!("C compile failed: {}", String::from_utf8_lossy(&out1.stderr)));
+        return Err(format!(
+            "C compile timed out after {} ms (compile stage); process tree killed",
+            compile_timeout_ms
+        ));
+    }
+    if out1.exit_code != Some(0) {
+        let _ = fs::remove_file(&obj_path);
+        return Err(stage_error("compile", &out1));
     }
 
     let mut cmd2 = Command::new(&cc);
@@ -529,11 +575,17 @@ fn compile_c_to_bin(c_path: &Path, out_bin: &Path, runtime_dir: &Path, release: 
         cmd2.arg(&ai_c);
     }
     cmd2.arg("-o").arg(out_bin).arg("-lm").arg("-lpthread");
-    let out2 = cmd2.output();
+    let out2 = run_bounded(cmd2, remaining("link")?, cap);
     let _ = fs::remove_file(&obj_path);
     let out2 = out2.map_err(|e| format!("failed to link with {}: {}", cc, e))?;
-    if !out2.status.success() {
-        return Err(format!("C link failed: {}", String::from_utf8_lossy(&out2.stderr)));
+    if out2.timed_out {
+        return Err(format!(
+            "C compile timed out after {} ms (link stage); process tree killed",
+            compile_timeout_ms
+        ));
+    }
+    if out2.exit_code != Some(0) {
+        return Err(stage_error("link", &out2));
     }
     Ok(())
 }
@@ -671,84 +723,201 @@ fn extract_include_dirs(args: &HashMap<String, JsonVal>) -> Result<Vec<PathBuf>,
     Ok(out)
 }
 
-// ── ail_run Execution Timeout ───────────────────────────────────────────
+// ── Bounded Child Processes: Timeout, Process-Group Kill, Output Cap ──
 //
-// `timeout_ms` argument wins, then `AIL_MCP_RUN_TIMEOUT_MS`, then 30 s.
-// Values outside 1..=600_000 ms are rejected rather than clamped, so a
-// caller never silently gets a different limit than it asked for. On
-// expiry the child is killed and reaped and the partial stdout/stderr
-// captured so far is returned with `timeout:true`. Only the direct
-// child is killed (zero-dependency std has no process-group kill), so
-// grandchildren a program spawns may outlive it.
+// Every child the MCP server spawns (the C compiler/linker for
+// `ail_build`/`ail_run`, and the executed program for `ail_run`) runs
+// under three bounds:
+//   * a timeout (run: `timeout_ms` arg, else `AIL_MCP_RUN_TIMEOUT_MS`,
+//     else 30 s; compile+link together: `compile_timeout_ms` arg, else
+//     `AIL_MCP_COMPILE_TIMEOUT_MS`, else 120 s; both 1..=600_000 ms),
+//   * a per-stream output cap (`max_output_bytes` arg, else
+//     `AIL_MCP_MAX_OUTPUT_BYTES`, else 1 MiB; 1 KiB..=64 MiB) — excess
+//     output is drained and discarded so the child cannot deadlock on
+//     a full pipe or exhaust server memory, and the result reports
+//     `stdout_truncated`/`stderr_truncated` plus total byte counts,
+//   * process-tree teardown: on Unix the child starts in its own
+//     process group and a timeout (or a grandchild still holding the
+//     output pipes after the child exits) SIGKILLs the whole group, so
+//     grandchildren a program spawns do not outlive the call. A
+//     grandchild that calls setsid() itself escapes the group; that
+//     and the Windows fallback (direct child only, no job object) are
+//     documented limits, not a sandbox.
+// Out-of-range limit values are rejected rather than clamped, so a
+// caller never silently gets a different limit than it asked for. The
+// in-process frontend (check/codegen) is not covered by the compile
+// timeout; it is bounded by the parser/typeck recursion caps.
 
 const DEFAULT_RUN_TIMEOUT_MS: u64 = 30_000;
-const MAX_RUN_TIMEOUT_MS: u64 = 600_000;
+const DEFAULT_COMPILE_TIMEOUT_MS: u64 = 120_000;
+const MAX_TIMEOUT_MS: u64 = 600_000;
+const DEFAULT_MAX_OUTPUT_BYTES: u64 = 1_048_576;
+const MIN_MAX_OUTPUT_BYTES: u64 = 1_024;
+const MAX_MAX_OUTPUT_BYTES: u64 = 67_108_864;
 
-fn run_timeout_ms(args: &HashMap<String, JsonVal>) -> Result<u64, String> {
-    let check = |ms: u64, what: &str| -> Result<u64, String> {
-        if (1..=MAX_RUN_TIMEOUT_MS).contains(&ms) {
-            Ok(ms)
+fn bounded_limit(
+    args: &HashMap<String, JsonVal>,
+    arg_name: &str,
+    env_name: &str,
+    default: u64,
+    min: u64,
+    max: u64,
+) -> Result<u64, String> {
+    let check = |v: u64, what: &str| -> Result<u64, String> {
+        if (min..=max).contains(&v) {
+            Ok(v)
         } else {
             Err(format!(
-                "{} must be an integer timeout_ms between 1 and {} (got {})",
-                what, MAX_RUN_TIMEOUT_MS, ms
+                "{} must be an integer {} between {} and {} (got {})",
+                what, arg_name, min, max, v
             ))
         }
     };
-    if let Some(v) = args.get("timeout_ms") {
+    if let Some(v) = args.get(arg_name) {
         return match v.as_u64() {
-            Some(ms) => check(ms, "timeout_ms"),
+            Some(n) => check(n, arg_name),
             None => Err(format!(
-                "timeout_ms must be an integer between 1 and {}",
-                MAX_RUN_TIMEOUT_MS
+                "{} must be an integer between {} and {}",
+                arg_name, min, max
             )),
         };
     }
-    if let Ok(env_val) = env::var("AIL_MCP_RUN_TIMEOUT_MS") {
+    if let Ok(env_val) = env::var(env_name) {
         if !env_val.trim().is_empty() {
             return match env_val.trim().parse::<u64>() {
-                Ok(ms) => check(ms, "AIL_MCP_RUN_TIMEOUT_MS"),
+                Ok(n) => check(n, env_name),
                 Err(_) => Err(format!(
-                    "AIL_MCP_RUN_TIMEOUT_MS must be an integer timeout_ms between 1 and {} (got '{}')",
-                    MAX_RUN_TIMEOUT_MS, env_val
+                    "{} must be an integer {} between {} and {} (got '{}')",
+                    env_name, arg_name, min, max, env_val
                 )),
             };
         }
     }
-    Ok(DEFAULT_RUN_TIMEOUT_MS)
+    Ok(default)
+}
+
+fn run_timeout_ms(args: &HashMap<String, JsonVal>) -> Result<u64, String> {
+    bounded_limit(
+        args,
+        "timeout_ms",
+        "AIL_MCP_RUN_TIMEOUT_MS",
+        DEFAULT_RUN_TIMEOUT_MS,
+        1,
+        MAX_TIMEOUT_MS,
+    )
+}
+
+fn compile_timeout_ms(args: &HashMap<String, JsonVal>) -> Result<u64, String> {
+    bounded_limit(
+        args,
+        "compile_timeout_ms",
+        "AIL_MCP_COMPILE_TIMEOUT_MS",
+        DEFAULT_COMPILE_TIMEOUT_MS,
+        1,
+        MAX_TIMEOUT_MS,
+    )
+}
+
+fn max_output_bytes(args: &HashMap<String, JsonVal>) -> Result<usize, String> {
+    bounded_limit(
+        args,
+        "max_output_bytes",
+        "AIL_MCP_MAX_OUTPUT_BYTES",
+        DEFAULT_MAX_OUTPUT_BYTES,
+        MIN_MAX_OUTPUT_BYTES,
+        MAX_MAX_OUTPUT_BYTES,
+    )
+    .map(|n| n as usize)
 }
 
 struct RunOutcome {
     exit_code: Option<i32>,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+    stdout_bytes: u64,
+    stderr_bytes: u64,
     timed_out: bool,
 }
 
-/// Run `bin` capturing stdout/stderr, killing it after `timeout_ms`.
-/// Pipes are drained on threads so a chatty program cannot deadlock on
-/// a full pipe buffer; stdin is null so the program cannot consume
-/// JSON-RPC frames meant for the server.
-fn run_with_timeout(bin: &Path, prog_args: &[String], timeout_ms: u64) -> Result<RunOutcome, String> {
-    let mut child = Command::new(bin)
-        .args(prog_args)
-        .stdin(Stdio::null())
+/// SIGKILL a whole Unix process group (negative pid). Zero-dependency:
+/// `kill(2)` is declared directly instead of pulling in libc.
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    if pid > 1 && pid <= i32::MAX as u32 {
+        // SAFETY: kill(2) with a negative pid targets the process
+        // group led by our spawned child; SIGKILL is 9 on every Unix.
+        unsafe {
+            kill(-(pid as i32), 9);
+        }
+    }
+}
+
+/// Kill the child and, on Unix, its whole process group. On Windows
+/// there is no zero-dependency job-object wrapper here, so only the
+/// direct child is killed (documented limit).
+fn kill_process_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    kill_process_group(child.id());
+    let _ = child.kill();
+}
+
+type DrainResult = (Vec<u8>, bool, u64);
+
+/// Run a command capturing stdout/stderr under a timeout and a
+/// per-stream output cap. Pipes are drained on threads (excess bytes
+/// counted and discarded) so a chatty child cannot deadlock on a full
+/// pipe buffer or exhaust memory; stdin is null so the child cannot
+/// consume JSON-RPC frames meant for the server. On Unix the child
+/// leads its own process group; a timeout kills the whole group, and
+/// if a grandchild still holds the pipes 500 ms after the child exits,
+/// the group is killed so the call cannot hang on inherited pipes.
+fn run_bounded(
+    mut cmd: Command,
+    timeout: Duration,
+    cap: usize,
+) -> Result<RunOutcome, String> {
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = std::sync::mpsc::channel::<DrainResult>();
         std::thread::spawn(move || {
-            let mut buf = Vec::new();
+            let mut buf: Vec<u8> = Vec::new();
+            let mut total: u64 = 0;
             if let Some(mut p) = pipe {
-                let _ = p.read_to_end(&mut buf);
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match p.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            total += n as u64;
+                            if buf.len() < cap {
+                                let keep = (cap - buf.len()).min(n);
+                                buf.extend_from_slice(&chunk[..keep]);
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
             }
-            buf
-        })
+            let _ = tx.send((buf, total > cap as u64, total));
+        });
+        rx
     };
-    let out_thread = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let err_thread = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let out_rx = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err_rx = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let deadline = Instant::now() + timeout;
     let mut timed_out = false;
     let status = loop {
         match child.try_wait() {
@@ -756,20 +925,57 @@ fn run_with_timeout(bin: &Path, prog_args: &[String], timeout_ms: u64) -> Result
             Ok(None) => {
                 if Instant::now() >= deadline {
                     timed_out = true;
-                    let _ = child.kill();
+                    kill_process_tree(&mut child);
                     break child.wait().map_err(|e| e.to_string())?;
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => {
+                kill_process_tree(&mut child);
+                return Err(e.to_string());
+            }
         }
     };
+    // Collect drain results; if a grandchild inherited the pipes and
+    // keeps them open after the child exited, kill the group after a
+    // short grace period instead of blocking forever.
+    let grace_deadline = Instant::now() + Duration::from_millis(500);
+    let collect = |rx: &std::sync::mpsc::Receiver<DrainResult>,
+                       child: &mut std::process::Child|
+     -> DrainResult {
+        let remaining = grace_deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok(v) => v,
+            Err(_) => {
+                kill_process_tree(child);
+                rx.recv().unwrap_or_default()
+            }
+        }
+    };
+    let (stdout, stdout_truncated, stdout_bytes) = collect(&out_rx, &mut child);
+    let (stderr, stderr_truncated, stderr_bytes) = collect(&err_rx, &mut child);
     Ok(RunOutcome {
         exit_code: status.code(),
-        stdout: out_thread.join().unwrap_or_default(),
-        stderr: err_thread.join().unwrap_or_default(),
+        stdout,
+        stderr,
+        stdout_truncated,
+        stderr_truncated,
+        stdout_bytes,
+        stderr_bytes,
         timed_out,
     })
+}
+
+/// Run `bin` under the `ail_run` timeout and output cap.
+fn run_with_timeout(
+    bin: &Path,
+    prog_args: &[String],
+    timeout_ms: u64,
+    cap: usize,
+) -> Result<RunOutcome, String> {
+    let mut cmd = Command::new(bin);
+    cmd.args(prog_args);
+    run_bounded(cmd, Duration::from_millis(timeout_ms), cap)
 }
 
 fn hir_opts(args: &HashMap<String, JsonVal>) -> Result<ailc_hir::HirLoadOptions, String> {
@@ -843,7 +1049,7 @@ fn resolve_input_file(args: &HashMap<String, JsonVal>) -> Result<InputFile, Stri
 
 // ── MCP Tools Catalog & Dispatch ────────────────────────────────────────
 
-const TOOLS_LIST_JSON: &str = r#"{"tools":[{"name":"ail_check","description":"Type, symbol, and borrow check an AIL file or inline source; returns compact JSON diagnostics.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_fix","description":"Apply idempotent deterministic auto-fixes (e.g. missing mut) and re-check an AIL file or inline source.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_hir","description":"Resolve transitive imports and emit HIR JSON + SHA-256 fingerprint.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_map","description":"Return a compact symbol map (structs, enums, traits, consts, functions) for an AIL file or inline source.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"compact":{"type":"boolean"}}}},{"name":"ail_query","description":"Search AIL declarations matching a symbol name in a file, inline source, or across stdlib/tools/examples.","inputSchema":{"type":"object","properties":{"symbol":{"type":"string"},"path":{"type":"string"},"source":{"type":"string"}},"required":["symbol"]}},{"name":"ail_emit_c","description":"Emit strict ISO C11 code for an AIL file or inline source.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"release":{"type":"boolean"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_build","description":"Compile an AIL file or inline source to a native binary via strict ISO C11.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"output":{"type":"string"},"output_path":{"type":"string"},"release":{"type":"boolean"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_run","description":"Compile and execute an AIL file or inline source in a temp binary, returning exit code and captured stdout/stderr. Killed after timeout_ms (default 30000, env AIL_MCP_RUN_TIMEOUT_MS). Paths are confined to the MCP workspace root.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"release":{"type":"boolean"},"timeout_ms":{"type":"integer","minimum":1,"maximum":600000},"args":{"type":"array","items":{"type":"string"}},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_explain","description":"Explain a diagnostic code (e.g. E0401, E0701, W0003): title, explanation, failing/passing examples, fix guidance.","inputSchema":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}},{"name":"ail_index","description":"Compact project symbol + call graph index (modules, symbols with signatures, call edges) for a file or directory.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}}}},{"name":"ail_verify","description":"Agent pre-commit gate: fmt check + lint + type/borrow check per file, compact JSON per stage.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_context","description":"Generate deterministic AIL.agent.md project context (graph, entry points, public API, conventions) as markdown text.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}}}},{"name":"ail_spec_mini","description":"Return AIL_SPEC_MINI.md (<650 tokens) to bootstrap agent AIL syntax/type knowledge in 1 call.","inputSchema":{"type":"object","properties":{}}}]}"#;
+const TOOLS_LIST_JSON: &str = r#"{"tools":[{"name":"ail_check","description":"Type, symbol, and borrow check an AIL file or inline source; returns compact JSON diagnostics.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_fix","description":"Apply idempotent deterministic auto-fixes (e.g. missing mut) and re-check an AIL file or inline source.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_hir","description":"Resolve transitive imports and emit HIR JSON + SHA-256 fingerprint.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_map","description":"Return a compact symbol map (structs, enums, traits, consts, functions) for an AIL file or inline source.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"compact":{"type":"boolean"}}}},{"name":"ail_query","description":"Search AIL declarations matching a symbol name in a file, inline source, or across stdlib/tools/examples.","inputSchema":{"type":"object","properties":{"symbol":{"type":"string"},"path":{"type":"string"},"source":{"type":"string"}},"required":["symbol"]}},{"name":"ail_emit_c","description":"Emit strict ISO C11 code for an AIL file or inline source.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"release":{"type":"boolean"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_build","description":"Compile an AIL file or inline source to a native binary via strict ISO C11. Compile+link killed after compile_timeout_ms (default 120000, env AIL_MCP_COMPILE_TIMEOUT_MS); compiler output capped at max_output_bytes per stream (default 1048576, env AIL_MCP_MAX_OUTPUT_BYTES).","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"output":{"type":"string"},"output_path":{"type":"string"},"release":{"type":"boolean"},"compile_timeout_ms":{"type":"integer","minimum":1,"maximum":600000},"max_output_bytes":{"type":"integer","minimum":1024,"maximum":67108864},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_run","description":"Compile and execute an AIL file or inline source in a temp binary, returning exit code and captured stdout/stderr. Program process tree killed after timeout_ms (default 30000, env AIL_MCP_RUN_TIMEOUT_MS); compile+link killed after compile_timeout_ms (default 120000, env AIL_MCP_COMPILE_TIMEOUT_MS); stdout/stderr each capped at max_output_bytes (default 1048576, env AIL_MCP_MAX_OUTPUT_BYTES) with stdout_truncated/stderr_truncated flags and total byte counts. Paths are confined to the MCP workspace root.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"release":{"type":"boolean"},"timeout_ms":{"type":"integer","minimum":1,"maximum":600000},"compile_timeout_ms":{"type":"integer","minimum":1,"maximum":600000},"max_output_bytes":{"type":"integer","minimum":1024,"maximum":67108864},"args":{"type":"array","items":{"type":"string"}},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_explain","description":"Explain a diagnostic code (e.g. E0401, E0701, W0003): title, explanation, failing/passing examples, fix guidance.","inputSchema":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}},{"name":"ail_index","description":"Compact project symbol + call graph index (modules, symbols with signatures, call edges) for a file or directory.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}}}},{"name":"ail_verify","description":"Agent pre-commit gate: fmt check + lint + type/borrow check per file, compact JSON per stage.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"include_dirs":{"type":"array","items":{"type":"string"}},"search_paths":{"type":"array","items":{"type":"string"}}}}},{"name":"ail_context","description":"Generate deterministic AIL.agent.md project context (graph, entry points, public API, conventions) as markdown text.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}}}},{"name":"ail_spec_mini","description":"Return AIL_SPEC_MINI.md (<650 tokens) to bootstrap agent AIL syntax/type knowledge in 1 call.","inputSchema":{"type":"object","properties":{}}}]}"#;
 
 fn handle_tool_call(
     id_json: &str,
@@ -1273,6 +1479,14 @@ fn handle_tool_call(
                     if cfg!(windows) { p.with_extension("exe") } else { p.with_extension("") }
                 }
             };
+            let compile_ms = match compile_timeout_ms(args) {
+                Ok(t) => t,
+                Err(e) => return jsonrpc_err(id_json, -32602, &e),
+            };
+            let cap = match max_output_bytes(args) {
+                Ok(c) => c,
+                Err(e) => return jsonrpc_err(id_json, -32602, &e),
+            };
             let opts = match hir_opts(args) {
                 Ok(o) => o,
                 Err(e) => return jsonrpc_err(id_json, -32602, &e),
@@ -1300,7 +1514,7 @@ fn handle_tool_call(
             if let Err(e) = fs::write(&tmp_c, &c_code) {
                 return jsonrpc_ok(id_json, &mcp_tool_result(&e.to_string(), true));
             }
-            let res = compile_c_to_bin(&tmp_c, &out_bin, &rt_dir, release);
+            let res = compile_c_to_bin(&tmp_c, &out_bin, &rt_dir, release, compile_ms, cap);
             let _ = fs::remove_file(&tmp_c);
             match res {
                 Ok(()) => {
@@ -1329,6 +1543,14 @@ fn handle_tool_call(
             let release = args.get("release").and_then(|v| v.as_bool()).unwrap_or(false);
             let timeout_ms = match run_timeout_ms(args) {
                 Ok(t) => t,
+                Err(e) => return jsonrpc_err(id_json, -32602, &e),
+            };
+            let compile_ms = match compile_timeout_ms(args) {
+                Ok(t) => t,
+                Err(e) => return jsonrpc_err(id_json, -32602, &e),
+            };
+            let cap = match max_output_bytes(args) {
+                Ok(c) => c,
                 Err(e) => return jsonrpc_err(id_json, -32602, &e),
             };
             let mut prog_args = Vec::new();
@@ -1367,24 +1589,28 @@ fn handle_tool_call(
             if let Err(e) = fs::write(&tmp_c, &c_code) {
                 return jsonrpc_ok(id_json, &mcp_tool_result(&e.to_string(), true));
             }
-            let comp = compile_c_to_bin(&tmp_c, &tmp_bin, &rt_dir, release);
+            let comp = compile_c_to_bin(&tmp_c, &tmp_bin, &rt_dir, release, compile_ms, cap);
             let _ = fs::remove_file(&tmp_c);
             if let Err(e) = comp {
                 let _ = fs::remove_file(&tmp_bin);
                 return jsonrpc_ok(id_json, &mcp_tool_result(&e, true));
             }
-            let out = run_with_timeout(&tmp_bin, &prog_args, timeout_ms);
+            let out = run_with_timeout(&tmp_bin, &prog_args, timeout_ms, cap);
             let _ = fs::remove_file(&tmp_bin);
             match out {
                 Ok(o) if o.timed_out => {
                     let stdout_s = String::from_utf8_lossy(&o.stdout);
                     let stderr_s = String::from_utf8_lossy(&o.stderr);
                     let txt = format!(
-                        "{{\"ok\":false,\"timeout\":true,\"timeout_ms\":{},\"exit_code\":null,\"error\":\"ail_run timed out after {} ms; process killed\",\"stdout\":\"{}\",\"stderr\":\"{}\"}}",
+                        "{{\"ok\":false,\"timeout\":true,\"timeout_ms\":{},\"exit_code\":null,\"error\":\"ail_run timed out after {} ms; process tree killed\",\"stdout\":\"{}\",\"stderr\":\"{}\",\"stdout_truncated\":{},\"stderr_truncated\":{},\"stdout_bytes\":{},\"stderr_bytes\":{}}}",
                         timeout_ms,
                         timeout_ms,
                         esc_json(&stdout_s),
-                        esc_json(&stderr_s)
+                        esc_json(&stderr_s),
+                        o.stdout_truncated,
+                        o.stderr_truncated,
+                        o.stdout_bytes,
+                        o.stderr_bytes
                     );
                     jsonrpc_ok(id_json, &mcp_tool_result(&txt, true))
                 }
@@ -1393,11 +1619,15 @@ fn handle_tool_call(
                     let stdout_s = String::from_utf8_lossy(&o.stdout);
                     let stderr_s = String::from_utf8_lossy(&o.stderr);
                     let txt = format!(
-                        "{{\"ok\":{},\"timeout\":false,\"exit_code\":{},\"stdout\":\"{}\",\"stderr\":\"{}\"}}",
+                        "{{\"ok\":{},\"timeout\":false,\"exit_code\":{},\"stdout\":\"{}\",\"stderr\":\"{}\",\"stdout_truncated\":{},\"stderr_truncated\":{},\"stdout_bytes\":{},\"stderr_bytes\":{}}}",
                         if code == 0 { "true" } else { "false" },
                         code,
                         esc_json(&stdout_s),
-                        esc_json(&stderr_s)
+                        esc_json(&stderr_s),
+                        o.stdout_truncated,
+                        o.stderr_truncated,
+                        o.stdout_bytes,
+                        o.stderr_bytes
                     );
                     jsonrpc_ok(id_json, &mcp_tool_result(&txt, code != 0))
                 }

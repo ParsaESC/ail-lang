@@ -1,0 +1,71 @@
+use std::rand;
+
+fn main() -> i64 {
+    // SplitMix64 stream: same seed, same values, on every platform.
+    // Expected values are the published SplitMix64 outputs for seed 0/42
+    // reinterpreted as signed i64 bit patterns.
+    let mut s = 0;
+    assert_eq(rand_next(&mut s), -2152535657050944081);
+    assert_eq(rand_next(&mut s), 7960286522194355700);
+    assert_eq(rand_next(&mut s), 487617019471545679);
+    assert_eq(rand_next(&mut s), -537132696929009172);
+    assert_eq(rand_next(&mut s), 1961750202426094747);
+
+    // Reseeding reproduces the stream exactly.
+    let mut a = 42;
+    let mut b = 42;
+    for i in 0..16 {
+        assert_eq(rand_next(&mut a), rand_next(&mut b));
+    }
+    assert_eq(a, b);
+
+    // rand_below: mask-rejection draws in [0, n), deterministic.
+    let mut c = 42;
+    assert_eq(rand_below(&mut c, 100), 21);
+    assert_eq(rand_below(&mut c, 100), 3);
+    assert_eq(rand_below(&mut c, 100), 82);
+    assert_eq(rand_below(&mut c, 100), 20);
+    assert_eq(rand_below(&mut c, 100), 6);
+    let mut d = 7;
+    for i in 0..200 {
+        let v = rand_below(&mut d, 6);
+        assert(v >= 0 && v < 6, "below in range");
+    }
+    // Invalid bound: -1 and the state does not advance.
+    let mut e = 99;
+    assert_eq(rand_below(&mut e, 0), -1);
+    assert_eq(rand_below(&mut e, -5), -1);
+    assert_eq(e, 99);
+
+    // rand_range: [lo, hi), empty range returns lo without advancing.
+    let mut f = 42;
+    assert_eq(rand_range(&mut f, 10, 110), 31);
+    let mut g = 5;
+    assert_eq(rand_range(&mut g, 3, 3), 3);
+    assert_eq(rand_range(&mut g, 3, 2), 3);
+    assert_eq(g, 5);
+    let mut h = 123;
+    for i in 0..200 {
+        let v = rand_range(&mut h, -50, 50);
+        assert(v >= -50 && v < 50, "range in bounds");
+    }
+
+    // rand_f64 in [0, 1); rand_bool deterministic for seed 0.
+    let mut j = 0;
+    let x = rand_f64(&mut j);
+    assert(x >= 0.0 && x < 1.0, "f64 in [0,1)");
+    assert(x > 0.8833 && x < 0.8834, "f64 seed0 value");
+    let mut k = 0;
+    assert(rand_bool(&mut k), "bool seed0 true");
+
+    // std::rand wrappers follow the same stream.
+    let mut m = 0;
+    assert_eq(next_i64(&mut m), -2152535657050944081);
+    let mut n = 42;
+    assert_eq(below(&mut n, 100), 21);
+    let mut o = 42;
+    assert_eq(range_i64(&mut o, 10, 110), 31);
+
+    println("rand_ok");
+    return 0;
+}

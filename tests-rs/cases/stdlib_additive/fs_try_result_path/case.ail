@@ -1,0 +1,64 @@
+use std::fs;
+
+@fs fn main() -> i64 {
+    // Missing file: Err result carrying the path and a nonzero code.
+    let missing = try_read_to_string("no_such_dir_xyz/missing.txt");
+    assert(!missing.is_ok, "missing read is err");
+    assert(missing.error.code != 0, "missing read code nonzero");
+    assert(str_eq(missing.error.path.as_str(), "no_such_dir_xyz/missing.txt"), "error keeps path");
+    assert_eq(missing.value.len(), 0);
+
+    // Write + read roundtrip: Ok, code 0, path still attached.
+    let w = try_write_string("note.txt", "hello fs_try");
+    assert(w.is_ok, "write ok");
+    assert_eq(w.error.code, 0);
+    assert(str_eq(w.error.path.as_str(), "note.txt"), "write path attached");
+    let r = try_read_to_string("note.txt");
+    assert(r.is_ok, "read ok");
+    assert_eq(r.error.code, 0);
+    assert(str_eq(r.value.as_str(), "hello fs_try"), "read value");
+
+    // Empty file is Ok with empty value: distinguishable from missing.
+    let we = try_write_string("empty.txt", "");
+    assert(we.is_ok, "empty write ok");
+    let re = try_read_to_string("empty.txt");
+    assert(re.is_ok, "empty read ok");
+    assert_eq(re.value.len(), 0);
+    assert_eq(re.error.code, 0);
+
+    // Write into a missing directory: Err + path + code.
+    let wb = try_write_string("no_such_dir_xyz/out.txt", "x");
+    assert(!wb.is_ok, "bad write is err");
+    assert(wb.error.code != 0, "bad write code nonzero");
+    assert(str_eq(wb.error.path.as_str(), "no_such_dir_xyz/out.txt"), "bad write path");
+
+    // List dir: Ok for ".", Err for a missing directory.
+    let listing = try_list_dir(".");
+    assert(listing.is_ok, "list . ok");
+    assert(listing.value.len() >= 2, "list . sees note+empty");
+    let bad_listing = try_list_dir("no_such_dir_xyz");
+    assert(!bad_listing.is_ok, "list missing is err");
+    assert(bad_listing.error.code != 0, "list missing code nonzero");
+    assert(str_eq(bad_listing.error.path.as_str(), "no_such_dir_xyz"), "list path");
+
+    // Remove: Ok once, Err the second time.
+    let rm1 = try_remove("note.txt");
+    assert(rm1.is_ok, "remove ok");
+    let rm2 = try_remove("note.txt");
+    assert(!rm2.is_ok, "second remove is err");
+    assert(rm2.error.code != 0, "second remove code nonzero");
+    assert(str_eq(rm2.error.path.as_str(), "note.txt"), "remove path");
+
+    // Builtin layer: fs_try_* + fs_last_error read immediately after.
+    let v = fs_try_read_to_string("missing2.txt");
+    assert(fs_last_error() != 0, "builtin missing sets last error");
+    assert_eq(v.len(), 0);
+    let v2 = fs_try_read_to_string("empty.txt");
+    assert_eq(fs_last_error(), 0);
+    assert_eq(v2.len(), 0);
+
+    let cleanup = try_remove("empty.txt");
+    assert(cleanup.is_ok, "cleanup remove ok");
+    println("fs_try_ok");
+    return 0;
+}

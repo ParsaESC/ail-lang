@@ -1,0 +1,12 @@
+fn main() -> i64 {
+    let mx = 9223372036854775807;
+    assert_eq(wrapping_mul(mx, 2), -2);
+    assert_eq(wrapping_mul(6, 7), 42);
+    let big = 4611686018427387904;
+    assert_eq(wrapping_mul(big, 4), 0);
+    let a32: i32 = 65536;
+    let b32: i32 = wrapping_mul(a32, a32);
+    assert_eq(b32, 0);
+    println("wrapping_mul_ok");
+    return 0;
+}

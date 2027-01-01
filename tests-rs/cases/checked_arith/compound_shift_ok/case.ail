@@ -1,0 +1,13 @@
+fn main() -> i64 {
+    let mut a = 1;
+    a <<= 3;
+    assert_eq(a, 8);
+    a >>= 1;
+    assert_eq(a, 4);
+    let mut b: u32 = 1;
+    b <<= 31;
+    b >>= 31;
+    assert_eq(b, 1);
+    println("compound_shift_ok");
+    return 0;
+}

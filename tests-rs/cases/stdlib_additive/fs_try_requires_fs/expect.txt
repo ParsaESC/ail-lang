@@ -1,0 +1,5 @@
+# Additive stdlib slice: fs_try_* are @fs capability builtins
+source=stdlib-additive
+mode=check
+expect=error
+code=E0701

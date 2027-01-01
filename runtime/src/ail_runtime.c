@@ -47,6 +47,16 @@
 static _Atomic int64_t g_alloc_count = 0;
 static _Atomic int64_t g_live_allocs = 0;
 
+/* Outcome of the most recent fs_* / fs_try_* call on this thread:
+ * 0 = success, otherwise the OS error code. See ail_fs_last_error. */
+#if defined(_MSC_VER)
+static __declspec(thread) int64_t g_fs_last_error = 0;
+#else
+static _Thread_local int64_t g_fs_last_error = 0;
+#endif
+static void ail_fs_set_error(int64_t code) { g_fs_last_error = code; }
+static void ail_fs_set_errno(void) { g_fs_last_error = errno != 0 ? (int64_t)errno : -1; }
+
 static void* ail_aligned_alloc64(size_t bytes) {
     if (bytes > SIZE_MAX - 63U) ail_panic("aligned_alloc64 size overflow");
     atomic_fetch_add_explicit(&g_alloc_count, 1, memory_order_relaxed);
@@ -301,28 +311,36 @@ char* ail_str_concat(const char* a, const char* b) {
     return out;
 }
 char* ail_fs_read_to_string(const char* path) {
-    if (!path) return strdup("");
+    if (!path || !*path) { ail_fs_set_error(EINVAL); return strdup(""); }
     FILE* f = fopen(path, "rb");
-    if (!f) return strdup("");
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return strdup(""); }
+    if (!f) { ail_fs_set_errno(); return strdup(""); }
+    if (fseek(f, 0, SEEK_END) != 0) { ail_fs_set_errno(); fclose(f); return strdup(""); }
     long sz = ftell(f);
-    if (sz < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return strdup(""); }
+    if (sz < 0 || fseek(f, 0, SEEK_SET) != 0) { ail_fs_set_errno(); fclose(f); return strdup(""); }
     char* buf = (char*)malloc((size_t)sz + 1);
-    if (!buf) { fclose(f); return strdup(""); }
+    if (!buf) { ail_fs_set_error(ENOMEM); fclose(f); return strdup(""); }
     size_t n = (sz > 0) ? fread(buf, 1, (size_t)sz, f) : 0;
-    if (ferror(f)) { free(buf); fclose(f); return strdup(""); }
+    if (ferror(f)) { ail_fs_set_errno(); free(buf); fclose(f); return strdup(""); }
     buf[n] = '\0';
     fclose(f);
+    ail_fs_set_error(0);
     return buf;
 }
-bool ail_fs_write_string(const char* path, const char* content) {
-    if (!path) return false;
+bool ail_fs_try_write_string(const char* path, const char* content) {
+    if (!path || !*path) { ail_fs_set_error(EINVAL); return false; }
     FILE* f = fopen(path, "wb");
-    if (!f) return false;
+    if (!f) { ail_fs_set_errno(); return false; }
     size_t len = content ? strlen(content) : 0;
     bool ok = (len == 0) ? true : (fwrite(content, 1, len, f) == len);
-    fclose(f);
+    if (!ok) ail_fs_set_errno();
+    /* fclose flushes: a failure here (full disk, NFS) means the bytes
+     * may not have landed, so it is part of the result. */
+    if (fclose(f) != 0 && ok) { ail_fs_set_errno(); ok = false; }
+    if (ok) ail_fs_set_error(0);
     return ok;
+}
+bool ail_fs_write_string(const char* path, const char* content) {
+    return ail_fs_try_write_string(path, content);
 }
 int64_t ail_count_lines(const char* s) {
     if (!s || !*s) return 0;
@@ -1928,11 +1946,13 @@ void ail_string_free(AilString* s) {
 }
 
 /* ── Core Stdlib Primitives (std::fs, std::env, std::process, std::time) */
-AilString ail_fs_read_string(const char* path) {
+int64_t ail_fs_last_error(void) { return g_fs_last_error; }
+
+AilString ail_fs_try_read_string(const char* path) {
     AilString out = { NULL, 0, 0 };
-    if (!path) return out;
+    if (!path || !*path) { ail_fs_set_error(EINVAL); return out; }
     FILE* f = fopen(path, "rb");
-    if (!f) return out;
+    if (!f) { ail_fs_set_errno(); return out; }
     char chunk[4096];
     for (;;) {
         size_t n = fread(chunk, 1, sizeof(chunk), f);
@@ -1945,39 +1965,67 @@ AilString ail_fs_read_string(const char* path) {
         }
         if (n < sizeof(chunk)) {
             if (ferror(f)) {
+                ail_fs_set_errno();
                 ail_string_free(&out);
+                fclose(f);
+                return out;
             }
             break;
         }
     }
     fclose(f);
+    ail_fs_set_error(0);
     return out;
 }
 
+AilString ail_fs_read_string(const char* path) {
+    return ail_fs_try_read_string(path);
+}
+
 bool ail_fs_exists(const char* path) {
-    if (!path || !*path) return false;
+    if (!path || !*path) { ail_fs_set_error(EINVAL); return false; }
 #ifdef _WIN32
-    return _access(path, 0) == 0;
+    bool ok = _access(path, 0) == 0;
 #else
-    return access(path, F_OK) == 0;
+    bool ok = access(path, F_OK) == 0;
 #endif
+    if (ok) ail_fs_set_error(0); else ail_fs_set_errno();
+    return ok;
+}
+
+bool ail_fs_try_remove(const char* path) {
+    if (!path || !*path) { ail_fs_set_error(EINVAL); return false; }
+    if (remove(path) != 0) { ail_fs_set_errno(); return false; }
+    ail_fs_set_error(0);
+    return true;
 }
 
 bool ail_fs_remove(const char* path) {
-    if (!path || !*path) return false;
-    return remove(path) == 0;
+    return ail_fs_try_remove(path);
 }
 
-AilVecStr ail_fs_list_dir(const char* path) {
+AilVecStr ail_fs_try_list_dir(const char* path) {
     AilVecStr out = ail_vec_str_new();
-    if (!path || !*path) return out;
+    if (!path || !*path) { ail_fs_set_error(EINVAL); return out; }
 #ifdef _WIN32
     AilString pat = ail_string_new(path);
     ail_string_push_str(&pat, "\\*");
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(ail_string_as_str(&pat), &fd);
     ail_string_free(&pat);
-    if (h == INVALID_HANDLE_VALUE) return out;
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        /* An existing but empty directory also yields
+         * ERROR_FILE_NOT_FOUND; that is Ok with zero entries. */
+        DWORD attrs = GetFileAttributesA(path);
+        if (err == ERROR_FILE_NOT_FOUND && attrs != INVALID_FILE_ATTRIBUTES &&
+            (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            ail_fs_set_error(0);
+        } else {
+            ail_fs_set_error(err != 0 ? (int64_t)err : -1);
+        }
+        return out;
+    }
     do {
         if (strcmp(fd.cFileName, ".") != 0 && strcmp(fd.cFileName, "..") != 0) {
             ail_vec_str_push(&out, fd.cFileName);
@@ -1986,16 +2034,29 @@ AilVecStr ail_fs_list_dir(const char* path) {
     FindClose(h);
 #else
     DIR* d = opendir(path);
-    if (!d) return out;
+    if (!d) { ail_fs_set_errno(); return out; }
     struct dirent* ent = NULL;
+    errno = 0;
     while ((ent = readdir(d)) != NULL) {
         if (strcmp(ent->d_name, ".") != 0 && strcmp(ent->d_name, "..") != 0) {
             ail_vec_str_push(&out, ent->d_name);
         }
+        errno = 0;
     }
+    int read_err = errno;
     closedir(d);
+    if (read_err != 0) {
+        ail_fs_set_error((int64_t)read_err);
+        ail_vec_str_free(&out);
+        return ail_vec_str_new();
+    }
 #endif
+    ail_fs_set_error(0);
     return out;
+}
+
+AilVecStr ail_fs_list_dir(const char* path) {
+    return ail_fs_try_list_dir(path);
 }
 
 AilVecStr ail_env_args(void) {
@@ -2042,6 +2103,308 @@ int64_t ail_proc_run(const char* cmd) {
     if (WIFEXITED(status)) return (int64_t)WEXITSTATUS(status);
     return (int64_t)status;
 #endif
+}
+
+#ifdef _WIN32
+/* Append one argv element to a CreateProcess command line, quoted per
+ * the CommandLineToArgvW rules so the child parses it back verbatim.
+ * This is argument quoting for a direct exec — no cmd.exe is involved,
+ * so shell metacharacters (& | %VAR% ...) stay literal. */
+static void ail_proc_append_quoted(AilString* cmd, const char* arg) {
+    if (!arg) arg = "";
+    bool quote = *arg == '\0';
+    for (const char* p = arg; *p; p++) {
+        if (*p == ' ' || *p == '\t' || *p == '"') quote = true;
+    }
+    if (!quote) {
+        ail_string_push_str(cmd, arg);
+        return;
+    }
+    ail_string_push_str(cmd, "\"");
+    size_t backslashes = 0;
+    for (const char* p = arg; ; p++) {
+        if (*p == '\\') {
+            backslashes++;
+            continue;
+        }
+        if (*p == '"' || *p == '\0') {
+            /* Backslashes before a quote (or the closing quote) double. */
+            for (size_t i = 0; i < backslashes * 2; i++) ail_string_push_str(cmd, "\\");
+            backslashes = 0;
+            if (*p == '\0') break;
+            ail_string_push_str(cmd, "\\\"");
+            continue;
+        }
+        for (size_t i = 0; i < backslashes; i++) ail_string_push_str(cmd, "\\");
+        backslashes = 0;
+        char one[2] = { *p, '\0' };
+        ail_string_push_str(cmd, one);
+    }
+    ail_string_push_str(cmd, "\"");
+}
+#endif
+
+/* Direct exec with an argv vector — no shell on any platform.
+ * Returns the exit code, 128+signal on POSIX signal death, or -1 when
+ * the program could not be started (not found, not executable, ...),
+ * which keeps "missing program" distinct from "program exited 127". */
+int64_t ail_proc_exec(const char* program, const AilVecStr* args) {
+    if (!program || !*program) return -1;
+    int64_t nargs = (args && args->len > 0) ? args->len : 0;
+#ifdef _WIN32
+    AilString cmd = { NULL, 0, 0 };
+    ail_proc_append_quoted(&cmd, program);
+    for (int64_t i = 0; i < nargs; i++) {
+        ail_string_push_str(&cmd, " ");
+        ail_proc_append_quoted(&cmd, args->data ? args->data[i] : "");
+    }
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    memset(&pi, 0, sizeof(pi));
+    /* CreateProcessA may modify the command line buffer in place. */
+    BOOL started = CreateProcessA(NULL, cmd.data, NULL, NULL, FALSE, 0,
+                                  NULL, NULL, &si, &pi);
+    ail_string_free(&cmd);
+    if (!started) return -1;
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 0;
+    BOOL got = GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return got ? (int64_t)code : -1;
+#else
+    char** argv = (char**)malloc(((size_t)nargs + 2) * sizeof(char*));
+    if (!argv) return -1;
+    argv[0] = (char*)program;
+    for (int64_t i = 0; i < nargs; i++) {
+        argv[i + 1] = (args->data && args->data[i]) ? args->data[i] : (char*)"";
+    }
+    argv[nargs + 1] = NULL;
+    /* Exec-error pipe: the write end is close-on-exec, so the parent
+     * reads EOF once exec succeeds, or the child's errno if it fails. */
+    int err_pipe[2];
+    if (pipe(err_pipe) != 0) { free(argv); return -1; }
+    int flags = fcntl(err_pipe[1], F_GETFD);
+    if (flags >= 0) fcntl(err_pipe[1], F_SETFD, flags | FD_CLOEXEC);
+    fflush(NULL); /* do not duplicate buffered stdio into the child */
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(err_pipe[0]);
+        close(err_pipe[1]);
+        free(argv);
+        return -1;
+    }
+    if (pid == 0) {
+        close(err_pipe[0]);
+        execvp(program, argv);
+        int e = errno;
+        ssize_t w = write(err_pipe[1], &e, sizeof(e));
+        (void)w;
+        _exit(127);
+    }
+    close(err_pipe[1]);
+    free(argv);
+    int child_errno = 0;
+    size_t got = 0;
+    while (got < sizeof(child_errno)) {
+        ssize_t r = read(err_pipe[0], (char*)&child_errno + got,
+                         sizeof(child_errno) - got);
+        if (r == 0) break;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        got += (size_t)r;
+    }
+    close(err_pipe[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    if (got == sizeof(child_errno)) return -1; /* exec itself failed */
+    if (WIFEXITED(status)) return (int64_t)WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return (int64_t)(128 + WTERMSIG(status));
+    return -1;
+#endif
+}
+
+/* ── Deterministic Random (SplitMix64) ─────────────────────────────── */
+/* The state is caller-owned and threaded explicitly (&mut i64 in AIL),
+ * so streams are reproducible and independent per state variable.
+ * SplitMix64 has a 2^64 period and passes standard statistical tests;
+ * it is not cryptographic and must not be used for secrets/tokens. */
+static uint64_t ail_rand_next_u64(int64_t* state) {
+    uint64_t z = (uint64_t)*state + UINT64_C(0x9E3779B97F4A7C15);
+    *state = (int64_t)z;
+    z = (z ^ (z >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)) * UINT64_C(0x94D049BB133111EB);
+    return z ^ (z >> 31);
+}
+
+int64_t ail_rand_next(int64_t* state) {
+    if (!state) return 0;
+    return (int64_t)ail_rand_next_u64(state);
+}
+
+/* Uniform in [0, n) by mask rejection: no modulo bias. n >= 1. */
+static uint64_t ail_rand_below_u64(int64_t* state, uint64_t n) {
+    uint64_t mask = n - 1;
+    mask |= mask >> 1;
+    mask |= mask >> 2;
+    mask |= mask >> 4;
+    mask |= mask >> 8;
+    mask |= mask >> 16;
+    mask |= mask >> 32;
+    for (;;) {
+        uint64_t v = ail_rand_next_u64(state) & mask;
+        if (v < n) return v;
+    }
+}
+
+int64_t ail_rand_below(int64_t* state, int64_t n) {
+    if (!state || n <= 0) return -1;
+    return (int64_t)ail_rand_below_u64(state, (uint64_t)n);
+}
+
+int64_t ail_rand_range(int64_t* state, int64_t lo, int64_t hi) {
+    if (!state || hi <= lo) return lo;
+    /* Unsigned span arithmetic: [INT64_MIN, INT64_MAX) cannot overflow. */
+    uint64_t span = (uint64_t)hi - (uint64_t)lo;
+    return (int64_t)((uint64_t)lo + ail_rand_below_u64(state, span));
+}
+
+double ail_rand_f64(int64_t* state) {
+    if (!state) return 0.0;
+    /* Top 53 bits scaled by 2^-53: uniform in [0, 1). */
+    return (double)(ail_rand_next_u64(state) >> 11) * (1.0 / 9007199254740992.0);
+}
+
+bool ail_rand_bool(int64_t* state) {
+    if (!state) return false;
+    return (ail_rand_next_u64(state) >> 63) != 0;
+}
+
+/* ── Hex / Base64 (std::encoding) ───────────────────────────────────── */
+static int ail_hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+bool ail_hex_is_valid(const char* s) {
+    if (!s) return false;
+    size_t n = strlen(s);
+    if (n % 2 != 0) return false;
+    for (size_t i = 0; i < n; i++) {
+        if (ail_hex_digit(s[i]) < 0) return false;
+    }
+    return true;
+}
+
+AilString ail_hex_encode(const char* s) {
+    AilString out = { NULL, 0, 0 };
+    if (!s || !*s) return out;
+    static const char digits[] = "0123456789abcdef";
+    size_t n = strlen(s);
+    if (n > (size_t)INT64_MAX / 2) ail_panic("hex_encode size overflow");
+    ail_string_reserve(&out, (int64_t)(2 * n) + 1);
+    for (size_t i = 0; i < n; i++) {
+        unsigned char b = (unsigned char)s[i];
+        out.data[2 * i] = digits[b >> 4];
+        out.data[2 * i + 1] = digits[b & 0x0F];
+    }
+    out.len = (int64_t)(2 * n);
+    out.data[out.len] = '\0';
+    return out;
+}
+
+AilString ail_hex_decode(const char* s) {
+    AilString out = { NULL, 0, 0 };
+    if (!ail_hex_is_valid(s) || !*s) return out;
+    size_t n = strlen(s) / 2;
+    ail_string_reserve(&out, (int64_t)n + 1);
+    for (size_t i = 0; i < n; i++) {
+        out.data[i] = (char)((ail_hex_digit(s[2 * i]) << 4) |
+                             ail_hex_digit(s[2 * i + 1]));
+    }
+    out.len = (int64_t)n;
+    out.data[out.len] = '\0';
+    return out;
+}
+
+static int ail_base64_digit(char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return 26 + (c - 'a');
+    if (c >= '0' && c <= '9') return 52 + (c - '0');
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+bool ail_base64_is_valid(const char* s) {
+    if (!s) return false;
+    size_t n = strlen(s);
+    if (n % 4 != 0) return false;
+    size_t pad = 0;
+    if (n >= 1 && s[n - 1] == '=') pad++;
+    if (n >= 2 && s[n - 2] == '=') pad++;
+    for (size_t i = 0; i + pad < n; i++) {
+        if (ail_base64_digit(s[i]) < 0) return false;
+    }
+    return true;
+}
+
+AilString ail_base64_encode(const char* s) {
+    AilString out = { NULL, 0, 0 };
+    if (!s || !*s) return out;
+    static const char digits[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t n = strlen(s);
+    if (n > (size_t)INT64_MAX / 2) ail_panic("base64_encode size overflow");
+    size_t out_len = 4 * ((n + 2) / 3);
+    ail_string_reserve(&out, (int64_t)out_len + 1);
+    size_t o = 0;
+    for (size_t i = 0; i < n; i += 3) {
+        size_t rem = n - i;
+        uint32_t v = (uint32_t)(unsigned char)s[i] << 16;
+        if (rem > 1) v |= (uint32_t)(unsigned char)s[i + 1] << 8;
+        if (rem > 2) v |= (uint32_t)(unsigned char)s[i + 2];
+        out.data[o++] = digits[(v >> 18) & 63];
+        out.data[o++] = digits[(v >> 12) & 63];
+        out.data[o++] = rem > 1 ? digits[(v >> 6) & 63] : '=';
+        out.data[o++] = rem > 2 ? digits[v & 63] : '=';
+    }
+    out.len = (int64_t)o;
+    out.data[out.len] = '\0';
+    return out;
+}
+
+AilString ail_base64_decode(const char* s) {
+    AilString out = { NULL, 0, 0 };
+    if (!ail_base64_is_valid(s) || !*s) return out;
+    size_t n = strlen(s);
+    size_t pad = 0;
+    if (s[n - 1] == '=') pad++;
+    if (s[n - 2] == '=') pad++;
+    size_t out_len = (n / 4) * 3 - pad;
+    ail_string_reserve(&out, (int64_t)out_len + 1);
+    size_t o = 0;
+    for (size_t i = 0; i < n; i += 4) {
+        uint32_t v = 0;
+        for (int j = 0; j < 4; j++) {
+            int d = s[i + j] == '=' ? 0 : ail_base64_digit(s[i + j]);
+            v = (v << 6) | (uint32_t)d;
+        }
+        if (o < out_len) out.data[o++] = (char)(v >> 16);
+        if (o < out_len) out.data[o++] = (char)(v >> 8);
+        if (o < out_len) out.data[o++] = (char)v;
+    }
+    out.len = (int64_t)out_len;
+    out.data[out.len] = '\0';
+    return out;
 }
 
 int64_t ail_time_monotonic_ms(void) {

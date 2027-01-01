@@ -1,0 +1,29 @@
+const K: u8 = 200;
+fn main() -> i64 {
+    let a: i8 = 100;
+    let b: i8 = a + 27;
+    assert_eq(b, 127);
+    let c: i8 = -128;
+    assert_eq(c >> 7, -1);
+    let d: i8 = 1;
+    assert_eq(d << 7, c);
+    assert_eq(wrapping_add(b, 1), c);
+    let e: u8 = K + 55;
+    assert_eq(e, 255);
+    assert_eq(~e, 0);
+    assert_eq(e & 15, 15);
+    assert_eq(wrapping_add(e, 1), 0);
+    let f: i16 = 30000;
+    assert_eq(f + 2767, 32767);
+    assert_eq(wrapping_mul(f, f), -5888);
+    let g: u16 = 65535;
+    assert_eq(g >> 15, 1);
+    assert_eq(wrapping_shl(g, 16), g);
+    let mut h: u8 = 1;
+    h <<= 7;
+    assert_eq(h, 128);
+    h >>= 7;
+    assert_eq(h, 1);
+    println("small_ints_ok");
+    return 0;
+}

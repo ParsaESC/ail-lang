@@ -1,0 +1,5 @@
+# Checked arithmetic on borrowed integer operands derefs to the value
+source=checked-shifts-day2
+mode=run
+expect=ok
+stdout_contains=ref_arith_ok

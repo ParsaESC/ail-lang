@@ -1,0 +1,15 @@
+fn main() -> i64 {
+    let mn = -9223372036854775808;
+    assert_eq(wrapping_shl(1, 63), mn);
+    assert_eq(wrapping_shl(1, 64), 1);
+    assert_eq(wrapping_shl(1, 65), 2);
+    assert_eq(wrapping_shl(1, 0 - 1), mn);
+    assert_eq(wrapping_shl(3, 2), 12);
+    let au: u32 = 1;
+    let bu: u32 = wrapping_shl(au, 32);
+    assert_eq(bu, au);
+    let cu: u32 = wrapping_shl(au, 31);
+    assert_eq(cu >> 31, au);
+    println("wrapping_shl_ok");
+    return 0;
+}

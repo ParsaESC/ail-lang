@@ -809,10 +809,98 @@ This document separates what is **implemented & verified by execution**, **emitt
   There is no `wrapping_*` escape hatch yet; hash/RNG-style recurrences
   must reduce inputs to stay in range (stdlib `hash_i64` updated
   accordingly; results unchanged for `|k| < 2147483647`).
-- **Remaining gaps**: shifts (`<<`/`>>`) with oversized/negative
-  counts are still raw C operators (UB); `i8`/`i16`/`u8`/`u16` are
-  accepted by the type checker but have no distinct C representation
-  or checked helpers; `usize` shares the signed int64_t representation,
-  so it traps at `INT64_MAX` rather than `UINT64_MAX`; non-literal
-  `const` expressions referencing other constants are not folded and
-  remain unchecked C constant expressions.
+- **Remaining gaps** (as of 2026-12-31): shifts (`<<`/`>>`) with
+  oversized/negative counts are still raw C operators (UB);
+  `i8`/`i16`/`u8`/`u16` are accepted by the type checker but have no
+  distinct C representation or checked helpers; `usize` shares the
+  signed int64_t representation, so it traps at `INT64_MAX` rather
+  than `UINT64_MAX`; non-literal `const` expressions referencing
+  other constants are not folded and remain unchecked C constant
+  expressions.
+
+## Checked shifts, wrapping arithmetic, narrow integers (2027-01-01)
+
+- **Resolved**: `<<`/`>>` and compound `<<=`/`>>=` (new syntax) are
+  checked for every integer type: counts outside `0 <= n < width`
+  trap (`AIL PANIC: integer shift out of range: ...`, exit 1); the
+  bit result is two's-complement (`1i64 << 63 == INT64_MIN`, signed
+  `>>` arithmetic), computed in the unsigned domain with `memcpy`
+  bit-copies, so generated C has no UB and no implementation-defined
+  shift behavior. `wrapping_add`/`wrapping_sub`/`wrapping_mul`/
+  `wrapping_shl`/`wrapping_shr` builtins are the explicit wrapping
+  escape hatch (shift counts masked modulo the width); width comes
+  from the operands or a typed integer expectation. `i8`/`i16`/`u8`/
+  `u16` now have distinct C representations (`int8_t` etc.) with the
+  full checked + wrapping helper set, narrow `~`/bitwise results,
+  and range-checked typed literals (`let x: u8 = 300;` is a compile
+  error; explicit `as` casts still truncate). Integer `const`
+  expressions fold references to other integer consts, `wrapping_*`
+  calls, and `as` casts with the same checked semantics (out-of-range
+  const shift counts and const reference cycles are compile errors);
+  unused consts no longer trip `-Werror=unused-const-variable`.
+  Regression cases: `tests-rs/cases/checked_arith/` grows 17 → 46
+  cases (the 18 red cases from the autonomous-week Day 1 slice plus
+  10 new ones; all `xfail` markers removed).
+- **Remaining numeric gaps**: `usize`/`isize` still share the signed
+  int64_t representation (`usize` traps at `INT64_MAX`, not
+  `UINT64_MAX`); integer literals above `i64::MAX` are rejected at
+  parse time even in `u64` context; mixed-width arithmetic still
+  promotes to the wider operand type (C-like) rather than being a
+  type error; `@prop` parameters still cannot be narrow integers
+  (runner generation is i64-based, rejected with a clear error).
+
+## MCP bounded child processes (2027-01-01)
+
+- **Resolved**: MCP child processes (C compiler/linker for
+  `ail_build`/`ail_run`, executed program for `ail_run`) now run
+  under a timeout, a per-stream output cap, and process-tree
+  teardown. Compile+link share one deadline (`compile_timeout_ms` /
+  `AIL_MCP_COMPILE_TIMEOUT_MS`, default 120 s); run timeout unchanged
+  (`timeout_ms` / `AIL_MCP_RUN_TIMEOUT_MS`, default 30 s); output cap
+  `max_output_bytes` / `AIL_MCP_MAX_OUTPUT_BYTES`, default 1 MiB per
+  stream, excess drained/discarded with `stdout_truncated`/
+  `stderr_truncated` + total byte counts in the result. On Unix the
+  child leads its own process group (`process_group(0)` + `kill(-pid,
+  SIGKILL)` via direct `kill(2)` declaration, zero dependencies), so
+  grandchildren are killed on timeout and cannot hang the server by
+  holding inherited pipes (500 ms grace, then group kill).
+  Regression tests in `tests-rs/check_toolchain.sh` (grandchild
+  marker, fake-compiler hang + grandchild, cap flag/bytes/bounded
+  response, env cap, invalid-limit rejection).
+- **Remaining gaps**: a grandchild that calls `setsid()` escapes the
+  process group; on Windows only the direct child is killed (no
+  job-object wrapper); the in-process frontend (check/codegen) has
+  no timeout (bounded by recursion caps only); output beyond the cap
+  is discarded, not spooled to a file; the CLI `run`/`build` compile
+  path is still unbounded (interactive use, Ctrl-C).
+
+## Additive stdlib: proc_exec, fs_try, rand, hex/base64 (2027-01-01)
+
+- **Resolved**: `proc_exec(program, &args)` execs directly with a
+  literal argv vector (POSIX `fork`/`execvp` with an exec-error pipe
+  so "could not start" is -1, distinct from exit 127; signal death
+  is 128+signo; Windows `CreateProcessA` with CommandLineToArgvW
+  quoting, no cmd.exe), so shell metacharacters in arguments are
+  never interpreted. `fs_try_read_to_string`/`fs_try_write_string`/
+  `fs_try_remove`/`fs_try_list_dir` + `fs_last_error()` (thread-local
+  0-or-OS-code, read immediately after) and `std::fs` `try_*` Result
+  structs carrying path + code distinguish empty from missing;
+  plain `fs_*` calls record the same outcome, and write now checks
+  `fclose`. `rand_next`/`rand_below`/`rand_range`/`rand_f64`/
+  `rand_bool` are deterministic SplitMix64 over explicit `&mut i64`
+  state (mask-rejection, no modulo bias; not cryptographic).
+  `hex_*`/`base64_*` encode/decode are strict (alphabet, length,
+  padding placement, no whitespace) with `std::encoding`
+  `try_decode_*` Result wrappers; decoded NUL bytes are exact in
+  `String.len()`. The declared-but-unlowered procedural `vec_str_*`
+  builtins now lower to runtime calls. Cases:
+  `tests-rs/cases/stdlib_additive/` (8).
+- **Remaining gaps**: `fs_last_error` is an errno-style channel —
+  any intervening `fs_*` call on the thread overwrites it (the
+  `std::fs` wrappers capture it immediately); Windows `proc_exec`/
+  `fs_try_list_dir` paths are implemented but only compile-checked
+  by CI, not case-tested there (cases run on Linux/macOS);
+  `string_*`/`map_i64_*` procedural builtins still lack codegen
+  arms (method forms work); base64 decode accepts non-canonical
+  trailing pad bits; no `proc_exec` stdin/stdout capture or timeout
+  yet — it inherits the parent's stdio.

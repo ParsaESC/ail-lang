@@ -1,0 +1,4 @@
+fn main() -> i64 {
+    let args = vec_str_new();
+    return proc_exec("true", &args);
+}

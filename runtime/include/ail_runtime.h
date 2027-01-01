@@ -52,11 +52,15 @@ void ail_assert_near_f64(double a, double b, double eps, const char* msg);
 void ail_panic(const char* msg);
 
 /* ── Checked Integer Arithmetic ────────────────────────────────────── */
-/* Generated code routes every integer +, -, *, /, % and unary - through
- * these helpers. Overflow, division/modulo by zero, and INT_MIN / -1
- * (and INT_MIN % -1) trap via ail_panic ("AIL PANIC: ...", exit 1)
+/* Generated code routes every integer +, -, *, /, %, <<, >>, compound
+ * assignment, and unary - through these helpers. Overflow, division/
+ * modulo by zero, INT_MIN / -1 (and INT_MIN % -1), and shift counts
+ * outside 0 <= n < width trap via ail_panic ("AIL PANIC: ...", exit 1)
  * instead of invoking C undefined behavior or silently wrapping.
  * Unsigned overflow traps too, even though C defines it as wrapping.
+ * The only wrapping arithmetic is the explicit wrapping_add/sub/mul/
+ * shl/shr builtins (ail_<ty>_wrapping_* below): two's-complement wrap
+ * for + - *, and shift counts masked modulo the type width.
  * Helpers are static inline: with GCC/Clang they compile to the raw
  * operator plus a single predictable overflow-flag branch; the portable
  * fallback uses pre-checks and needs no compiler extensions. */
@@ -216,6 +220,277 @@ static inline uint32_t ail_u32_neg(uint32_t a) {
     return a;
 }
 
+/* ── Checked Shifts & Wrapping Arithmetic ──────────────────────────── */
+/* `<<`/`>>` check only the count (0 <= n < width); the bit result is
+ * the two's-complement pattern, so 1i64 << 63 == INT64_MIN and signed
+ * `>>` is arithmetic. Signed results are built in the unsigned domain
+ * and bit-copied with memcpy, so no C undefined or implementation-
+ * defined behavior is involved on any conforming C11 compiler.
+ * wrapping_* is the explicit escape hatch: + - * wrap modulo 2^width
+ * and wrapping shifts mask the count modulo the width (so a count of
+ * -1 shifts by width-1). */
+
+static inline int64_t ail_i64_shl(int64_t a, int64_t n) {
+    if (n < 0 || n >= 64) ail_panic("integer shift out of range: i64 shift");
+    uint64_t u = (uint64_t)a << (unsigned)n;
+    int64_t r;
+    memcpy(&r, &u, sizeof r);
+    return r;
+}
+static inline int64_t ail_i64_shr(int64_t a, int64_t n) {
+    if (n < 0 || n >= 64) ail_panic("integer shift out of range: i64 shift");
+    if (a >= 0) return a >> (unsigned)n;
+    return -1 - ((-(a + 1)) >> (unsigned)n);
+}
+static inline int64_t ail_i64_wrapping_add(int64_t a, int64_t b) {
+    uint64_t u = (uint64_t)a + (uint64_t)b;
+    int64_t r;
+    memcpy(&r, &u, sizeof r);
+    return r;
+}
+static inline int64_t ail_i64_wrapping_sub(int64_t a, int64_t b) {
+    uint64_t u = (uint64_t)a - (uint64_t)b;
+    int64_t r;
+    memcpy(&r, &u, sizeof r);
+    return r;
+}
+static inline int64_t ail_i64_wrapping_mul(int64_t a, int64_t b) {
+    uint64_t u = (uint64_t)a * (uint64_t)b;
+    int64_t r;
+    memcpy(&r, &u, sizeof r);
+    return r;
+}
+static inline int64_t ail_i64_wrapping_shl(int64_t a, int64_t n) {
+    uint64_t u = (uint64_t)a << ((uint64_t)n & UINT64_C(63));
+    int64_t r;
+    memcpy(&r, &u, sizeof r);
+    return r;
+}
+static inline int64_t ail_i64_wrapping_shr(int64_t a, int64_t n) {
+    unsigned m = (unsigned)((uint64_t)n & UINT64_C(63));
+    if (a >= 0) return a >> m;
+    return -1 - ((-(a + 1)) >> m);
+}
+
+static inline int32_t ail_i32_shl(int32_t a, int64_t n) {
+    if (n < 0 || n >= 32) ail_panic("integer shift out of range: i32 shift");
+    uint32_t u = (uint32_t)a << (unsigned)n;
+    int32_t r;
+    memcpy(&r, &u, sizeof r);
+    return r;
+}
+static inline int32_t ail_i32_shr(int32_t a, int64_t n) {
+    if (n < 0 || n >= 32) ail_panic("integer shift out of range: i32 shift");
+    if (a >= 0) return (int32_t)(a >> (unsigned)n);
+    return (int32_t)(-1 - ((-(a + 1)) >> (unsigned)n));
+}
+static inline int32_t ail_i32_wrapping_add(int32_t a, int32_t b) {
+    uint32_t u = (uint32_t)a + (uint32_t)b;
+    int32_t r;
+    memcpy(&r, &u, sizeof r);
+    return r;
+}
+static inline int32_t ail_i32_wrapping_sub(int32_t a, int32_t b) {
+    uint32_t u = (uint32_t)a - (uint32_t)b;
+    int32_t r;
+    memcpy(&r, &u, sizeof r);
+    return r;
+}
+static inline int32_t ail_i32_wrapping_mul(int32_t a, int32_t b) {
+    uint32_t u = (uint32_t)a * (uint32_t)b;
+    int32_t r;
+    memcpy(&r, &u, sizeof r);
+    return r;
+}
+static inline int32_t ail_i32_wrapping_shl(int32_t a, int64_t n) {
+    uint32_t u = (uint32_t)a << ((uint64_t)n & UINT64_C(31));
+    int32_t r;
+    memcpy(&r, &u, sizeof r);
+    return r;
+}
+static inline int32_t ail_i32_wrapping_shr(int32_t a, int64_t n) {
+    unsigned m = (unsigned)((uint64_t)n & UINT64_C(31));
+    if (a >= 0) return (int32_t)(a >> m);
+    return (int32_t)(-1 - ((-(a + 1)) >> m));
+}
+
+static inline uint64_t ail_u64_shl(uint64_t a, int64_t n) {
+    if (n < 0 || n >= 64) ail_panic("integer shift out of range: u64 shift");
+    return a << (unsigned)n;
+}
+static inline uint64_t ail_u64_shr(uint64_t a, int64_t n) {
+    if (n < 0 || n >= 64) ail_panic("integer shift out of range: u64 shift");
+    return a >> (unsigned)n;
+}
+static inline uint64_t ail_u64_wrapping_add(uint64_t a, uint64_t b) { return a + b; }
+static inline uint64_t ail_u64_wrapping_sub(uint64_t a, uint64_t b) { return a - b; }
+static inline uint64_t ail_u64_wrapping_mul(uint64_t a, uint64_t b) { return a * b; }
+static inline uint64_t ail_u64_wrapping_shl(uint64_t a, int64_t n) {
+    return a << ((uint64_t)n & UINT64_C(63));
+}
+static inline uint64_t ail_u64_wrapping_shr(uint64_t a, int64_t n) {
+    return a >> ((uint64_t)n & UINT64_C(63));
+}
+
+static inline uint32_t ail_u32_shl(uint32_t a, int64_t n) {
+    if (n < 0 || n >= 32) ail_panic("integer shift out of range: u32 shift");
+    return (uint32_t)(a << (unsigned)n);
+}
+static inline uint32_t ail_u32_shr(uint32_t a, int64_t n) {
+    if (n < 0 || n >= 32) ail_panic("integer shift out of range: u32 shift");
+    return a >> (unsigned)n;
+}
+static inline uint32_t ail_u32_wrapping_add(uint32_t a, uint32_t b) {
+    return (uint32_t)(a + b);
+}
+static inline uint32_t ail_u32_wrapping_sub(uint32_t a, uint32_t b) {
+    return (uint32_t)(a - b);
+}
+static inline uint32_t ail_u32_wrapping_mul(uint32_t a, uint32_t b) {
+    return (uint32_t)(a * b);
+}
+static inline uint32_t ail_u32_wrapping_shl(uint32_t a, int64_t n) {
+    return (uint32_t)(a << ((uint64_t)n & UINT64_C(31)));
+}
+static inline uint32_t ail_u32_wrapping_shr(uint32_t a, int64_t n) {
+    return a >> ((uint64_t)n & UINT64_C(31));
+}
+
+/* ── Sub-32-bit Integers (i8/i16/u8/u16) ───────────────────────────── */
+/* Distinct C representations (int8_t etc.) with the same checked
+ * semantics as the wider types: arithmetic is computed promoted and
+ * range-checked against the narrow type, so i8 127 + 1 traps instead
+ * of wrapping, and shift counts are checked against 8/16. */
+#define AIL_DEFINE_SIGNED_SMALL(NAME, CTY, UTY, MINV, MAXV, WIDTH) \
+    static inline CTY ail_##NAME##_add(CTY a, CTY b) { \
+        int32_t r = (int32_t)a + (int32_t)b; \
+        if (r > (MAXV) || r < (MINV)) ail_panic("integer overflow: " #NAME " addition"); \
+        return (CTY)r; \
+    } \
+    static inline CTY ail_##NAME##_sub(CTY a, CTY b) { \
+        int32_t r = (int32_t)a - (int32_t)b; \
+        if (r > (MAXV) || r < (MINV)) ail_panic("integer overflow: " #NAME " subtraction"); \
+        return (CTY)r; \
+    } \
+    static inline CTY ail_##NAME##_mul(CTY a, CTY b) { \
+        int32_t r = (int32_t)a * (int32_t)b; \
+        if (r > (MAXV) || r < (MINV)) ail_panic("integer overflow: " #NAME " multiplication"); \
+        return (CTY)r; \
+    } \
+    static inline CTY ail_##NAME##_div(CTY a, CTY b) { \
+        if (b == 0) ail_panic("integer division by zero"); \
+        if (a == (MINV) && b == -1) ail_panic("integer overflow: " #NAME " division"); \
+        return (CTY)(a / b); \
+    } \
+    static inline CTY ail_##NAME##_mod(CTY a, CTY b) { \
+        if (b == 0) ail_panic("integer modulo by zero"); \
+        if (a == (MINV) && b == -1) ail_panic("integer overflow: " #NAME " modulo"); \
+        return (CTY)(a % b); \
+    } \
+    static inline CTY ail_##NAME##_neg(CTY a) { \
+        if (a == (MINV)) ail_panic("integer overflow: " #NAME " negation"); \
+        return (CTY)-a; \
+    } \
+    static inline CTY ail_##NAME##_shl(CTY a, int64_t n) { \
+        if (n < 0 || n >= (WIDTH)) ail_panic("integer shift out of range: " #NAME " shift"); \
+        UTY u = (UTY)((UTY)a << (unsigned)n); \
+        CTY r; \
+        memcpy(&r, &u, sizeof r); \
+        return r; \
+    } \
+    static inline CTY ail_##NAME##_shr(CTY a, int64_t n) { \
+        if (n < 0 || n >= (WIDTH)) ail_panic("integer shift out of range: " #NAME " shift"); \
+        if (a >= 0) return (CTY)(a >> (unsigned)n); \
+        return (CTY)(-1 - ((-(a + 1)) >> (unsigned)n)); \
+    } \
+    static inline CTY ail_##NAME##_wrapping_add(CTY a, CTY b) { \
+        UTY u = (UTY)((UTY)a + (UTY)b); \
+        CTY r; \
+        memcpy(&r, &u, sizeof r); \
+        return r; \
+    } \
+    static inline CTY ail_##NAME##_wrapping_sub(CTY a, CTY b) { \
+        UTY u = (UTY)((UTY)a - (UTY)b); \
+        CTY r; \
+        memcpy(&r, &u, sizeof r); \
+        return r; \
+    } \
+    static inline CTY ail_##NAME##_wrapping_mul(CTY a, CTY b) { \
+        UTY u = (UTY)((UTY)a * (UTY)b); \
+        CTY r; \
+        memcpy(&r, &u, sizeof r); \
+        return r; \
+    } \
+    static inline CTY ail_##NAME##_wrapping_shl(CTY a, int64_t n) { \
+        UTY u = (UTY)((UTY)a << ((uint64_t)n & (uint64_t)((WIDTH) - 1))); \
+        CTY r; \
+        memcpy(&r, &u, sizeof r); \
+        return r; \
+    } \
+    static inline CTY ail_##NAME##_wrapping_shr(CTY a, int64_t n) { \
+        unsigned m = (unsigned)((uint64_t)n & (uint64_t)((WIDTH) - 1)); \
+        if (a >= 0) return (CTY)(a >> m); \
+        return (CTY)(-1 - ((-(a + 1)) >> m)); \
+    }
+
+#define AIL_DEFINE_UNSIGNED_SMALL(NAME, CTY, MAXV, WIDTH) \
+    static inline CTY ail_##NAME##_add(CTY a, CTY b) { \
+        uint32_t r = (uint32_t)a + (uint32_t)b; \
+        if (r > (uint32_t)(MAXV)) ail_panic("integer overflow: " #NAME " addition"); \
+        return (CTY)r; \
+    } \
+    static inline CTY ail_##NAME##_sub(CTY a, CTY b) { \
+        if (a < b) ail_panic("integer overflow: " #NAME " subtraction"); \
+        return (CTY)(a - b); \
+    } \
+    static inline CTY ail_##NAME##_mul(CTY a, CTY b) { \
+        uint32_t r = (uint32_t)a * (uint32_t)b; \
+        if (r > (uint32_t)(MAXV)) ail_panic("integer overflow: " #NAME " multiplication"); \
+        return (CTY)r; \
+    } \
+    static inline CTY ail_##NAME##_div(CTY a, CTY b) { \
+        if (b == 0) ail_panic("integer division by zero"); \
+        return (CTY)(a / b); \
+    } \
+    static inline CTY ail_##NAME##_mod(CTY a, CTY b) { \
+        if (b == 0) ail_panic("integer modulo by zero"); \
+        return (CTY)(a % b); \
+    } \
+    static inline CTY ail_##NAME##_neg(CTY a) { \
+        if (a != 0) ail_panic("integer overflow: " #NAME " negation"); \
+        return a; \
+    } \
+    static inline CTY ail_##NAME##_shl(CTY a, int64_t n) { \
+        if (n < 0 || n >= (WIDTH)) ail_panic("integer shift out of range: " #NAME " shift"); \
+        return (CTY)(a << (unsigned)n); \
+    } \
+    static inline CTY ail_##NAME##_shr(CTY a, int64_t n) { \
+        if (n < 0 || n >= (WIDTH)) ail_panic("integer shift out of range: " #NAME " shift"); \
+        return (CTY)(a >> (unsigned)n); \
+    } \
+    static inline CTY ail_##NAME##_wrapping_add(CTY a, CTY b) { \
+        return (CTY)(a + b); \
+    } \
+    static inline CTY ail_##NAME##_wrapping_sub(CTY a, CTY b) { \
+        return (CTY)(a - b); \
+    } \
+    static inline CTY ail_##NAME##_wrapping_mul(CTY a, CTY b) { \
+        return (CTY)(a * b); \
+    } \
+    static inline CTY ail_##NAME##_wrapping_shl(CTY a, int64_t n) { \
+        return (CTY)(a << ((uint64_t)n & (uint64_t)((WIDTH) - 1))); \
+    } \
+    static inline CTY ail_##NAME##_wrapping_shr(CTY a, int64_t n) { \
+        return (CTY)(a >> ((uint64_t)n & (uint64_t)((WIDTH) - 1))); \
+    }
+
+AIL_DEFINE_SIGNED_SMALL(i8, int8_t, uint8_t, INT8_MIN, INT8_MAX, 8)
+AIL_DEFINE_SIGNED_SMALL(i16, int16_t, uint16_t, INT16_MIN, INT16_MAX, 16)
+AIL_DEFINE_UNSIGNED_SMALL(u8, uint8_t, UINT8_MAX, 8)
+AIL_DEFINE_UNSIGNED_SMALL(u16, uint16_t, UINT16_MAX, 16)
+#undef AIL_DEFINE_SIGNED_SMALL
+#undef AIL_DEFINE_UNSIGNED_SMALL
+
 /* ── Timing & Profiling ────────────────────────────────────────────── */
 int64_t ail_now_ns(void);
 double ail_now_ms(void);
@@ -328,12 +603,54 @@ AilString ail_fs_read_string(const char* path);
 bool ail_fs_exists(const char* path);
 bool ail_fs_remove(const char* path);
 AilVecStr ail_fs_list_dir(const char* path);
+/* fs_try_* are the same operations with an explicit error channel: each
+ * fs_* / fs_try_* call records its outcome in thread-local storage —
+ * 0 on success, otherwise the OS error code (errno on POSIX; errno or
+ * GetLastError() on Windows). Read it with ail_fs_last_error()
+ * immediately after the call, before any other fs_* call on this
+ * thread. This distinguishes an empty file / empty directory (Ok)
+ * from a missing one (error), which the plain return values cannot. */
+AilString ail_fs_try_read_string(const char* path);
+bool ail_fs_try_write_string(const char* path, const char* content);
+bool ail_fs_try_remove(const char* path);
+AilVecStr ail_fs_try_list_dir(const char* path);
+int64_t ail_fs_last_error(void);
 AilVecStr ail_env_args(void);
 AilString ail_env_get(const char* key);
 bool ail_env_has(const char* key);
 AilString ail_env_cwd(void);
 void ail_proc_exit(int64_t code);
+/* ail_proc_run invokes the system shell; never pass untrusted input. */
 int64_t ail_proc_run(const char* cmd);
+/* ail_proc_exec runs `program` directly (PATH lookup, no shell): each
+ * entry of `args` is one literal argv element, so spaces and shell
+ * metacharacters need no quoting and are never interpreted. Returns
+ * the child exit code, 128+signal if killed by a signal (POSIX), or
+ * -1 if the program could not be started at all. */
+int64_t ail_proc_exec(const char* program, const AilVecStr* args);
+
+/* ── Deterministic Random (std::rand, SplitMix64) ──────────────────── */
+/* Explicit i64 state threaded by the caller: same seed, same stream,
+ * on every platform. NOT cryptographic — never use for secrets. */
+int64_t ail_rand_next(int64_t* state);
+int64_t ail_rand_below(int64_t* state, int64_t n); /* [0, n); n <= 0 -> -1, state untouched */
+int64_t ail_rand_range(int64_t* state, int64_t lo, int64_t hi); /* [lo, hi); hi <= lo -> lo, state untouched */
+double ail_rand_f64(int64_t* state); /* [0, 1) */
+bool ail_rand_bool(int64_t* state);
+
+/* ── Hex / Base64 (std::encoding) ───────────────────────────────────── */
+/* Encode is total. Decode is strict (alphabet, length, padding
+ * placement; no whitespace) and returns an empty String on invalid
+ * input — check ail_hex_is_valid / ail_base64_is_valid first, or use
+ * the std::encoding try_decode_* Result wrappers. Decoded bytes are
+ * exact, including NUL bytes (AilString.len is authoritative;
+ * ail_string_as_str truncates at the first NUL like any C string). */
+AilString ail_hex_encode(const char* s);
+AilString ail_hex_decode(const char* s);
+bool ail_hex_is_valid(const char* s);
+AilString ail_base64_encode(const char* s);
+AilString ail_base64_decode(const char* s);
+bool ail_base64_is_valid(const char* s);
 int64_t ail_time_monotonic_ms(void);
 int64_t ail_time_unix_ms(void);
 void ail_time_sleep_ms(int64_t ms);

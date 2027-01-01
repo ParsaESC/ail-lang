@@ -1,15 +1,44 @@
 /// AIL Standard Library — std::fs (v4.4.0)
 /// Runtime-backed filesystem operations, file metadata, and text helpers.
+/// The plain operations return empty/false on error; the try_*
+/// operations return a Result struct whose error always carries the
+/// path and the OS error code (0 on success), so an empty file is
+/// distinguishable from a missing one and failures stay attributable.
 
 pub struct FileMeta { size_bytes: i64, is_dir: bool, is_readonly: bool, mode_octal: i64 }
 pub struct PathInfo { depth: i64, has_ext: bool, is_absolute: bool }
 pub struct OpenOptions { read: bool, write: bool, create: bool, truncate: bool }
+pub struct FsError { path: String, code: i64 }
+pub struct FsReadResult { is_ok: bool, value: String, error: FsError }
+pub struct FsUnitResult { is_ok: bool, error: FsError }
+pub struct FsListResult { is_ok: bool, value: VecStr, error: FsError }
 
 @fs pub fn read_to_string(path: str) -> String { return fs_read_to_string(path); }
 @fs pub fn write_string(path: str, content: str) -> bool { return fs_write_string(path, content); }
 @fs pub fn exists(path: str) -> bool { return fs_exists(path); }
 @fs pub fn remove(path: str) -> bool { return fs_remove(path); }
 @fs pub fn list_dir(path: str) -> VecStr { return fs_list_dir(path); }
+
+@fs pub fn try_read_to_string(path: str) -> FsReadResult {
+    let value = fs_try_read_to_string(path);
+    let code = fs_last_error();
+    return FsReadResult { is_ok: code == 0, value: value, error: FsError { path: string_from(path), code: code } };
+}
+@fs pub fn try_write_string(path: str, content: str) -> FsUnitResult {
+    let ok = fs_try_write_string(path, content);
+    let code = fs_last_error();
+    return FsUnitResult { is_ok: ok && code == 0, error: FsError { path: string_from(path), code: code } };
+}
+@fs pub fn try_remove(path: str) -> FsUnitResult {
+    let ok = fs_try_remove(path);
+    let code = fs_last_error();
+    return FsUnitResult { is_ok: ok && code == 0, error: FsError { path: string_from(path), code: code } };
+}
+@fs pub fn try_list_dir(path: str) -> FsListResult {
+    let value = fs_try_list_dir(path);
+    let code = fs_last_error();
+    return FsListResult { is_ok: code == 0, value: value, error: FsError { path: string_from(path), code: code } };
+}
 
 @fs pub fn file_line_count(path: str) -> i64 { let text = fs_read_to_string(path); return count_lines(text.as_str()); }
 @fs pub fn file_word_count(path: str) -> i64 { let text = fs_read_to_string(path); return count_words(text.as_str()); }

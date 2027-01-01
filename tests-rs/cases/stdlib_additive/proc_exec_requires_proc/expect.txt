@@ -1,0 +1,5 @@
+# Additive stdlib slice: proc_exec is a @proc capability builtin
+source=stdlib-additive
+mode=check
+expect=error
+code=E0701
