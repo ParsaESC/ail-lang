@@ -131,6 +131,70 @@ fn jsonrpc_notification(method: &str, params_json: &str) -> String {
     )
 }
 
+// ── UTF-16 position conversion ──────────────────────────────────────────
+//
+// LSP positions are UTF-16 code units (LSP 3.17 default; this server does
+// not negotiate utf-8). AIL lexer/parser spans are 1-based UTF-8 *byte*
+// columns. Every position crossing the protocol boundary converts here:
+// Persian/Arabic chars are 2 bytes / 1 UTF-16 unit, astral chars (emoji)
+// are 4 bytes / 2 units (surrogate pair) — byte or char columns would
+// both be wrong for one of those.
+
+fn utf16_len(s: &str) -> usize {
+    s.chars().map(|c| c.len_utf16()).sum()
+}
+
+/// Byte offset (0-based) within `line` -> UTF-16 column (0-based).
+/// Offsets inside a multi-byte char snap to that char's start.
+fn byte_to_utf16_col(line: &str, byte_col0: usize) -> usize {
+    let mut units = 0usize;
+    for (i, c) in line.char_indices() {
+        if i >= byte_col0 {
+            break;
+        }
+        if i + c.len_utf8() > byte_col0 {
+            break; // inside this char: snap to its start
+        }
+        units += c.len_utf16();
+    }
+    units
+}
+
+/// UTF-16 column (0-based) within `line` -> byte offset (0-based).
+/// Columns inside a surrogate pair snap to that char's start; columns
+/// past the line end clamp to the line length.
+fn utf16_to_byte_col(line: &str, utf16_col0: usize) -> usize {
+    let mut units = 0usize;
+    for (i, c) in line.char_indices() {
+        if units >= utf16_col0 {
+            return i;
+        }
+        if units + c.len_utf16() > utf16_col0 {
+            return i; // inside surrogate pair
+        }
+        units += c.len_utf16();
+    }
+    line.len()
+}
+
+/// UTF-16 column -> char index within `line` (for char-vector logic).
+fn utf16_to_char_idx(line: &str, utf16_col0: usize) -> usize {
+    let byte = utf16_to_byte_col(line, utf16_col0);
+    line[..byte].chars().count()
+}
+
+/// LSP range JSON from 1-based byte columns on `line0` of `text`.
+fn lsp_range_utf16(text: &str, line0: usize, byte_start0: usize, byte_end0: usize) -> String {
+    let line = text.lines().nth(line0).unwrap_or("");
+    format!(
+        "{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}}",
+        line0,
+        byte_to_utf16_col(line, byte_start0),
+        line0,
+        byte_to_utf16_col(line, byte_end0)
+    )
+}
+
 // ── Document Analysis & Diagnostics ─────────────────────────────────────
 
 struct AnalysisResult {
@@ -171,6 +235,16 @@ fn analyze_buffer(uri: &str, text: &str) -> AnalysisResult {
             for d in ailc_borrow::check_borrows(&h.merged) {
                 push_unique_diag(&mut diags, d);
             }
+            // Surface warnings, not just errors: honesty warnings
+            // (W0602 async-not-lowered) and lint warnings (W0001-W0004).
+            for d in ailc_parser::concurrency_warnings(&h.merged) {
+                push_unique_diag(&mut diags, d);
+            }
+            if let Ok(lints) = ailc_tools::lint_source(text) {
+                for d in lints {
+                    push_unique_diag(&mut diags, d);
+                }
+            }
             Some(h)
         }
         Err(ds) => {
@@ -195,40 +269,23 @@ fn push_unique_diag(diags: &mut Vec<ailc_parser::Diag>, d: ailc_parser::Diag) {
 }
 
 fn build_publish_diagnostics_json(uri: &str, text: &str, diags: &[ailc_parser::Diag]) -> String {
-    let lines: Vec<&str> = text.lines().collect();
     let items: Vec<String> = diags
         .iter()
         .map(|d| {
             let line0 = d.line.saturating_sub(1);
-            let col0 = d.col.saturating_sub(1);
-            let line_len = lines.get(line0).map(|l| l.len()).unwrap_or(0);
-            let start_char = col0.min(line_len);
-            let end_char = if line_len > start_char {
-                // Highlight the token at start_char or to end of line
-                let slice = &lines[line0][start_char..];
-                let tok_len = slice
-                    .chars()
-                    .take_while(|c| c.is_alphanumeric() || *c == '_')
-                    .count();
-                if tok_len > 0 {
-                    (start_char + tok_len).min(line_len)
-                } else {
-                    (start_char + 1).min(line_len)
-                }
-            } else {
-                start_char
-            };
+            // Byte columns -> UTF-16; E0202 refined to the named ident.
+            let (start_col, end_col) = ailc_tools::diag_span_refined(d, Some(text));
+            let range = lsp_range_utf16(text, line0, start_col - 1, end_col - 1);
+            let severity = if d.code.starts_with('W') { 2 } else { 1 };
             let full_msg = if d.fix.is_empty() {
                 d.msg.clone()
             } else {
                 format!("{} (fix: {})", d.msg, d.fix)
             };
             format!(
-                "{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"severity\":1,\"code\":\"{}\",\"source\":\"ailc-rs\",\"message\":\"{}\"}}",
-                line0,
-                start_char,
-                line0,
-                end_char,
+                "{{\"range\":{},\"severity\":{},\"code\":\"{}\",\"source\":\"ailc-rs\",\"message\":\"{}\"}}",
+                range,
+                severity,
                 esc_json(&d.code),
                 esc_json(&full_msg)
             )
@@ -247,8 +304,9 @@ fn is_ident_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
-fn word_at_position(text: &str, line0: usize, char0: usize) -> Option<String> {
+fn word_at_position(text: &str, line0: usize, utf16_col0: usize) -> Option<String> {
     let line = text.lines().nth(line0)?;
+    let char0 = utf16_to_char_idx(line, utf16_col0);
     let chars: Vec<char> = line.chars().collect();
     if chars.is_empty() {
         return None;
@@ -358,11 +416,9 @@ fn format_enum_sig(e: &ailc_parser::EnumDecl) -> String {
     format!("enum {} {{ {} }}", e.name, vs.join(", "))
 }
 
-fn lsp_range_json(line0: usize, start_col: usize, end_col: usize) -> String {
-    format!(
-        "{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}}",
-        line0, start_col, line0, end_col
-    )
+/// Range from 0-based *byte* columns in `text`, emitted as UTF-16.
+fn lsp_range_json(text: &str, line0: usize, byte_start0: usize, byte_end0: usize) -> String {
+    lsp_range_utf16(text, line0, byte_start0, byte_end0)
 }
 
 // ── Feature Handlers ────────────────────────────────────────────────────
@@ -380,7 +436,7 @@ fn handle_document_symbol(text: &str) -> String {
     // LSP SymbolKind: Struct=23, Enum=10, Interface(Trait)=11, Constant=14, Function=12, Method=6
     for s in &prog.structs {
         let (l, c0, c1) = find_decl_span_in_text(text, "struct", &s.name);
-        let r = lsp_range_json(l, c0, c1);
+        let r = lsp_range_json(text, l, c0, c1);
         syms.push(format!(
             "{{\"name\":\"{}\",\"detail\":\"{}\",\"kind\":23,\"range\":{},\"selectionRange\":{}}}",
             esc_json(&s.name),
@@ -391,7 +447,7 @@ fn handle_document_symbol(text: &str) -> String {
     }
     for e in &prog.enums {
         let (l, c0, c1) = find_decl_span_in_text(text, "enum", &e.name);
-        let r = lsp_range_json(l, c0, c1);
+        let r = lsp_range_json(text, l, c0, c1);
         syms.push(format!(
             "{{\"name\":\"{}\",\"detail\":\"{}\",\"kind\":10,\"range\":{},\"selectionRange\":{}}}",
             esc_json(&e.name),
@@ -402,7 +458,7 @@ fn handle_document_symbol(text: &str) -> String {
     }
     for t in &prog.traits {
         let (l, c0, c1) = find_decl_span_in_text(text, "trait", &t.name);
-        let r = lsp_range_json(l, c0, c1);
+        let r = lsp_range_json(text, l, c0, c1);
         syms.push(format!(
             "{{\"name\":\"{}\",\"detail\":\"trait {}\",\"kind\":11,\"range\":{},\"selectionRange\":{}}}",
             esc_json(&t.name),
@@ -413,7 +469,7 @@ fn handle_document_symbol(text: &str) -> String {
     }
     for c in &prog.consts {
         let (l, c0, c1) = find_decl_span_in_text(text, "const", &c.name);
-        let r = lsp_range_json(l, c0, c1);
+        let r = lsp_range_json(text, l, c0, c1);
         syms.push(format!(
             "{{\"name\":\"{}\",\"detail\":\"const {}: {}\",\"kind\":14,\"range\":{},\"selectionRange\":{}}}",
             esc_json(&c.name),
@@ -435,7 +491,7 @@ fn handle_document_symbol(text: &str) -> String {
         } else {
             find_decl_span_in_text(text, "fn", &f.name)
         };
-        let r = lsp_range_json(l, c0, c1);
+        let r = lsp_range_json(text, l, c0, c1);
         syms.push(format!(
             "{{\"name\":\"{}\",\"detail\":\"{}\",\"kind\":12,\"range\":{},\"selectionRange\":{}}}",
             esc_json(&f.name),
@@ -457,7 +513,7 @@ fn handle_document_symbol(text: &str) -> String {
             } else {
                 find_decl_span_in_text(text, "fn", &m.name)
             };
-            let r = lsp_range_json(l, c0, c1);
+            let r = lsp_range_json(text, l, c0, c1);
             syms.push(format!(
                 "{{\"name\":\"{}::{}\",\"detail\":\"{}\",\"kind\":6,\"range\":{},\"selectionRange\":{}}}",
                 esc_json(&imp.target),
@@ -495,7 +551,7 @@ fn handle_definition(uri: &str, text: &str, line0: usize, char0: usize) -> Strin
                 return format!(
                     "{{\"uri\":\"{}\",\"range\":{}}}",
                     esc_json(uri),
-                    lsp_range_json(l, c0, c1)
+                    lsp_range_json(text, l, c0, c1)
                 );
             }
             if prog.structs.iter().any(|s| s.name == word) {
@@ -503,7 +559,7 @@ fn handle_definition(uri: &str, text: &str, line0: usize, char0: usize) -> Strin
                 return format!(
                     "{{\"uri\":\"{}\",\"range\":{}}}",
                     esc_json(uri),
-                    lsp_range_json(l, c0, c1)
+                    lsp_range_json(text, l, c0, c1)
                 );
             }
             if prog.enums.iter().any(|e| e.name == word) {
@@ -511,7 +567,7 @@ fn handle_definition(uri: &str, text: &str, line0: usize, char0: usize) -> Strin
                 return format!(
                     "{{\"uri\":\"{}\",\"range\":{}}}",
                     esc_json(uri),
-                    lsp_range_json(l, c0, c1)
+                    lsp_range_json(text, l, c0, c1)
                 );
             }
             if prog.traits.iter().any(|t| t.name == word) {
@@ -519,7 +575,7 @@ fn handle_definition(uri: &str, text: &str, line0: usize, char0: usize) -> Strin
                 return format!(
                     "{{\"uri\":\"{}\",\"range\":{}}}",
                     esc_json(uri),
-                    lsp_range_json(l, c0, c1)
+                    lsp_range_json(text, l, c0, c1)
                 );
             }
             if prog.consts.iter().any(|c| c.name == word) {
@@ -527,7 +583,7 @@ fn handle_definition(uri: &str, text: &str, line0: usize, char0: usize) -> Strin
                 return format!(
                     "{{\"uri\":\"{}\",\"range\":{}}}",
                     esc_json(uri),
-                    lsp_range_json(l, c0, c1)
+                    lsp_range_json(text, l, c0, c1)
                 );
             }
         }
@@ -575,7 +631,7 @@ fn handle_definition(uri: &str, text: &str, line0: usize, char0: usize) -> Strin
                 return format!(
                     "{{\"uri\":\"{}\",\"range\":{}}}",
                     esc_json(&target_uri),
-                    lsp_range_json(l, c0, c1)
+                    lsp_range_json(&mod_src, l, c0, c1)
                 );
             }
         }
@@ -709,7 +765,7 @@ fn handle_code_action(uri: &str, text: &str) -> String {
     }
     let lines: Vec<&str> = text.split('\n').collect();
     let end_line = lines.len().saturating_sub(1);
-    let end_char = lines.last().map(|l| l.len()).unwrap_or(0);
+    let end_char = lines.last().map(|l| utf16_len(l)).unwrap_or(0);
     let title = if let Some(first) = outcome.fixes_applied.first() {
         if outcome.fixes_applied.len() == 1 {
             format!("AIL Quick-Fix ({}): {}", first.code, first.action)
@@ -768,10 +824,10 @@ fn completion_item(label: &str, kind: u32, detail: &str) -> String {
 /// Completion: after `@` attributes, after `.` methods, otherwise keywords,
 /// types, in-scope symbols (decls + params/locals), and builtins/stdlib.
 /// Filtered by the identifier prefix before the cursor.
-fn handle_completion(text: &str, line0: usize, char0: usize) -> String {
+fn handle_completion(text: &str, line0: usize, utf16_col0: usize) -> String {
     let line = text.lines().nth(line0).unwrap_or("");
     let chars: Vec<char> = line.chars().collect();
-    let cur = char0.min(chars.len());
+    let cur = utf16_to_char_idx(line, utf16_col0).min(chars.len());
     let mut start = cur;
     while start > 0 && is_ident_char(chars[start - 1]) {
         start -= 1;
@@ -913,6 +969,7 @@ fn handle_references(uri: &str, text: &str, line0: usize, char0: usize) -> Strin
                 "{{\"uri\":\"{}\",\"range\":{}}}",
                 esc_json(uri),
                 lsp_range_json(
+                    text,
                     t.span.line.saturating_sub(1),
                     t.span.col.saturating_sub(1),
                     t.span.col.saturating_sub(1) + word.len()
@@ -939,6 +996,7 @@ fn handle_rename(uri: &str, text: &str, line0: usize, char0: usize, new_name: &s
                     format!(
                         "{{\"range\":{},\"newText\":\"{}\"}}",
                         lsp_range_json(
+                            text,
                             line.saturating_sub(1),
                             col.saturating_sub(1),
                             col.saturating_sub(1) + word.len()
@@ -1022,7 +1080,8 @@ fn handle_semantic_tokens(text: &str) -> String {
             None => continue,
         };
         let line0 = t.span.line.saturating_sub(1);
-        let col0 = t.span.col.saturating_sub(1);
+        let line_text = text.lines().nth(line0).unwrap_or("");
+        let col0 = byte_to_utf16_col(line_text, t.span.col.saturating_sub(1));
         let dline = line0.saturating_sub(prev_line);
         let dcol = if dline == 0 {
             col0.saturating_sub(prev_col)
@@ -1032,7 +1091,7 @@ fn handle_semantic_tokens(text: &str) -> String {
         data.extend_from_slice(&[
             dline as u32,
             dcol as u32,
-            t.value.chars().count() as u32,
+            utf16_len(&t.value) as u32,
             ty,
             0,
         ]);
@@ -1044,8 +1103,7 @@ fn handle_semantic_tokens(text: &str) -> String {
 }
 
 /// Apply one incremental (range) or full content change to `text`.
-/// LSP positions are UTF-16 code units; AIL sources here are treated as
-/// char-indexed (exact for ASCII/BMP-without-surrogates beyond BMP edge).
+/// Range positions are LSP UTF-16 code units, converted per line.
 fn apply_content_change(text: &str, change: &HashMap<String, JsonVal>) -> Option<String> {
     let new_text = change.get("text")?.as_str()?;
     let range = match change.get("range").and_then(|v| v.as_obj()) {
@@ -1061,25 +1119,24 @@ fn apply_content_change(text: &str, change: &HashMap<String, JsonVal>) -> Option
     };
     let (sl, sc) = pos("start")?;
     let (el, ec) = pos("end")?;
-    let offset = |line: usize, col: usize| -> Option<usize> {
+    // Byte offset of (line, utf16_col); col past line end clamps to the
+    // newline (or EOF on the last line).
+    let offset = |line: usize, utf16_col: usize| -> Option<usize> {
         let mut cur_line = 0usize;
-        let mut cur_col = 0usize;
+        let mut line_start = 0usize;
         for (i, c) in text.char_indices() {
-            if cur_line == line && cur_col == col {
-                return Some(i);
-            }
             if c == '\n' {
                 if cur_line == line {
-                    return Some(i); // col past line end clamps to newline
+                    let line_text = &text[line_start..i];
+                    return Some(line_start + utf16_to_byte_col(line_text, utf16_col));
                 }
                 cur_line += 1;
-                cur_col = 0;
-            } else {
-                cur_col += 1;
+                line_start = i + 1;
             }
         }
         if cur_line == line {
-            Some(text.len())
+            let line_text = &text[line_start..];
+            Some(line_start + utf16_to_byte_col(line_text, utf16_col))
         } else {
             None
         }
@@ -1096,9 +1153,260 @@ fn apply_content_change(text: &str, change: &HashMap<String, JsonVal>) -> Option
     Some(out)
 }
 
+
+// ── Workspace symbol / signature help / formatting ──────────────────────
+
+/// Collect workspace symbols (LSP SymbolInformation[]) from one document
+/// whose name contains `query` (case-insensitive; empty query = all).
+fn collect_workspace_symbols(uri: &str, text: &str, query: &str, out: &mut Vec<String>) {
+    let prog = match ailc_lexer::tokenize(text).and_then(|t| ailc_parser::parse(&t)) {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    let q = query.to_lowercase();
+    let push = |name: &str, kind: u32, kw: &str, out: &mut Vec<String>| {
+        if q.is_empty() || name.to_lowercase().contains(&q) {
+            let (l, c0, c1) = find_decl_span_in_text(text, kw, name);
+            out.push(format!(
+                "{{\"name\":\"{}\",\"kind\":{},\"location\":{{\"uri\":\"{}\",\"range\":{}}}}}",
+                esc_json(name),
+                kind,
+                esc_json(uri),
+                lsp_range_json(text, l, c0, c1)
+            ));
+        }
+    };
+    for s in &prog.structs {
+        push(&s.name, 23, "struct", out);
+    }
+    for e in &prog.enums {
+        push(&e.name, 10, "enum", out);
+    }
+    for t in &prog.traits {
+        push(&t.name, 11, "trait", out);
+    }
+    for c in &prog.consts {
+        push(&c.name, 14, "const", out);
+    }
+    for f in prog.functions.iter().chain(prog.extern_fns.iter()) {
+        push(&f.name, 12, "fn", out);
+    }
+    for imp in &prog.impls {
+        for m in &imp.methods {
+            if q.is_empty() || m.name.to_lowercase().contains(&q) {
+                let (l, c0, c1) = find_decl_span_in_text(text, "fn", &m.name);
+                out.push(format!(
+                    "{{\"name\":\"{}::{}\",\"kind\":6,\"location\":{{\"uri\":\"{}\",\"range\":{}}}}}",
+                    esc_json(&imp.target),
+                    esc_json(&m.name),
+                    esc_json(uri),
+                    lsp_range_json(text, l, c0, c1)
+                ));
+            }
+        }
+    }
+}
+
+fn collect_ail_files_lsp(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 8 || out.len() >= 512 {
+        return;
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if path.is_dir() {
+            if !matches!(name.as_str(), "target" | ".git" | ".ail_cache" | "__pycache__") {
+                collect_ail_files_lsp(&path, depth + 1, out);
+            }
+        } else if name.ends_with(".ail") {
+            out.push(path);
+        }
+        if out.len() >= 512 {
+            return;
+        }
+    }
+}
+
+/// workspace/symbol: open documents first (freshest), then `.ail` files
+/// under the initialize rootUri that are not already open. Capped at
+/// 512 files / depth 8 so a huge tree cannot stall the server.
+fn handle_workspace_symbol(
+    docs: &HashMap<String, String>,
+    root: Option<&Path>,
+    query: &str,
+) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut open_paths: Vec<PathBuf> = Vec::new();
+    let mut uris: Vec<&String> = docs.keys().collect();
+    uris.sort();
+    for uri in uris {
+        if let Some(p) = uri_to_path(uri) {
+            open_paths.push(p);
+        }
+        collect_workspace_symbols(uri, &docs[uri], query, &mut out);
+    }
+    if let Some(root) = root {
+        let mut files = Vec::new();
+        if root.is_dir() {
+            collect_ail_files_lsp(root, 0, &mut files);
+        } else if root.extension().map(|e| e == "ail").unwrap_or(false) {
+            files.push(root.to_path_buf());
+        }
+        files.sort();
+        for f in files {
+            let canon = fs::canonicalize(&f).unwrap_or_else(|_| f.clone());
+            if open_paths
+                .iter()
+                .any(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == canon)
+            {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(&f) {
+                collect_workspace_symbols(&path_to_uri(&f), &text, query, &mut out);
+            }
+        }
+    }
+    format!("[{}]", out.join(","))
+}
+
+/// Signature help: find the innermost unclosed `(` before the cursor
+/// (skipping strings/comments), its callee identifier, and the number of
+/// top-level commas since it (= active parameter). Looks the callee up
+/// in the document's functions and impl methods.
+fn handle_signature_help(text: &str, line0: usize, utf16_col0: usize) -> String {
+    // Cursor byte offset in the whole document.
+    let mut cursor = text.len();
+    let mut offset = 0usize;
+    for (i, line) in text.split('\n').enumerate() {
+        if i == line0 {
+            cursor = offset + utf16_to_byte_col(line, utf16_col0);
+            break;
+        }
+        offset += line.len() + 1;
+    }
+    let src = &text[..cursor.min(text.len())];
+    // Stack of (callee_name, comma_count) per unclosed paren.
+    let mut stack: Vec<(String, usize)> = Vec::new();
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'(' => {
+                // Callee: identifier immediately before (skipping spaces),
+                // allowing `a.b(` / `a::b(` (last segment wins).
+                let mut j = i;
+                while j > 0 && (bytes[j - 1] == b' ' || bytes[j - 1] == b'\t') {
+                    j -= 1;
+                }
+                let end = j;
+                while j > 0 && (bytes[j - 1].is_ascii_alphanumeric() || bytes[j - 1] == b'_') {
+                    j -= 1;
+                }
+                stack.push((src[j..end].to_string(), 0));
+                i += 1;
+            }
+            b')' => {
+                stack.pop();
+                i += 1;
+            }
+            b',' => {
+                if let Some(top) = stack.last_mut() {
+                    top.1 += 1;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    let (callee, commas) = match stack.last() {
+        Some((c, n)) if !c.is_empty() => (c.clone(), *n),
+        _ => return "null".to_string(),
+    };
+    let prog = match ailc_lexer::tokenize(text).and_then(|t| ailc_parser::parse(&t)) {
+        Ok(p) => p,
+        Err(_) => return "null".to_string(),
+    };
+    let found = prog
+        .functions
+        .iter()
+        .chain(prog.extern_fns.iter())
+        .find(|f| f.name == callee)
+        .or_else(|| {
+            prog.impls
+                .iter()
+                .flat_map(|imp| imp.methods.iter())
+                .find(|m| m.name == callee)
+        });
+    let f = match found {
+        Some(f) => f,
+        None => return "null".to_string(),
+    };
+    let params: Vec<String> = f
+        .param_types
+        .iter()
+        .map(|(n, ty)| {
+            let label = if ty.is_empty() {
+                n.clone()
+            } else {
+                format!("{}: {}", n, ty)
+            };
+            format!("{{\"label\":\"{}\"}}", esc_json(&label))
+        })
+        .collect();
+    let active = if params.is_empty() {
+        0
+    } else {
+        commas.min(params.len() - 1)
+    };
+    format!(
+        "{{\"signatures\":[{{\"label\":\"{}\",\"parameters\":[{}]}}],\"activeSignature\":0,\"activeParameter\":{}}}",
+        esc_json(&format_fn_sig(f)),
+        params.join(","),
+        active
+    )
+}
+
+/// Document formatting via the canonical formatter (`ailc-rs fmt` engine):
+/// one full-document edit, or [] when already formatted.
+fn handle_formatting(text: &str) -> String {
+    let formatted = ailc_tools::format_source(text);
+    if formatted == text {
+        return "[]".to_string();
+    }
+    let lines: Vec<&str> = text.split('\n').collect();
+    let end_line = lines.len().saturating_sub(1);
+    let end_char = lines.last().map(|l| utf16_len(l)).unwrap_or(0);
+    format!(
+        "[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":\"{}\"}}]",
+        end_line,
+        end_char,
+        esc_json(&formatted)
+    )
+}
+
 // ── Main LSP Server Loop ────────────────────────────────────────────────
 
-const INITIALIZE_RESULT_JSON: &str = r#"{"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":true}},"definitionProvider":true,"hoverProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"documentSymbolProvider":true,"completionProvider":{"triggerCharacters":[".","@"]},"referencesProvider":true,"renameProvider":true,"semanticTokensProvider":{"legend":{"tokenTypes":["keyword","function","variable","type","string","number","comment","parameter","property","enumMember"],"tokenModifiers":[]},"full":true}},"serverInfo":{"name":"ailc-rs","version":"2.0.1"}}"#;
+const INITIALIZE_RESULT_JSON: &str = r#"{"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":true}},"definitionProvider":true,"hoverProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"documentSymbolProvider":true,"completionProvider":{"triggerCharacters":[".","@"]},"referencesProvider":true,"renameProvider":true,"workspaceSymbolProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","]},"documentFormattingProvider":true,"semanticTokensProvider":{"legend":{"tokenTypes":["keyword","function","variable","type","string","number","comment","parameter","property","enumMember"],"tokenModifiers":[]},"full":true}},"serverInfo":{"name":"ailc-rs","version":"2.0.1"}}"#;
 
 pub fn run_lsp_stdio() {
     let stdin = io::stdin();
@@ -1108,6 +1416,7 @@ pub fn run_lsp_stdio() {
 
     let mut docs: HashMap<String, String> = HashMap::new();
     let mut shutdown_requested = false;
+    let mut root_path: Option<PathBuf> = None;
 
     loop {
         let raw = match read_lsp_message(&mut reader) {
@@ -1150,6 +1459,31 @@ pub fn run_lsp_stdio() {
         match method {
             "initialize" => {
                 let _ = (SERVER_NAME, SERVER_VERSION);
+                // Workspace root for workspace/symbol: rootUri, else
+                // first workspace folder, else legacy rootPath.
+                if let Some(p) = params {
+                    let root_uri = p
+                        .get("rootUri")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .or_else(|| {
+                            p.get("workspaceFolders")
+                                .and_then(|v| v.as_arr())
+                                .and_then(|a| a.first())
+                                .and_then(|f| f.as_obj())
+                                .and_then(|f| f.get("uri"))
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string())
+                        });
+                    root_path = root_uri
+                        .as_deref()
+                        .and_then(uri_to_path)
+                        .or_else(|| {
+                            p.get("rootPath")
+                                .and_then(|v| v.as_str())
+                                .map(PathBuf::from)
+                        });
+                }
                 if let Some(id_s) = id_opt {
                     let resp = jsonrpc_ok(&id_s, INITIALIZE_RESULT_JSON);
                     let _ = write_lsp_message(&mut out, &resp);
@@ -1345,6 +1679,42 @@ pub fn run_lsp_stdio() {
                                 .map(|text| handle_rename(&uri, text, line0, char0, &new_name))
                         })
                         .unwrap_or_else(|| "null".to_string());
+                    let resp = jsonrpc_ok(&id_s, &result);
+                    let _ = write_lsp_message(&mut out, &resp);
+                }
+            }
+            "workspace/symbol" => {
+                if let Some(id_s) = id_opt {
+                    let query = params
+                        .and_then(|p| p.get("query"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let result = handle_workspace_symbol(&docs, root_path.as_deref(), query);
+                    let resp = jsonrpc_ok(&id_s, &result);
+                    let _ = write_lsp_message(&mut out, &resp);
+                }
+            }
+            "textDocument/signatureHelp" => {
+                if let Some(id_s) = id_opt {
+                    let result = extract_uri_pos(params)
+                        .and_then(|(uri, line0, char0)| {
+                            docs.get(&uri)
+                                .map(|text| handle_signature_help(text, line0, char0))
+                        })
+                        .unwrap_or_else(|| "null".to_string());
+                    let resp = jsonrpc_ok(&id_s, &result);
+                    let _ = write_lsp_message(&mut out, &resp);
+                }
+            }
+            "textDocument/formatting" => {
+                if let Some(id_s) = id_opt {
+                    let result = params
+                        .and_then(|p| p.get("textDocument"))
+                        .and_then(|v| v.as_obj())
+                        .and_then(|td| td.get("uri"))
+                        .and_then(|v| v.as_str())
+                        .and_then(|uri| docs.get(uri).map(|text| handle_formatting(text)))
+                        .unwrap_or_else(|| "[]".to_string());
                     let resp = jsonrpc_ok(&id_s, &result);
                     let _ = write_lsp_message(&mut out, &resp);
                 }
