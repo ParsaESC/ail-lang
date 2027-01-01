@@ -1,0 +1,5 @@
+source=builtin-method-diag
+mode=check
+expect=error
+code=E0202
+note=.as_str() is valid only on String/str; on VecI64 it is E0202, not identity/silent-0 (review G0)
