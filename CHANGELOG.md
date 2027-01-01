@@ -5,6 +5,15 @@ historical record from the Python-compiler era and are kept verbatim.
 
 ## [Unreleased] — integration branch (backup/progress branch, not a release)
 
+- LSP: `textDocument/rangesFormatting` (LSP 3.18 multi-range
+  formatting; `documentRangeFormattingProvider.rangesSupport: true`).
+  Each range gets the single-range semantics (whole-line expansion,
+  CRLF preserved per span, already-formatted spans produce no edit);
+  overlapping/duplicate/adjacent ranges merge so edits never overlap,
+  reversed ranges are dropped, an empty list is `[]`, edits return in
+  ascending line order, and a set covering the whole document equals
+  full formatting.
+
 - Diagnostics: unknown method on a builtin receiver (`s.bogus()` on
   `str`/`String`/`VecI64`/`MapI64`/`Tensor`/`i64`/…) is now E0202
   and wrong-arity builtin method calls (`s.as_str(1, 2)`,
@@ -15,7 +24,7 @@ historical record from the Python-compiler era and are kept verbatim.
   `String`/vecs/`MapI64` really frees, `Option`/`Result` builtin
   methods are typed in typeck, and iterator adapters outside a
   for-each head error explicitly. Cases:
-  `tests-rs/cases/builtin_method_diag/` (17).
+  `tests-rs/cases/builtin_method_diag/` (21).
 
 - LSP: `textDocument/codeLens` (`codeLensProvider`,
   `resolveProvider: false`) — "Run file" above top-level `fn main`
