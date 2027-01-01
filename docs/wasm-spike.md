@@ -1,6 +1,9 @@
 # WASM spike (verified compute subset)
 
-Status: **spike, verified locally** — not a supported backend yet.
+Status: **spike, verified locally** — superseded for command modules
+by the WASI layer (`ailc-rs build --target wasm32-wasi`, docs/wasi.md).
+This spike remains the reference for reactor-style exported-function
+modules (no `_start`, host calls `__ail_fn_*` directly).
 
 ## What works (verified 2027-01-01)
 `tools/wasm-spike/build.sh` runs the full chain:
@@ -18,7 +21,11 @@ wrapping — same semantics as native AIL PANIC.
 - No WASI, no browser packaging, no size/perf benchmark vs native yet.
 
 ## Next steps to a real backend
-1. WASI host layer for stdout/args/fs behind the existing effect system.
-2. Port runtime allocation (arena) + string/Vec types to wasm32.
-3. `ailc-rs build --target wasm32` CLI flag + CI job running the spike test.
+1. ~~WASI host layer for stdout/args/fs behind the existing effect system.~~
+   Done for stdout/args/env/clocks/exit (docs/wasi.md); fs still denied
+   pending a preopen capability design.
+2. ~~Port runtime allocation (arena) + string/Vec types to wasm32.~~
+   Done as a bump allocator + Vec/Map/String subset (no arena).
+3. ~~`ailc-rs build --target wasm32` CLI flag~~ Done as
+   `--target wasm32-wasi`; CI job still TODO.
 4. Browser playground execution (today the playground only type-checks).

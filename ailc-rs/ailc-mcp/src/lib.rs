@@ -1674,6 +1674,7 @@ fn handle_tool_call(
                 source_file: path.to_string(),
                 test_mode: false,
                 bench_mode: false,
+                target: ailc_codegen::Target::Native,
             };
             match ailc_codegen::emit_c(&hir.merged, &cg_opts) {
                 Ok(c_code) => jsonrpc_ok(id_json, &mcp_tool_result(&c_code, false)),
@@ -1731,6 +1732,7 @@ fn handle_tool_call(
                 source_file: path.to_string(),
                 test_mode: false,
                 bench_mode: false,
+                target: ailc_codegen::Target::Native,
             };
             let c_code = match ailc_codegen::emit_c(&hir.merged, &cg_opts) {
                 Ok(c) => c,
@@ -1804,6 +1806,7 @@ fn handle_tool_call(
                 source_file: path.to_string(),
                 test_mode: false,
                 bench_mode: false,
+                target: ailc_codegen::Target::Native,
             };
             let c_code = match ailc_codegen::emit_c(&hir.merged, &cg_opts) {
                 Ok(c) => c,

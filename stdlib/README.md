@@ -24,3 +24,19 @@ These modules wrap real C11 runtime primitives in `runtime/src/ail_runtime.c` an
 
 ## OS-Specific Spec-Only Headers (`stdlib/windows/*.ail`) — NOT Executable on Linux
 - `stdlib/windows/*` contains Win32 / COM / WinRT / DX12 / WinUI FFI declarations for Windows cross-compilation targets only. Do **not** import or call `stdlib/windows/*` on Linux/macOS hosts.
+
+## WASI Target (`--target wasm32-wasi`, docs/wasi.md)
+
+Verified by importing each module into a wasm32-wasi program
+(2027-01-01). Unsupported modules are rejected at compile time with
+E0603, including when imported but unused.
+
+- **Supported**: `core`, `io`, `collections`, `encoding`, `json`,
+  `rand`, `serde`, `test`, `bench`, `time`, `async` (timing/meta
+  helpers only; no threads).
+- **Denied (E0603)**: `fs` (@fs, no preopens yet), `net` (@net, no
+  preview1 sockets), `process` (`proc_run`/`proc_exec`; `proc_exit`
+  builtin itself is supported), `env` (module wraps `env_cwd`;
+  `env_args`/`env_get`/`env_has` builtins are supported), `math`
+  (sigmoid uses `exp`, no libm), `alloc` (arena), `sync`
+  (mutex/channel), `tensor`, `autodiff`, `nn`, `interop`.
