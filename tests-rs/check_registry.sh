@@ -105,6 +105,17 @@ grep -q 'source = "git+file://' "$TMP/app/ail.lock" && ok lock_git_source || bad
 OUT=$("$AILC" run --locked "$TMP/app" 2>&1)
 [ "$OUT" = "sum=50" ] && ok run_locked_remote || { bad run_locked_remote; echo "$OUT"; }
 
+# --- version constraint resolves against local index (solver) ---
+mkdir -p "$TMP/app2/src"
+sed 's/version = "0.2.0"/version = ">=0.1.0, <0.3.0"/' "$TMP/app/ail.toml" > "$TMP/app2/ail.toml"
+cp "$TMP/app/src/main.ail" "$TMP/app2/src/main.ail"
+"$AILC" lock "$TMP/app2" >/dev/null && ok lock_constraint_resolves || bad lock_constraint_resolves
+OUT=$("$AILC" run --locked "$TMP/app2" 2>&1)
+[ "$OUT" = "sum=50" ] && ok run_constraint_resolved || { bad run_constraint_resolved; echo "$OUT"; }
+sed 's/version = ">=0.1.0, <0.3.0"/version = "^9.0.0"/' "$TMP/app2/ail.toml" > "$TMP/app2/ail.toml.bad"
+mv "$TMP/app2/ail.toml.bad" "$TMP/app2/ail.toml"
+"$AILC" lock "$TMP/app2" >/dev/null 2>&1 && bad unsatisfiable_constraint_rejected || ok unsatisfiable_constraint_rejected
+
 # --- tamper: modify cached registry dep, --locked must fail ---
 CACHED=$(find "$AIL_CACHE_DIR/registry" -name mathlib.ail | head -1)
 echo 'pub fn mathlib_answer() -> i64 = 1;' > "$CACHED"

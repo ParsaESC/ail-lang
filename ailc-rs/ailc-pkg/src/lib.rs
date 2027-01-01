@@ -3,6 +3,8 @@
 
 extern crate ailc_hir;
 
+pub mod solver;
+
 use ailc_hir::Sha256;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -640,8 +642,13 @@ pub fn parse_manifest_str(content: &str) -> Result<Manifest, (usize, String)> {
         return Err((1, format!("unsafe 'build.entry' path '{}': must stay inside project directory", entry)));
     }
     for (dep_k, dep_v) in dependencies.iter_mut() {
-        validate_version(&dep_v.version)
-            .map_err(|m| (1, format!("dependency '{}': {}", dep_k, m)))?;
+        if matches!(dep_v.source, DepSource::Registry { .. }) {
+            solver::Constraint::parse(&dep_v.version)
+                .map_err(|m| (1, format!("dependency '{}': {}", dep_k, m)))?;
+        } else {
+            validate_version(&dep_v.version)
+                .map_err(|m| (1, format!("dependency '{}': {}", dep_k, m)))?;
+        }
         match &mut dep_v.source {
             DepSource::Path => {
                 if dep_v.path.contains('\0') || Path::new(&dep_v.path).is_absolute() {
@@ -1109,9 +1116,23 @@ fn fetch_registry_dep(
     {
         return Err(format!("invalid registry package name '{}'", package));
     }
-    validate_version(version)?;
     let index_bytes = fetch_bytes(index, "registry index")?;
     let index_text = String::from_utf8_lossy(&index_bytes).to_string();
+    // `version` may be a constraint (^1.2, >=1.0, <2.0, *); resolve it
+    // against the local index to the highest satisfying concrete version.
+    let resolved;
+    let version = if solver::Constraint::parse(version).map(|c| c.is_exact()).unwrap_or(false) {
+        validate_version(version)?;
+        version
+    } else {
+        resolved = solver::resolve_in_index(&index_text, package, version)?
+            .ok_or_else(|| format!(
+                "registry index {} has no version of '{}' satisfying '{}'",
+                index, package, version))?
+            .to_string();
+        validate_version(&resolved)?;
+        &resolved
+    };
     let entry = index_entry(&index_text, package, version).ok_or_else(|| {
         format!(
             "registry index {} has no package '{}' version '{}'",
