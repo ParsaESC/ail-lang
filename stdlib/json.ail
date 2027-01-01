@@ -7,3 +7,5 @@ pub fn escape(s: str) -> String { return json_escape(s); }
 pub fn has_key(json: str, key: str) -> bool { return json_has_key(json, key); }
 pub fn get_str(json: str, key: str) -> String { return json_get_str(json, key); }
 pub fn get_i64(json: str, key: str) -> i64 { return json_get_i64(json, key); }
+pub fn get_f64(json: str, key: str) -> f64 { return json_get_f64(json, key); }
+pub fn get_bool(json: str, key: str) -> bool { return json_get_bool(json, key); }

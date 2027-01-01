@@ -661,6 +661,8 @@ AilString ail_json_escape(const char* s);
 bool ail_json_has_key(const char* json, const char* key);
 AilString ail_json_get_str(const char* json, const char* key);
 int64_t ail_json_get_i64(const char* json, const char* key);
+double ail_json_get_f64(const char* json, const char* key);
+bool ail_json_get_bool(const char* json, const char* key);
 
 int64_t ail_net_tcp_listen(const char* host, int64_t port);
 int64_t ail_net_tcp_local_port(int64_t fd);

@@ -2685,6 +2685,23 @@ int64_t ail_json_get_i64(const char* json, const char* key) {
     return (int64_t)v;
 }
 
+double ail_json_get_f64(const char* json, const char* key) {
+    const char* vp = ail_json_find_top_level_val(json, key);
+    if (!vp) return 0.0;
+    if (*vp != '-' && !(*vp >= '0' && *vp <= '9')) return 0.0;
+    char* endp = NULL;
+    errno = 0;
+    double v = strtod(vp, &endp);
+    if (errno == ERANGE || endp == vp) return 0.0;
+    return v;
+}
+
+bool ail_json_get_bool(const char* json, const char* key) {
+    const char* vp = ail_json_find_top_level_val(json, key);
+    if (!vp) return false;
+    return strncmp(vp, "true", 4) == 0;
+}
+
 /* ── Cross-Platform Blocking + Timeout TCP Sockets (std::net) ──────── */
 static void ail_net_init_once(void) {
 #ifdef _WIN32

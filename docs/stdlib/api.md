@@ -605,6 +605,10 @@ Enforces MAX_JSON_DEPTH = 64 to prevent stack overflow on hostile inputs.
 
 ### `fn get_i64(json: str, key: str) -> i64`
 
+### `fn get_f64(json: str, key: str) -> f64`
+
+### `fn get_bool(json: str, key: str) -> bool`
+
 ## Module `math`
 
 AIL Standard Library — std::math (v3.1.0)

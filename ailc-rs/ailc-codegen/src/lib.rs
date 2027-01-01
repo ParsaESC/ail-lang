@@ -6736,6 +6736,8 @@ impl<'a> Codegen<'a> {
             "json_has_key" => (format!("ail_json_has_key({}, {})", acs[0], acs[1]), "bool"),
             "json_get_str" => (format!("ail_json_get_str({}, {})", acs[0], acs[1]), "String"),
             "json_get_i64" => (format!("ail_json_get_i64({}, {})", acs[0], acs[1]), "i64"),
+            "json_get_f64" => (format!("ail_json_get_f64({}, {})", acs[0], acs[1]), "f64"),
+            "json_get_bool" => (format!("ail_json_get_bool({}, {})", acs[0], acs[1]), "bool"),
             "json_count_objects" => (format!("ail_json_count_objects({}, {})", acs[0], acs[1]), "i64"),
 
             "net_tcp_listen" => (format!("ail_net_tcp_listen({}, {})", acs[0], acs[1]), "i64"),

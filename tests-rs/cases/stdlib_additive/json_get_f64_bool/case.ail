@@ -1,0 +1,16 @@
+use std::json;
+
+fn main() -> i64 {
+    let doc = "{\"temp\": 36.5, \"count\": 3, \"active\": true, \"off\": false, \"name\": \"x\"}";
+    assert(get_f64(doc, "temp") > 36.4, "f64 value");
+    assert(get_f64(doc, "temp") < 36.6, "f64 upper");
+    assert(get_f64(doc, "count") > 2.9, "f64 from int");
+    assert(get_f64(doc, "name") == 0.0, "f64 wrong type zero");
+    assert(get_f64(doc, "missing") == 0.0, "f64 missing zero");
+    assert(get_bool(doc, "active"), "bool true");
+    assert(!get_bool(doc, "off"), "bool false");
+    assert(!get_bool(doc, "count"), "bool wrong type false");
+    assert(!get_bool(doc, "missing"), "bool missing false");
+    println("json_f64_bool_ok");
+    return 0;
+}

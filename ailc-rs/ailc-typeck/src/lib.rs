@@ -392,10 +392,10 @@ fn builtin_ret_ty(name: &str) -> Ty {
         | "map_i64_set" | "map_i64_has" | "map_i64_del"
         | "string_is_empty" | "string_eq" | "fs_write_string" | "fs_exists" | "fs_remove" | "env_has"
         | "fs_try_write_string" | "fs_try_remove" | "rand_bool" | "hex_is_valid" | "base64_is_valid"
-        | "json_is_valid" | "json_has_key" | "gguf_save_header" | "gguf_verify_magic" => Ty::Bool,
+        | "json_is_valid" | "json_has_key" | "json_get_bool" | "gguf_save_header" | "gguf_verify_magic" => Ty::Bool,
         "str_concat" | "str_slice" | "argv" | "fs_read" | "vec_str_get" | "vec_str_pop" | "string_as_str" => Ty::Str,
         "sqrt" | "sin" | "cos" | "exp" | "log" | "tanh" | "fabs" | "abs" | "pow"
-        | "vec_f64_get" | "ad_scalar" | "now_ms" | "rand_f64" => Ty::Float,
+        | "vec_f64_get" | "ad_scalar" | "now_ms" | "rand_f64" | "json_get_f64" => Ty::Float,
         "vec_i64_new" => Ty::VecI64,
         "vec_f64_new" => Ty::VecF64,
         "vec_str_new" | "vec_str_clone" | "map_i64_keys" | "fs_list_dir" | "fs_try_list_dir" | "env_args" | "str_split_lines" => Ty::VecStr,
