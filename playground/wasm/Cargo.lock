@@ -12,6 +12,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ailc-codegen"
+version = "1.0.0"
+dependencies = [
+ "ailc-hir",
+ "ailc-lexer",
+ "ailc-parser",
+]
+
+[[package]]
+name = "ailc-hir"
+version = "1.0.0"
+dependencies = [
+ "ailc-lexer",
+ "ailc-parser",
+]
+
+[[package]]
 name = "ailc-lexer"
 version = "1.0.0"
 
@@ -27,6 +44,7 @@ name = "ailc-playground"
 version = "2.0.1"
 dependencies = [
  "ailc-borrow",
+ "ailc-codegen",
  "ailc-lexer",
  "ailc-parser",
  "ailc-typeck",

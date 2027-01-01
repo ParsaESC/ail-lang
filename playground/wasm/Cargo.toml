@@ -13,6 +13,7 @@ ailc-lexer = { path = "../../ailc-rs/ailc-lexer" }
 ailc-parser = { path = "../../ailc-rs/ailc-parser" }
 ailc-typeck = { path = "../../ailc-rs/ailc-typeck" }
 ailc-borrow = { path = "../../ailc-rs/ailc-borrow" }
+ailc-codegen = { path = "../../ailc-rs/ailc-codegen" }
 
 [profile.release]
 opt-level = "s"

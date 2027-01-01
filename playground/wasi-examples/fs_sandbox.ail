@@ -1,0 +1,27 @@
+// Prebuilt WASI example: @fs over a host-granted preopen.
+// Compiled offline with: ailc-rs build --target wasm32-wasi fs_sandbox.ail
+// The host grants one in-memory directory (seeded with note.txt) or
+// nothing at all. Relative paths resolve inside that directory only;
+// absolute and `..` paths are denied before any host call, and with
+// no preopen every op fails gracefully instead of trapping.
+use std::fs;
+
+@fs fn main() -> i64 {
+    let seed = read_to_string("note.txt");
+    if seed.len() == 0 {
+        // No preopen granted (or empty seed): graceful, not a trap.
+        println(f"no_preopen_graceful={fs_last_error() != 0}");
+        return 0;
+    }
+    print("seed=");
+    print(seed.as_str());
+    assert(write_string("out.txt", "written in sandbox"), "write in preopen");
+    let back = read_to_string("out.txt");
+    println(f"roundtrip={back.as_str()}");
+    let listing = list_dir(".");
+    println(f"listed={listing.len()}");
+    println(f"escape_denied={!exists(\"../secret.txt\")}");
+    println(f"abs_denied={!exists(\"/etc/passwd\")}");
+    println(f"removed={remove(\"out.txt\") && !exists(\"out.txt\")}");
+    return 0;
+}
