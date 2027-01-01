@@ -1,6 +1,15 @@
 /// AIL Standard Library — std::json (v4.5.0)
 /// Bounded, allocation-safe RFC 8259 JSON validator, escaper, and top-level object accessors.
 /// Enforces MAX_JSON_DEPTH = 64 to prevent stack overflow on hostile inputs.
+/// Builders (object_builder_*/array_builder_*) construct JSON by
+/// construction: keys and string values are always escaped, raw
+/// fragments are validated before splicing, and non-finite f64 values
+/// are rejected (return false, nothing appended) instead of emitting
+/// invalid `inf`/`nan`. f64 values are formatted with the language's
+/// default f64 formatting (6 significant digits, `%.6g`-style), so a
+/// builder roundtrip is not bit-exact for arbitrary f64; use
+/// add_raw/push_raw with your own formatting when that matters.
+/// Builders are pure: no effects, supported on wasm32-wasi.
 
 pub fn is_valid(s: str) -> bool { return json_is_valid(s); }
 pub fn escape(s: str) -> String { return json_escape(s); }
@@ -9,3 +18,159 @@ pub fn get_str(json: str, key: str) -> String { return json_get_str(json, key); 
 pub fn get_i64(json: str, key: str) -> i64 { return json_get_i64(json, key); }
 pub fn get_f64(json: str, key: str) -> f64 { return json_get_f64(json, key); }
 pub fn get_bool(json: str, key: str) -> bool { return json_get_bool(json, key); }
+pub fn count_objects(json: str) -> i64 { return json_count_objects(json, str_len(json)); }
+
+/// A JSON string literal for `s`: escaped and wrapped in quotes.
+pub fn quote(s: str) -> String {
+    let mut out = string_from("\"");
+    let esc = json_escape(s);
+    out.push_str(esc.as_str());
+    out.push_str("\"");
+    return out;
+}
+
+// ── Object builder ────────────────────────────────────────────────────
+//   let mut b = object_builder_new();
+//   object_builder_add_str(&mut b, "name", "ail");
+//   object_builder_add_i64(&mut b, "count", 42);
+//   let doc = object_builder_finish(&mut b);  // {"name":"ail","count":42}
+// finish() is idempotent; adds after finish() are refused (the
+// fallible add_f64/add_raw return false; the infallible adds no-op).
+
+pub struct JsonObjectBuilder { buf: String, count: i64, finished: bool }
+
+pub fn object_builder_new() -> JsonObjectBuilder {
+    return JsonObjectBuilder { buf: string_from("{"), count: 0, finished: false };
+}
+pub fn object_builder_len(b: &JsonObjectBuilder) -> i64 { return b.count; }
+
+fn object_builder_key(b: &mut JsonObjectBuilder, key: str) -> bool {
+    if b.finished { return false; }
+    if b.count > 0 { b.buf.push_str(","); }
+    let q = quote(key);
+    b.buf.push_str(q.as_str());
+    b.buf.push_str(":");
+    return true;
+}
+pub fn object_builder_add_str(b: &mut JsonObjectBuilder, key: str, value: str) {
+    if object_builder_key(b, key) {
+        let q = quote(value);
+        b.buf.push_str(q.as_str());
+        b.count += 1;
+    }
+}
+pub fn object_builder_add_i64(b: &mut JsonObjectBuilder, key: str, value: i64) {
+    if object_builder_key(b, key) {
+        let s = f"{value}";
+        b.buf.push_str(s);
+        b.count += 1;
+    }
+}
+pub fn object_builder_add_bool(b: &mut JsonObjectBuilder, key: str, value: bool) {
+    if object_builder_key(b, key) {
+        if value { b.buf.push_str("true"); } else { b.buf.push_str("false"); }
+        b.count += 1;
+    }
+}
+pub fn object_builder_add_null(b: &mut JsonObjectBuilder, key: str) {
+    if object_builder_key(b, key) {
+        b.buf.push_str("null");
+        b.count += 1;
+    }
+}
+/// False (nothing appended) for inf/nan or after finish().
+pub fn object_builder_add_f64(b: &mut JsonObjectBuilder, key: str, value: f64) -> bool {
+    let s = f"{value}";
+    if str_starts_with(s, "inf") || str_starts_with(s, "-inf")
+        || str_starts_with(s, "nan") || str_starts_with(s, "-nan") {
+        return false;
+    }
+    if !object_builder_key(b, key) { return false; }
+    b.buf.push_str(s);
+    b.count += 1;
+    return true;
+}
+/// Splice an already-encoded JSON fragment (e.g. a finished builder).
+/// False (nothing appended) unless `raw` is valid JSON.
+pub fn object_builder_add_raw(b: &mut JsonObjectBuilder, key: str, raw: str) -> bool {
+    if !json_is_valid(raw) { return false; }
+    if !object_builder_key(b, key) { return false; }
+    b.buf.push_str(raw);
+    b.count += 1;
+    return true;
+}
+pub fn object_builder_finish(b: &mut JsonObjectBuilder) -> String {
+    if !b.finished {
+        b.buf.push_str("}");
+        b.finished = true;
+    }
+    return b.buf.clone();
+}
+
+// ── Array builder ─────────────────────────────────────────────────────
+
+pub struct JsonArrayBuilder { buf: String, count: i64, finished: bool }
+
+pub fn array_builder_new() -> JsonArrayBuilder {
+    return JsonArrayBuilder { buf: string_from("["), count: 0, finished: false };
+}
+pub fn array_builder_len(b: &JsonArrayBuilder) -> i64 { return b.count; }
+
+fn array_builder_sep(b: &mut JsonArrayBuilder) -> bool {
+    if b.finished { return false; }
+    if b.count > 0 { b.buf.push_str(","); }
+    return true;
+}
+pub fn array_builder_push_str(b: &mut JsonArrayBuilder, value: str) {
+    if array_builder_sep(b) {
+        let q = quote(value);
+        b.buf.push_str(q.as_str());
+        b.count += 1;
+    }
+}
+pub fn array_builder_push_i64(b: &mut JsonArrayBuilder, value: i64) {
+    if array_builder_sep(b) {
+        let s = f"{value}";
+        b.buf.push_str(s);
+        b.count += 1;
+    }
+}
+pub fn array_builder_push_bool(b: &mut JsonArrayBuilder, value: bool) {
+    if array_builder_sep(b) {
+        if value { b.buf.push_str("true"); } else { b.buf.push_str("false"); }
+        b.count += 1;
+    }
+}
+pub fn array_builder_push_null(b: &mut JsonArrayBuilder) {
+    if array_builder_sep(b) {
+        b.buf.push_str("null");
+        b.count += 1;
+    }
+}
+/// False (nothing appended) for inf/nan or after finish().
+pub fn array_builder_push_f64(b: &mut JsonArrayBuilder, value: f64) -> bool {
+    let s = f"{value}";
+    if str_starts_with(s, "inf") || str_starts_with(s, "-inf")
+        || str_starts_with(s, "nan") || str_starts_with(s, "-nan") {
+        return false;
+    }
+    if !array_builder_sep(b) { return false; }
+    b.buf.push_str(s);
+    b.count += 1;
+    return true;
+}
+/// Splice an already-encoded JSON fragment. False unless valid JSON.
+pub fn array_builder_push_raw(b: &mut JsonArrayBuilder, raw: str) -> bool {
+    if !json_is_valid(raw) { return false; }
+    if !array_builder_sep(b) { return false; }
+    b.buf.push_str(raw);
+    b.count += 1;
+    return true;
+}
+pub fn array_builder_finish(b: &mut JsonArrayBuilder) -> String {
+    if !b.finished {
+        b.buf.push_str("]");
+        b.finished = true;
+    }
+    return b.buf.clone();
+}

@@ -173,7 +173,41 @@ HTTP on `127.0.0.1` only.
   [AIL_SPEC_MINI.md](../AIL_SPEC_MINI.md) (< 650 proxy tokens), also
   served by the `ail_spec_mini` MCP tool.
 
-## 5. Honest limits (read before betting on it)
+## 5. WASI target (`--target wasm32-wasi`)
+
+The same emitted C11 also builds as a WASI command module — no
+wasi-sdk, no libc; the only extra build dependency is a `clang` with
+the wasm32 target:
+
+```sh
+cat > hello_wasi.ail <<'EOF'
+@fs fn main() -> i64 {
+    let body = fs_read_to_string("note.txt");
+    println(body.as_str());
+    return 0;
+}
+EOF
+ailc-rs build --target wasm32-wasi hello_wasi.ail -o hello_wasi.wasm
+node --no-warnings tools/wasi/run.mjs hello_wasi.wasm
+# (prints empty: no preopen granted, @fs fails gracefully)
+mkdir -p sandbox && echo "from the sandbox" > sandbox/note.txt
+AIL_WASI_PREOPEN=sandbox node --no-warnings tools/wasi/run.mjs hello_wasi.wasm
+# from the sandbox
+```
+
+Effects are the capability grant, deny-by-default: `@env` maps to
+args/environ imports, `@fs` to the host-granted preopen only
+(relative paths; absolute/`..` denied), `@proc` is reduced to
+`proc_exit`, and `@net` (preview1 has no sockets), `spawn`,
+`extern "C"`, tensor/arena types and libm transcendentals are
+compile-time `E0603` diagnostics — never stubs. The playground's
+target selector runs that same E0603 check in your browser and can
+execute prebuilt example modules; edited code there is checked, not
+executed. Full mapping, supported subset and divergences:
+[wasi.md](wasi.md). Which stdlib modules work on this target:
+[../stdlib/README.md](../stdlib/README.md).
+
+## 6. Honest limits (read before betting on it)
 
 - **Young ecosystem.** Path, git, and static-index registry
   dependencies work with SHA-256-pinned `ail.lock`, but no central
@@ -188,8 +222,11 @@ HTTP on `127.0.0.1` only.
   There are no effect variables: passing a handle through a generic
   slot requires declaring its effects.
 - **`@kernel` is a hard error by design** (`E0002`), not a GPU
-  backend. LLVM/CUDA/ROCm/WASM backends were retired in v2; the
-  backend is ISO C11.
+  backend. LLVM/CUDA/ROCm and the old WASM backend were retired in
+  v2; the backend is ISO C11, and the current WASM path is
+  `--target wasm32-wasi` through that C11 (section 5) — a
+  supported-subset command-module target, not yet a
+  release/CI-supported backend, with no net/threads/libm.
 - **The spec-injection tax is real.** Models know Python/Rust/C from
   pretraining for 0 tokens; AIL needs `AIL_SPEC_MINI.md` in context,
   which only amortizes over multi-file or multi-turn sessions. On
@@ -209,5 +246,6 @@ HTTP on `127.0.0.1` only.
 - [INTEROP.md](INTEROP.md) — `extern "C"` and Python `ctypes`.
 - [VERIFY.md](VERIFY.md) — reproduce the benchmark, checksums, and
   test suites yourself.
+- [wasi.md](wasi.md) — the `wasm32-wasi` target and capability mapping.
 - `examples/` in the repo root — runnable programs from hello-world
   to autodiff.

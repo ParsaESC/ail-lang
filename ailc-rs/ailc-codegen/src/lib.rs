@@ -122,11 +122,43 @@ const WASI_UNSUPPORTED_TYPES: &[&str] = &[
     "Tensor", "TensorF32", "Tape", "Arena", "MutexI64", "ChannelI64",
 ];
 
-fn wasi_diag(line: usize, col: usize, msg: String, fix: &str) -> String {
-    format!("E0603 {}:{}: {} (fix: {})", line, col, msg, fix)
+/// One structured E0603 diagnostic from WASI capability validation.
+/// `check_wasi_supported` renders these to the CLI's text lines; the
+/// playground consumes the structured form directly, so both surfaces
+/// report identical code/line/col/msg/fix.
+#[derive(Debug, Clone)]
+pub struct WasiDiag {
+    pub code: &'static str,
+    pub line: usize,
+    pub col: usize,
+    pub msg: String,
+    pub fix: String,
 }
 
-fn wasi_check_type(ty: &str, line: usize, col: usize, errs: &mut Vec<String>) {
+impl WasiDiag {
+    pub fn render(&self) -> String {
+        format!("{} {}:{}: {} (fix: {})", self.code, self.line, self.col, self.msg, self.fix)
+    }
+}
+
+/// Effects -> WASI authority mapping (docs/wasi.md), as
+/// (effect, mapping, status). Single source for the playground's
+/// capability panel; keep in sync with `check_wasi_supported_diags`
+/// and docs/wasi.md.
+pub const WASI_CAPABILITY_MAP: &[(&str, &str, &str)] = &[
+    ("(pure)", "no imports beyond memory (stdout/stderr/clock always available)", "supported"),
+    ("@env", "args_sizes_get/args_get, environ_sizes_get/environ_get", "supported"),
+    ("@fs", "host-granted preopen only (path_open under first preopened dir; relative paths, no .. or absolute)", "supported"),
+    ("@proc", "proc_exit only", "reduced: proc_run/proc_exec denied (E0603)"),
+    ("@unsafe", "no arena/slab, no extern \"C\"", "reduced: arena_*/extern denied (E0603)"),
+    ("@net", "preview1 has no sockets", "denied (E0603)"),
+];
+
+fn wasi_diag(line: usize, col: usize, msg: String, fix: &str) -> WasiDiag {
+    WasiDiag { code: "E0603", line, col, msg, fix: fix.to_string() }
+}
+
+fn wasi_check_type(ty: &str, line: usize, col: usize, errs: &mut Vec<WasiDiag>) {
     for bad in WASI_UNSUPPORTED_TYPES {
         // Whole-word match so `TensorF32` does not also trip `Tensor`,
         // and user types merely containing the name are left alone.
@@ -141,7 +173,7 @@ fn wasi_check_type(ty: &str, line: usize, col: usize, errs: &mut Vec<String>) {
     }
 }
 
-fn wasi_check_expr(e: &Expr, builtins: &HashSet<String>, errs: &mut Vec<String>) {
+fn wasi_check_expr(e: &Expr, builtins: &HashSet<String>, errs: &mut Vec<WasiDiag>) {
     match e {
         Expr::Call { callee, args, line, col } => {
             let name = match &**callee {
@@ -203,7 +235,7 @@ fn wasi_check_expr(e: &Expr, builtins: &HashSet<String>, errs: &mut Vec<String>)
     }
 }
 
-fn wasi_check_stmts(stmts: &[Stmt], builtins: &HashSet<String>, errs: &mut Vec<String>) {
+fn wasi_check_stmts(stmts: &[Stmt], builtins: &HashSet<String>, errs: &mut Vec<WasiDiag>) {
     for s in stmts {
         match s {
             Stmt::Let { value, ty, line, col, .. } => {
@@ -248,18 +280,18 @@ fn wasi_check_stmts(stmts: &[Stmt], builtins: &HashSet<String>, errs: &mut Vec<S
     }
 }
 
-fn wasi_check_fn(f: &FnDecl, builtins: &HashSet<String>, errs: &mut Vec<String>) {
-    // Capability mapping (docs/wasi.md): @env maps to args/environ
-    // imports; @proc is reduced to proc_exit and @unsafe has no arena,
-    // both enforced by the builtin allowlist below. @fs/@net have no
-    // mapping yet — WASI fs needs host-granted preopens and WASI has no
-    // sockets in preview1 — so declaring them is denied outright,
-    // including via std::fs/std::net imports (deny-by-default).
+fn wasi_check_fn(f: &FnDecl, builtins: &HashSet<String>, errs: &mut Vec<WasiDiag>) {
+    // Capability mapping (docs/wasi.md, WASI_CAPABILITY_MAP): @env maps
+    // to args/environ imports; @fs maps to the host-granted preopen;
+    // @proc is reduced to proc_exit and @unsafe has no arena, both
+    // enforced by the builtin allowlist. @net has no mapping (preview1
+    // has no sockets), so declaring it is denied outright, including
+    // via std::net imports (deny-by-default).
     for eff in &f.effects {
         if eff == "net" {
             errs.push(wasi_diag(f.line, f.col,
                 format!("capability @{} (fn `{}`) is not available on target wasm32-wasi", eff, f.name),
-                "remove the @fs/@net dependency, or build for native"));
+                "remove the @net dependency, or build for native"));
         }
     }
     if f.is_diff {
@@ -274,12 +306,13 @@ fn wasi_check_fn(f: &FnDecl, builtins: &HashSet<String>, errs: &mut Vec<String>)
     wasi_check_stmts(&f.body, builtins, errs);
 }
 
-/// Validate `prog` against the WASI layer subset. Returns E0603
-/// diagnostic lines (empty = supported). Runs over every fn in the
+/// Validate `prog` against the WASI layer subset. Returns structured
+/// E0603 diagnostics (empty = supported). Runs over every fn in the
 /// merged program, including imported stdlib modules: importing
-/// std::fs/std::net/std::process-style capabilities is denied even if
-/// unused, because codegen emits every merged fn.
-pub fn check_wasi_supported(prog: &ProgramSummary) -> Vec<String> {
+/// std::net/std::process-style capabilities is denied even if unused,
+/// because codegen emits every merged fn. (`use std::fs` is supported:
+/// @fs resolves under the host-granted preopen.)
+pub fn check_wasi_supported_diags(prog: &ProgramSummary) -> Vec<WasiDiag> {
     let builtins: HashSet<String> = ailc_parser::builtin_names().into_iter().collect();
     let mut errs = Vec::new();
     for f in &prog.extern_fns {
@@ -305,6 +338,11 @@ pub fn check_wasi_supported(prog: &ProgramSummary) -> Vec<String> {
     }
     errs.truncate(10);
     errs
+}
+
+/// Text-line form of `check_wasi_supported_diags` for the CLI.
+pub fn check_wasi_supported(prog: &ProgramSummary) -> Vec<String> {
+    check_wasi_supported_diags(prog).iter().map(|d| d.render()).collect()
 }
 
 /// Entry point: emit a complete, strict ISO C11 translation unit for `prog`.

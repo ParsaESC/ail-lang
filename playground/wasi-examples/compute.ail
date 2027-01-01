@@ -1,0 +1,23 @@
+// Prebuilt WASI example: pure compute + std::json builder.
+// Compiled offline with: ailc-rs build --target wasm32-wasi compute.ail
+// No capabilities declared: the module imports only stdout/clock/exit.
+use std::json;
+
+fn fib(n: i64) -> i64 {
+    if n < 2 { return n; }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn main() -> i64 {
+    println(f"fib20={fib(20)}");
+    let mut v = vec_i64_new();
+    vec_i64_push(&mut v, 10);
+    vec_i64_push(&mut v, 32);
+    println(f"vec_sum={vec_i64_get(&v, 0) + vec_i64_get(&v, 1)}");
+    let mut b = object_builder_new();
+    object_builder_add_str(&mut b, "lang", "ail");
+    object_builder_add_i64(&mut b, "answer", 42);
+    let doc = object_builder_finish(&mut b);
+    println(f"json_builder={doc.as_str()} valid={is_valid(doc.as_str())}");
+    return 0;
+}

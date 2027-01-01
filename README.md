@@ -18,15 +18,16 @@
 
 **AIL** is an **Agent-Native compiled systems & AI programming language** engineered for fast feedback loops, compact machine-readable diagnostics, and safe native ISO C11 binaries.
 
-- **Single zero-dependency native compiler (`ailc-rs`)**: ~2.5 MB stripped binary built directly with `rustc` (zero external crates, zero `cargo`), shipping the full frontend, borrow checker, ISO C11 backend, package manager (`ail.toml` / `ail.lock`), stdio MCP server (`ailc-rs mcp`), LSP 3.17 server (`ailc-rs lsp`), and native `test`/`fmt`/`lint`/`verify`/`explain`/`index`/`context`/`query`/`refactor`/`repl`/`doc` commands. **No Python anywhere in the toolchain** (the Python compiler was deleted in v2 Phase 2; LLVM/CUDA/ROCm/WASM backends retired — see [GAPS.md](GAPS.md)). `spawn` runs on real threads; `async`/`await` still run synchronously with a `W0602` warning.
+- **Single zero-dependency native compiler (`ailc-rs`)**: ~2.5 MB stripped binary built directly with `rustc` (zero external crates, zero `cargo`), shipping the full frontend, borrow checker, ISO C11 backend, package manager (`ail.toml` / `ail.lock`), stdio MCP server (`ailc-rs mcp`), LSP 3.17 server (`ailc-rs lsp`), and native `test`/`fmt`/`lint`/`verify`/`explain`/`index`/`context`/`query`/`refactor`/`repl`/`doc` commands. **No Python anywhere in the toolchain** (the Python compiler was deleted in v2 Phase 2; LLVM/CUDA/ROCm and the old WASM backend retired; the current WASM path is `--target wasm32-wasi` through the C11 backend — see [docs/wasi.md](docs/wasi.md) and [GAPS.md](GAPS.md)). `spawn` runs on real threads; `async`/`await` still run synchronously with a `W0602` warning.
 - **Fast checks & `25`-token diagnostics** (agent benchmark v2, see table below): `5 ms` median check latency, `25`-token compact JSON errors (`587` for `rustc` on the same seeded type error), and `10/10` idempotent zero-token auto-fixes (`ailc-rs fix`). Checked effect annotations (`@fs`/`@net`/`@proc`/`@env`/`@unsafe`) are enforced transitively, including through function values: fn types carry effect rows (`@fs fn(T) -> R`), so an effectful handle cannot flow into a pure slot or be called without declaring the effect (see [GAPS.md](GAPS.md)). Contracts `@pre`/`@post` and property tests `@prop` are built in.
 - **Memory-safe native output**: Strict ISO C11 (`0` warnings under `gcc -std=c11 -Wall -Wextra -Werror`) with RAII ownership, NLL borrow checking, `Send`/`Sync` concurrency checks, and `0` leaks / `0` UB under ASan/LSan/UBSan.
+- **WASI target with capability-checked effects**: `ailc-rs build --target wasm32-wasi` compiles the same emitted C11 freestanding (`clang --target=wasm32 -nostdlib`, no wasi-sdk/libc) against a runtime implemented directly over `wasi_snapshot_preview1`. Effects map to host authority deny-by-default: `@env` → args/environ, `@fs` → host-granted preopen only (relative paths; no preopen = graceful failure), `@proc` → `proc_exit` only, `@net` → compile-time `E0603`. See [docs/wasi.md](docs/wasi.md). The stdlib (`std::json` incl. object/array builders, `std::encoding`, `std::rand`, `std::fs` `try_*` Results, …) is classified per-target in [stdlib/README.md](stdlib/README.md).
 
 ---
 
 ## Try it in your browser
 
-**[AIL Playground](https://parsaesc.github.io/ail-lang/)** — the real ailc frontend (lexer, parser, typeck, borrow, effects) compiled to WebAssembly. No install; checks run locally in your tab. Single file, checks only. Source in [`playground/`](playground/).
+**[AIL Playground](https://parsaesc.github.io/ail-lang/)** — the real ailc frontend (lexer, parser, typeck, borrow, effects) compiled to WebAssembly. No install; checks run locally in your tab. Single file; edited code is checked, not executed. The target selector also runs the real `wasm32-wasi` E0603 capability check, and the WASI panel executes prebuilt example modules (compiled offline) through an in-repo preview1 host shim, including `@fs` over a host-granted in-memory preopen. Source in [`playground/`](playground/).
 
 ## 5-Minute Quickstart
 
@@ -105,6 +106,8 @@ Python, and C11.
 - [docs/SPEC_1_0.md](docs/SPEC_1_0.md) — Frozen AIL 1.0 language specification
 - [docs/PROJECTS.md](docs/PROJECTS.md) — Project scaffolding, `ail.toml`, and reproducible `ail.lock`
 - [docs/MCP_SETUP.md](docs/MCP_SETUP.md) — Built-in `ailc-rs mcp` stdio server guide
+- [docs/wasi.md](docs/wasi.md) — `wasm32-wasi` target: capability/effects mapping (deny-by-default E0603), `@fs` preopen, supported subset, playground
+- [stdlib/README.md](stdlib/README.md) — Standard library modules and their wasm32-wasi support status
 - [docs/INTEROP.md](docs/INTEROP.md) — C ABI interop (`extern "C"`) and Python `ctypes` guide
 - [SECURITY.md](SECURITY.md) — Security policy, threat model, and sandboxing guidance
 - [GAPS.md](GAPS.md) — Honest ledger of verified capabilities vs. known limitations

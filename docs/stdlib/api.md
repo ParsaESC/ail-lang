@@ -594,6 +594,19 @@ Buffered reader/writer metadata, I/O status codes, and structured logging.
 AIL Standard Library — std::json (v4.5.0)
 Bounded, allocation-safe RFC 8259 JSON validator, escaper, and top-level object accessors.
 Enforces MAX_JSON_DEPTH = 64 to prevent stack overflow on hostile inputs.
+Builders (object_builder_*/array_builder_*) construct JSON by
+construction: keys and string values are always escaped, raw
+fragments are validated before splicing, and non-finite f64 values
+are rejected (return false, nothing appended) instead of emitting
+invalid `inf`/`nan`. f64 values are formatted with the language's
+default f64 formatting (6 significant digits, `%.6g`-style), so a
+builder roundtrip is not bit-exact for arbitrary f64; use
+add_raw/push_raw with your own formatting when that matters.
+Builders are pure: no effects, supported on wasm32-wasi.
+
+### `struct JsonObjectBuilder { buf: String, count: i64, finished: bool }`
+
+### `struct JsonArrayBuilder { buf: String, count: i64, finished: bool }`
 
 ### `fn is_valid(s: str) -> bool`
 
@@ -608,6 +621,61 @@ Enforces MAX_JSON_DEPTH = 64 to prevent stack overflow on hostile inputs.
 ### `fn get_f64(json: str, key: str) -> f64`
 
 ### `fn get_bool(json: str, key: str) -> bool`
+
+### `fn count_objects(json: str) -> i64`
+
+### `fn quote(s: str) -> String`
+
+A JSON string literal for `s`: escaped and wrapped in quotes.
+
+### `fn object_builder_new() -> JsonObjectBuilder`
+
+### `fn object_builder_len(b: &JsonObjectBuilder) -> i64`
+
+### `fn object_builder_key(b: &mut JsonObjectBuilder, key: str) -> bool`
+
+### `fn object_builder_add_str(b: &mut JsonObjectBuilder, key: str, value: str) -> void`
+
+### `fn object_builder_add_i64(b: &mut JsonObjectBuilder, key: str, value: i64) -> void`
+
+### `fn object_builder_add_bool(b: &mut JsonObjectBuilder, key: str, value: bool) -> void`
+
+### `fn object_builder_add_null(b: &mut JsonObjectBuilder, key: str) -> void`
+
+### `fn object_builder_add_f64(b: &mut JsonObjectBuilder, key: str, value: f64) -> bool`
+
+False (nothing appended) for inf/nan or after finish().
+
+### `fn object_builder_add_raw(b: &mut JsonObjectBuilder, key: str, raw: str) -> bool`
+
+Splice an already-encoded JSON fragment (e.g. a finished builder).
+False (nothing appended) unless `raw` is valid JSON.
+
+### `fn object_builder_finish(b: &mut JsonObjectBuilder) -> String`
+
+### `fn array_builder_new() -> JsonArrayBuilder`
+
+### `fn array_builder_len(b: &JsonArrayBuilder) -> i64`
+
+### `fn array_builder_sep(b: &mut JsonArrayBuilder) -> bool`
+
+### `fn array_builder_push_str(b: &mut JsonArrayBuilder, value: str) -> void`
+
+### `fn array_builder_push_i64(b: &mut JsonArrayBuilder, value: i64) -> void`
+
+### `fn array_builder_push_bool(b: &mut JsonArrayBuilder, value: bool) -> void`
+
+### `fn array_builder_push_null(b: &mut JsonArrayBuilder) -> void`
+
+### `fn array_builder_push_f64(b: &mut JsonArrayBuilder, value: f64) -> bool`
+
+False (nothing appended) for inf/nan or after finish().
+
+### `fn array_builder_push_raw(b: &mut JsonArrayBuilder, raw: str) -> bool`
+
+Splice an already-encoded JSON fragment. False unless valid JSON.
+
+### `fn array_builder_finish(b: &mut JsonArrayBuilder) -> String`
 
 ## Module `math`
 
@@ -835,6 +903,10 @@ Serialization descriptors, JSON/binary framing, and schema version checks.
 ### `struct SerdeError { code: i64, line: i64, col: i64 }`
 
 ### `fn json_quote(s: str) -> str`
+
+Escaped, double-quoted JSON string literal for `s` (was an identity
+stub before 2027-01-01; prefer std::json `quote` -> String for new
+code, this str form follows f-string lifetime rules).
 
 ### `fn serde_header_new(fmt: i64, ver: i64, bytes: i64) -> SerdeHeader`
 

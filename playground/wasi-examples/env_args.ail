@@ -1,0 +1,12 @@
+// Prebuilt WASI example: @env maps to args/environ preview1 imports.
+// Compiled offline with: ailc-rs build --target wasm32-wasi env_args.ail
+// The host decides argv and the environment; the guest only reads them.
+
+@env fn main() -> i64 {
+    println(f"argc={argc()}");
+    println(f"arg1={argv(1)}");
+    let demo = env_get("AIL_DEMO");
+    println(f"AIL_DEMO={demo.as_str()}");
+    println(f"has_demo={env_has(\"AIL_DEMO\")}");
+    return 0;
+}

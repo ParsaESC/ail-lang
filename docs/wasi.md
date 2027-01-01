@@ -114,8 +114,30 @@ plus E0603 deny tests for net/proc_run/spawn/extern/tensor/libm/arena, `emit-c -
 validation, unknown-target rejection, and native-build regression.
 
 Unverified: wasmtime execution locally (not installed in the dev VM;
-CI job prepared, run-wasmtime.sh skips cleanly), browser execution,
-size/perf vs native. Symlink-escape defence is lexical + no
+CI job prepared, run-wasmtime.sh skips cleanly), size/perf vs native.
+Browser execution is covered for the prebuilt playground examples
+through the in-repo shim (below), not for arbitrary modules under a
+general browser WASI host. Symlink-escape defence is lexical + no
 final-component symlink-follow + host capability sandbox; a host
 that resolves intermediate symlinks outside the preopen would still
 be bound by its own sandbox, not by AIL.
+
+## Playground
+
+The [playground](../playground/) exposes this layer honestly:
+
+- Its target selector runs the exact E0603 validation above
+  (`ailc_codegen::check_wasi_supported_diags`, compiled to wasm as
+  `ail_check_wasi`) on edited code and renders the capability table
+  with declared effects highlighted. Edited code is checked, **not
+  executed** — there is no C compiler in the browser.
+- Three prebuilt example modules (`playground/wasi-examples/`,
+  sources shipped, compiled offline with `--target wasm32-wasi`:
+  pure compute + `std::json` builder, `@env` args/env, `@fs`
+  sandbox) do execute in the page, through `playground/wasi-shim.mjs`,
+  a minimal preview1 host implementing exactly this runtime's
+  imports. The @fs example gets an in-memory preopen seeded by the
+  page, or none — the same module then fails gracefully.
+  `tests-rs/check_playground_wasi.sh` drives the shipped checker,
+  shim and modules headlessly; the shim's fs output matches Node's
+  WASI host on the same module.

@@ -3,6 +3,24 @@
 All notable releases of AIL are documented here. Entries below v2 are
 historical record from the Python-compiler era and are kept verbatim.
 
+## [Unreleased] — integration branch (local, not a release)
+
+- `wasm32-wasi` target: `ailc-rs build --target wasm32-wasi` compiles
+  the emitted C11 freestanding against `runtime/wasi/` over
+  `wasi_snapshot_preview1` (no wasi-sdk/libc). Deny-by-default E0603
+  capability mapping: `@env` → args/environ, `@fs` → host-granted
+  preopen only, `@proc` → `proc_exit` only, `@net`/`spawn`/`extern`
+  denied. See docs/wasi.md. Not yet a release/CI-supported backend.
+- Playground: target selector runs the real E0603 capability check
+  in-browser with an effects→capability panel; prebuilt WASI example
+  modules execute through an in-repo preview1 host shim. Edited code
+  is checked, not executed.
+- Stdlib: `std::json` object/array builders (`object_builder_*` /
+  `array_builder_*`), `quote`, `count_objects`; builders escape by
+  construction, validate raw fragments, and reject inf/nan.
+  `std::serde` `json_quote` was an identity stub and now really
+  escapes and quotes (behaviour fix; signature unchanged).
+
 ## [2.0.1] — 2026-12-31 — Docs Honesty Fix
 - Corrected stale v1 figures above the v2 benchmark table in README,
   README.fa, and ROADMAP: diagnostic cost is 25 proxy tokens and check

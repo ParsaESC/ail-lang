@@ -9,13 +9,16 @@
 
 ## Retired in v2 (not ported)
 
-- LLVM, CUDA, ROCm, and WASM backends (emit-only or scalar-subset; see
-  `archive/retired-examples/` and GAPS.md). A future WASM path should go
-  through the C11 backend with a wasm32 cc target.
+- LLVM, CUDA, ROCm, and the old WASM backend (emit-only or
+  scalar-subset; see `archive/retired-examples/` and GAPS.md). The
+  WASM path that replaced it goes through the C11 backend exactly as
+  planned here: `--target wasm32-wasi` compiles the emitted C11
+  freestanding against `runtime/wasi/` (docs/wasi.md), with
+  deny-by-default E0603 capability mapping.
 - Python plugin API (`CompilerPass`/`CodegenBackend`/`DeriveMacro`),
   bindgen, `package`/`service`/`setup` verbs, AgentLockManager.
 
-## Phase 3 — Language strength for agents (next, see PLAN_V2.md)
+## Phase 3 — Language strength for agents (completed in v2.0.0, see PLAN_V2.md)
 
 - Iterators, generic collections, escaping closures, `dyn Trait`,
   effect/capability annotations, LSP completion + incremental sync,

@@ -1,4 +1,4 @@
-# AIL Standard Library Classification (v4.0.0)
+# AIL Standard Library Classification
 
 ## Runtime-Backed Modules (`stdlib/*.ail`) — Executable on Linux / macOS / Windows
 These modules wrap real C11 runtime primitives in `runtime/src/ail_runtime.c` and `runtime/src/ail_ai.c`:
@@ -17,7 +17,10 @@ These modules wrap real C11 runtime primitives in `runtime/src/ail_runtime.c` an
 - `tensor.ail` — 2D/3D tensor ops, matmul, transpose, FMA
 - `autodiff.ail` — `AilTape` reverse-mode AD helpers (scalar forward-mode AD uses `@diff`)
 - `nn.ail` — neural-network layer helpers
-- `serde.ail` — string quoting / serialization helpers
+- `json.ail` — bounded JSON validator/accessors plus object/array builders (`object_builder_*`/`array_builder_*`, `quote`, `count_objects`)
+- `env.ail` — args/environment (`@env`; `cwd` is native-only)
+- `time.ail` — clocks and sleep
+- `serde.ail` — serialization descriptors and `json_quote` (prefer `std::json` `quote` for new code)
 - `test.ail` — assertion helpers
 - `bench.ail` — microbenchmark timing helpers
 - `interop.ail` — C / Python interop helpers
@@ -31,12 +34,14 @@ Verified by importing each module into a wasm32-wasi program
 (2027-01-01). Unsupported modules are rejected at compile time with
 E0603, including when imported but unused.
 
-- **Supported**: `core`, `io`, `collections`, `encoding`, `json`,
-  `rand`, `serde`, `test`, `bench`, `time`, `async` (timing/meta
-  helpers only; no threads).
-- **Denied (E0603)**: `fs` (@fs, no preopens yet), `net` (@net, no
-  preview1 sockets), `process` (`proc_run`/`proc_exec`; `proc_exit`
-  builtin itself is supported), `env` (module wraps `env_cwd`;
-  `env_args`/`env_get`/`env_has` builtins are supported), `math`
-  (sigmoid uses `exp`, no libm), `alloc` (arena), `sync`
-  (mutex/channel), `tensor`, `autodiff`, `nn`, `interop`.
+- **Supported**: `core`, `io`, `collections`, `encoding`, `json`
+  (including the builders — pure AIL), `rand`, `serde`, `test`,
+  `bench`, `time`, `async` (timing/meta helpers only; no threads),
+  and `fs` (@fs over the host-granted preopen: relative paths only,
+  no preopen = graceful empty/false + `fs_last_error`).
+- **Denied (E0603)**: `net` (@net, no preview1 sockets), `process`
+  (`proc_run`/`proc_exec`; `proc_exit` builtin itself is supported),
+  `env` (module wraps `env_cwd`; `env_args`/`env_get`/`env_has`
+  builtins are supported), `math` (sigmoid uses `exp`, no libm),
+  `alloc` (arena), `sync` (mutex/channel), `tensor`, `autodiff`,
+  `nn`, `interop`.
