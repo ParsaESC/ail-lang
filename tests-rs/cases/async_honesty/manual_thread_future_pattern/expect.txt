@@ -1,0 +1,7 @@
+# Manual thread-backed future pattern (spawn + channel) already overlaps;
+# option A in docs/async-decision-packet.md would only sugar this.
+source=async-decision-packet-2027-01-01
+mode=run
+expect=ok
+stdout_contains=30
+stdout_contains=manual_future_ok
