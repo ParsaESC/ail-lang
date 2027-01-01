@@ -4853,7 +4853,10 @@ impl<'a> Codegen<'a> {
                     self.cur_task_group = Some(tg);
                 }
                 let tg = self.cur_task_group.clone().unwrap();
-                let env_var = self.fresh_tmp("senv");
+                // Not "senv": fresh_tmp would mint __ail_senv_N, shadowing
+                // the spawn env typedef __ail_senv_<sid> in C once a fn
+                // has >=3 spawns (typedef hidden by the variable).
+                let env_var = self.fresh_tmp("spawn_env");
                 out.push_str(&format!(
                     "{}{}* {} = ({}*)malloc(sizeof({}));\n",
                     pad, cl.env_struct, env_var, cl.env_struct, cl.env_struct

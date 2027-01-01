@@ -1,0 +1,19 @@
+// Spike for docs/async-decision-packet.md (option A substrate):
+// a manual thread-backed future with only shipped primitives.
+// Eager start = spawn, await = channel recv. No new semantics:
+// this freezes that the pattern option A would sugar already works.
+fn main() -> i64 {
+    let ch = channel_i64_new(8);
+    spawn { time_sleep_ms(50); channel_i64_send(ch, 1); }
+    spawn { time_sleep_ms(50); channel_i64_send(ch, 4); }
+    spawn { time_sleep_ms(50); channel_i64_send(ch, 9); }
+    spawn { time_sleep_ms(50); channel_i64_send(ch, 16); }
+    let mut s: i64 = 0;
+    s = s + channel_i64_recv(ch);
+    s = s + channel_i64_recv(ch);
+    s = s + channel_i64_recv(ch);
+    s = s + channel_i64_recv(ch);
+    println(s);
+    println("manual_future_ok");
+    return 0;
+}
