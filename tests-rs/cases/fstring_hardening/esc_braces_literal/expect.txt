@@ -1,0 +1,4 @@
+source=fstring-hardening
+mode=run
+expect=ok
+stdout_exact={x}\n{}\na{x}b

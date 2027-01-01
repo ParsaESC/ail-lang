@@ -139,8 +139,13 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, String> {
                         b'\\' => buf.push('\\'),
                         b'0' => buf.push('\0'),
                         b'\'' => buf.push('\''),
-                        b'{' => buf.push('{'),
-                        b'}' => buf.push('}'),
+                        // Escaped braces stay distinguishable from
+                        // interpolation braces in the template buffer:
+                        // encode them as the `{{`/`}}` literal-brace
+                        // spelling every downstream scanner already
+                        // treats as literal text.
+                        b'{' => buf.push_str("{{"),
+                        b'}' => buf.push_str("}}"),
                         other => {
                             return Err(format!(
                                 "E0001: Unknown escape sequence '\\{}' in string literal at {}:{}",

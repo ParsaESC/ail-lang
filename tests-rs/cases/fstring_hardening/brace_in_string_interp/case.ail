@@ -1,0 +1,8 @@
+fn main() {
+    let close: char = '}';
+    let open: char = '{';
+    println(f"{\"}\"}");
+    println(f"{\"{x}\"}");
+    println(f"{close}");
+    println(f"{open}");
+}

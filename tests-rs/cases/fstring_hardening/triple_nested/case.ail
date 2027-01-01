@@ -1,0 +1,1 @@
+fn main() { let x = 7; println(f"{f\"{f\\\"deep {x}\\\"}\"}"); }

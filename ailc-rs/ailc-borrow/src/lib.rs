@@ -248,20 +248,20 @@ fn extract_fstring_idents(raw: &str) -> Vec<String> {
             let start = i + 1;
             let mut depth = 1usize;
             let mut j = start;
-            let mut in_str = false;
+            let mut in_quote: Option<u8> = None;
             while j < n && depth > 0 {
                 let b = bytes[j];
-                if in_str {
+                if let Some(q) = in_quote {
                     if b == b'\\' && j + 1 < n {
                         j += 2;
                         continue;
                     }
-                    if b == b'"' {
-                        in_str = false;
+                    if b == q {
+                        in_quote = None;
                     }
                 } else {
-                    if b == b'"' {
-                        in_str = true;
+                    if b == b'"' || b == b'\'' {
+                        in_quote = Some(b);
                     } else if b == b'{' {
                         depth += 1;
                     } else if b == b'}' {
@@ -284,6 +284,11 @@ fn extract_fstring_idents(raw: &str) -> Vec<String> {
                         }
                         if t.kind == "IDENT" && !prev_was_dot {
                             idents.push(t.value.clone());
+                        }
+                        // Nested f-string: its interpolations are uses
+                        // too (move/borrow checks must see them).
+                        if t.kind == "FSTRING" {
+                            idents.extend(extract_fstring_idents(&t.value));
                         }
                         prev_was_dot = false;
                     }

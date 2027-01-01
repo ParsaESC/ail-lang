@@ -1,0 +1,4 @@
+source=fstring-hardening
+mode=run
+expect=ok
+stdout_exact=deep 7

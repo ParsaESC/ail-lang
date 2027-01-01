@@ -570,6 +570,30 @@ const char* ail_fmt_f64(double v) {
 }
 const char* ail_fmt_bool(bool v) { return v ? "true" : "false"; }
 
+const char* ail_fmt_char(int64_t v) {
+    char* slot = ail_fmt_next_slot();
+    uint32_t cp = (uint32_t)v;
+    if (v < 0 || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) cp = 0xFFFDu;
+    int n = 0;
+    if (cp < 0x80u) {
+        slot[n++] = (char)cp;
+    } else if (cp < 0x800u) {
+        slot[n++] = (char)(0xC0u | (cp >> 6));
+        slot[n++] = (char)(0x80u | (cp & 0x3Fu));
+    } else if (cp < 0x10000u) {
+        slot[n++] = (char)(0xE0u | (cp >> 12));
+        slot[n++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+        slot[n++] = (char)(0x80u | (cp & 0x3Fu));
+    } else {
+        slot[n++] = (char)(0xF0u | (cp >> 18));
+        slot[n++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+        slot[n++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+        slot[n++] = (char)(0x80u | (cp & 0x3Fu));
+    }
+    slot[n] = '\0';
+    return slot;
+}
+
 /* Contract failure: same JSON shape as native, on stderr, exit 1. */
 static void wasi_write_json_str(const char* s) {
     wasi_write_all(WASI_FD_STDERR, "\"", 1);

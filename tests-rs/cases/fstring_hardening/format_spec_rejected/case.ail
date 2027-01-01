@@ -1,0 +1,1 @@
+fn main() { let x = 3.14159; println(f"{x:.2f}"); }

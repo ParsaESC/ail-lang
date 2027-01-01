@@ -1,0 +1,5 @@
+fn main() {
+    let x = 7;
+    println(f"outer {f\"inner {x}\"} end");
+    println(f"{f\"a {x} b {x + 1}\"}");
+}

@@ -197,49 +197,12 @@ fn collect_reads(expr: &Expr, reads: &mut HashSet<String>) {
         }
         Expr::Closure { body, .. } => collect_stmt_reads(body, reads),
         Expr::FString(raw) => {
-            // Interpolated identifiers are reads; the AST keeps f-strings
-            // raw, so scan `{...}` segments (skipping `{{`/`}}` escapes
-            // and field names after `.`).
-            let bytes = raw.as_bytes();
-            let mut i = 0usize;
-            while i < bytes.len() {
-                if bytes[i] == b'{' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] != b'{' {
-                    i += 1;
-                    continue;
-                }
-                let mut depth = 1usize;
-                let mut j = i + 1;
-                let mut prev = 0u8;
-                while j < bytes.len() && depth > 0 {
-                    let c = bytes[j];
-                    if c == b'{' {
-                        depth += 1;
-                    } else if c == b'}' {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    } else if (c.is_ascii_alphabetic() || c == b'_') && prev != b'.' {
-                        let start = j;
-                        while j < bytes.len()
-                            && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
-                        {
-                            j += 1;
-                        }
-                        reads.insert(raw[start..j].to_string());
-                        prev = bytes[j - 1];
-                        continue;
-                    }
-                    if !c.is_ascii_whitespace() {
-                        prev = c;
-                    }
-                    j += 1;
-                }
-                i = j + 1;
+            // Interpolated identifiers are reads; re-parse each
+            // interpolation (nested f-strings recurse) instead of
+            // scanning raw text, which counted string-literal
+            // contents and the nested `f` prefix as reads.
+            for e in ailc_parser::fstring_interpolation_exprs(raw) {
+                collect_reads(&e, reads);
             }
         }
         Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Str(_)

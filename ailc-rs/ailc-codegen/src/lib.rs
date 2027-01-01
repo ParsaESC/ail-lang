@@ -5839,17 +5839,38 @@ impl<'a> Codegen<'a> {
                 i += 1;
                 let mut depth = 1usize;
                 let mut expr_src = String::new();
+                // Quote-aware, mirroring validate_fstring: braces
+                // inside string/char literals (including a nested
+                // f-string's literal text) do not nest.
+                let mut in_quote: Option<char> = None;
                 while i < chars.len() && depth > 0 {
-                    if chars[i] == '{' {
+                    let c = chars[i];
+                    if let Some(q) = in_quote {
+                        expr_src.push(c);
+                        if c == '\\' && i + 1 < chars.len() {
+                            expr_src.push(chars[i + 1]);
+                            i += 2;
+                            continue;
+                        }
+                        if c == q {
+                            in_quote = None;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if c == '"' || c == '\'' {
+                        in_quote = Some(c);
+                        expr_src.push(c);
+                    } else if c == '{' {
                         depth += 1;
-                        expr_src.push(chars[i]);
-                    } else if chars[i] == '}' {
+                        expr_src.push(c);
+                    } else if c == '}' {
                         depth -= 1;
                         if depth > 0 {
-                            expr_src.push(chars[i]);
+                            expr_src.push(c);
                         }
                     } else {
-                        expr_src.push(chars[i]);
+                        expr_src.push(c);
                     }
                     i += 1;
                 }
@@ -5867,7 +5888,26 @@ impl<'a> Codegen<'a> {
                         "&String" | "&mut String" => format!("ail_string_as_str({})", ec),
                         "f64" | "f32" => format!("ail_fmt_f64((double)({}))", ec),
                         "bool" => format!("ail_fmt_bool({})", ec),
-                        _ => format!("ail_fmt_i64((int64_t)({}))", ec),
+                        "char" => format!("ail_fmt_char((int64_t)({}))", ec),
+                        // Integer widths and untyped/any values format
+                        // as i64; anything else (struct, enum, Vec,
+                        // Map, Tensor, tuple) has no f-string form and
+                        // must fail here with an AIL diagnostic instead
+                        // of emitting C that does not compile.
+                        "&str" => ec,
+                        "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64"
+                        | "usize" | "any" | "" => {
+                            format!("ail_fmt_i64((int64_t)({}))", ec)
+                        }
+                        other if other.starts_with('*') => {
+                            format!("ail_fmt_i64((int64_t)({}))", ec)
+                        }
+                        other => {
+                            return Err(format!(
+                                "E0201: cannot interpolate value of type {} in f-string; interpolate a field or convert it to str/i64/f64/bool/char first",
+                                other
+                            ));
+                        }
                     };
                     parts.push(fmt_expr);
                 }
