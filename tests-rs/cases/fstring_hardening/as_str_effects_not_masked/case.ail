@@ -1,0 +1,5 @@
+fn main() {
+    let p = "x.txt";
+    let s = f"{fs_read_to_string(p)}";
+    println(s.as_str());
+}

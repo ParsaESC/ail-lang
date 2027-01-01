@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Frame-level regression tests: LSP UTF-16/workspace-symbol/signature-help/
-formatting/warnings, MCP ail_test/ail_fmt/ail_lint, diagnostics JSON v1.
+formatting (incl. CRLF range formatting)/codeLens/warnings, VS Code
+extension command registration, MCP ail_test/ail_fmt/ail_lint,
+diagnostics JSON v1.
 
 Usage: python3 tests-rs/check_lsp_mcp_diag.py   (builds ailc-rs first)
 Exit 0 = all pass. Prints one line per check plus a summary count.
