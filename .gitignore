@@ -34,3 +34,9 @@ Thumbs.db
 # Python benchmark subjects (py_compile bytecode)
 __pycache__/
 tools/wasm-spike/out/
+
+# Secrets — never commit
+.env
+.env.*
+*.pem
+*.key

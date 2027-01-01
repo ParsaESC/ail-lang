@@ -3,7 +3,7 @@
 All notable releases of AIL are documented here. Entries below v2 are
 historical record from the Python-compiler era and are kept verbatim.
 
-## [Unreleased] — integration branch (local, not a release)
+## [Unreleased] — integration branch (backup/progress branch, not a release)
 
 - Diagnostics: unknown method on a builtin receiver (`s.bogus()` on
   `str`/`String`/`VecI64`/`MapI64`/`Tensor`/`i64`/…) is now E0202
