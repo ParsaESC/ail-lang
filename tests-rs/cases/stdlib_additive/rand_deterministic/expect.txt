@@ -1,0 +1,5 @@
+# Additive stdlib slice: deterministic seeded rand (SplitMix64)
+source=stdlib-additive
+mode=run
+expect=ok
+stdout_contains=rand_ok

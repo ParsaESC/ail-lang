@@ -1,0 +1,5 @@
+# Additive stdlib slice: hex/base64 encode/decode + strict validity
+source=stdlib-additive
+mode=run
+expect=ok
+stdout_contains=encoding_ok

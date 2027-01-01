@@ -1,0 +1,67 @@
+fn main() -> i64 {
+    // Hex encode: lowercase, two digits per byte, empty stays empty.
+    let h = hex_encode("hello");
+    assert(str_eq(h.as_str(), "68656c6c6f"), "hex hello");
+    let h_empty = hex_encode("");
+    assert_eq(h_empty.len(), 0);
+    let h_utf8 = hex_encode("é");
+    assert(str_eq(h_utf8.as_str(), "c3a9"), "hex utf8 bytes");
+
+    // Hex decode: upper/lowercase accepted, roundtrip exact.
+    let d = hex_decode("68656C6c6f");
+    assert(str_eq(d.as_str(), "hello"), "hex decode mixed case");
+    let d_empty = hex_decode("");
+    assert_eq(d_empty.len(), 0);
+    // NUL byte: length is exact even though as_str() would truncate.
+    let d_nul = hex_decode("610062");
+    assert_eq(d_nul.len(), 3);
+    let d_nul2 = hex_decode("610062");
+    assert(d_nul == d_nul2, "nul decode equality by length+bytes");
+
+    // Hex validity: strict, no whitespace, no 0x, even length only.
+    assert(hex_is_valid(""), "hex empty valid");
+    assert(hex_is_valid("00ffAB"), "hex valid");
+    assert(!hex_is_valid("0"), "hex odd length invalid");
+    assert(!hex_is_valid("zz"), "hex bad digit invalid");
+    assert(!hex_is_valid("0x12"), "hex prefix invalid");
+    assert(!hex_is_valid("12 34"), "hex space invalid");
+    let d_bad = hex_decode("zz");
+    assert_eq(d_bad.len(), 0);
+
+    // Base64 encode: RFC 4648 alphabet with padding, no line breaks.
+    let b = base64_encode("hello");
+    assert(str_eq(b.as_str(), "aGVsbG8="), "b64 hello");
+    let b1 = base64_encode("f");
+    assert(str_eq(b1.as_str(), "Zg=="), "b64 f");
+    let b2 = base64_encode("fo");
+    assert(str_eq(b2.as_str(), "Zm8="), "b64 fo");
+    let b3 = base64_encode("foo");
+    assert(str_eq(b3.as_str(), "Zm9v"), "b64 foo");
+    let b_empty = base64_encode("");
+    assert_eq(b_empty.len(), 0);
+
+    // Base64 decode roundtrips, including padding forms.
+    let bd = base64_decode("aGVsbG8=");
+    assert(str_eq(bd.as_str(), "hello"), "b64 decode hello");
+    let bd1 = base64_decode("Zg==");
+    assert(str_eq(bd1.as_str(), "f"), "b64 decode f");
+    let bd2 = base64_decode("Zm8=");
+    assert(str_eq(bd2.as_str(), "fo"), "b64 decode fo");
+    let bd_empty = base64_decode("");
+    assert_eq(bd_empty.len(), 0);
+
+    // Base64 validity: strict length/padding/alphabet, no whitespace.
+    assert(base64_is_valid(""), "b64 empty valid");
+    assert(base64_is_valid("Zm9v"), "b64 valid");
+    assert(base64_is_valid("Zg=="), "b64 pad2 valid");
+    assert(!base64_is_valid("Zg"), "b64 unpadded invalid");
+    assert(!base64_is_valid("Z==="), "b64 pad3 invalid");
+    assert(!base64_is_valid("Zm=v"), "b64 inner pad invalid");
+    assert(!base64_is_valid("Zm9v\n"), "b64 newline invalid");
+    assert(!base64_is_valid("Zm9!"), "b64 bad char invalid");
+    let bd_bad = base64_decode("Zm9!");
+    assert_eq(bd_bad.len(), 0);
+
+    println("encoding_ok");
+    return 0;
+}

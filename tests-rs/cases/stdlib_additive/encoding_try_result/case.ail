@@ -1,0 +1,29 @@
+use std::encoding;
+
+fn main() -> i64 {
+    // std::encoding Result wrappers: invalid input is Err, never a
+    // silently-empty Ok; empty input is Ok with empty value.
+    let ok = try_decode_hex("68656c6c6f");
+    assert(ok.is_ok, "hex result ok");
+    assert(str_eq(ok.value.as_str(), "hello"), "hex result value");
+    let bad = try_decode_hex("xyz");
+    assert(!bad.is_ok, "hex result err");
+    assert_eq(bad.value.len(), 0);
+    let empty = try_decode_hex("");
+    assert(empty.is_ok, "hex empty ok");
+    assert_eq(empty.value.len(), 0);
+
+    let okb = try_decode_base64("aGVsbG8=");
+    assert(okb.is_ok, "b64 result ok");
+    assert(str_eq(okb.value.as_str(), "hello"), "b64 result value");
+    let badb = try_decode_base64("aGVsbG8");
+    assert(!badb.is_ok, "b64 unpadded err");
+
+    let enc = encode_hex("hello");
+    assert(str_eq(enc.as_str(), "68656c6c6f"), "encode_hex wrapper");
+    let encb = encode_base64("hello");
+    assert(str_eq(encb.as_str(), "aGVsbG8="), "encode_base64 wrapper");
+
+    println("encoding_try_ok");
+    return 0;
+}

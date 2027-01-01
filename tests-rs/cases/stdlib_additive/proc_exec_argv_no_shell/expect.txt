@@ -1,0 +1,7 @@
+# Additive stdlib slice: proc_exec argv execution without a shell
+source=stdlib-additive
+mode=run
+expect=ok
+stdout_contains=hello;touch pwned $(touch pwned2) a b *
+stdout_contains=exec_argv_ok
+stdout_contains=proc_exec_ok

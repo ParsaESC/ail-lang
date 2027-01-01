@@ -1,0 +1,28 @@
+use std::process;
+
+@proc @fs fn main() -> i64 {
+    // Shell metacharacters must reach echo as literal argv entries:
+    // no shell ever interprets them, so no files are created.
+    let args = ["hello;touch pwned", "$(touch pwned2)", "a b", "*"];
+    assert_eq(proc_exec("echo", &args), 0);
+    assert_eq(args.len(), 4);
+    assert(!fs_exists("pwned"), "semicolon arg must not run touch");
+    assert(!fs_exists("pwned2"), "command substitution must not run");
+
+    let none = vec_str_new();
+    assert_eq(proc_exec("true", &none), 0);
+    assert_eq(proc_exec("false", &none), 1);
+    assert_eq(proc_exec("ail_no_such_program_xyz", &none), -1);
+    assert_eq(proc_exec("", &none), -1);
+
+    // std::process wrappers: exec(program, args) and exec_argv(argv)
+    // where argv[0] is the program.
+    assert_eq(exec("true", &none), 0);
+    let argv = ["echo", "exec_argv_ok"];
+    assert_eq(exec_argv(&argv), 0);
+    let empty_argv = vec_str_new();
+    assert_eq(exec_argv(&empty_argv), -1);
+
+    println("proc_exec_ok");
+    return 0;
+}

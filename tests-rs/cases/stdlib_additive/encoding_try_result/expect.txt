@@ -1,0 +1,5 @@
+# Additive stdlib slice: std::encoding decode Result wrappers
+source=stdlib-additive
+mode=run
+expect=ok
+stdout_contains=encoding_try_ok
