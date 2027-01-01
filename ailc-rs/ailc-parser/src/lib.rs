@@ -2484,16 +2484,14 @@ pub fn builtin_names() -> Vec<String> {
 
 struct SymbolChecker<'a> {
     symbols: &'a HashMap<String, Arity>,
-    has_uses: bool,
     scopes: Vec<HashSet<String>>,
     diags: Vec<Diag>,
 }
 
 impl<'a> SymbolChecker<'a> {
-    fn new(symbols: &'a HashMap<String, Arity>, has_uses: bool, globals: HashSet<String>) -> Self {
+    fn new(symbols: &'a HashMap<String, Arity>, globals: HashSet<String>) -> Self {
         Self {
             symbols,
-            has_uses,
             scopes: vec![globals],
             diags: Vec::new(),
         }
@@ -2611,7 +2609,7 @@ impl<'a> SymbolChecker<'a> {
                                         fix: format!("pass {} args", exp),
                                     });
                                 }
-                            } else if !self.has_uses {
+                            } else {
                                 self.diags.push(Diag {
                                     code: "E0202",
                                     line: *line,
@@ -2654,7 +2652,7 @@ impl<'a> SymbolChecker<'a> {
                             fix: format!("pass {} args", exp),
                         });
                     }
-                } else if !self.has_uses {
+                } else {
                     self.diags.push(Diag {
                         code: "E0202",
                         line: *line,
@@ -5599,7 +5597,11 @@ pub fn check_symbols_and_arity(prog: &ProgramSummary) -> Vec<Diag> {
         globals.insert(c.name.clone());
     }
 
-    let mut checker = SymbolChecker::new(&symbols, !prog.uses.is_empty(), globals);
+        // Undefined-fn E0202 is reported even when the program has `use`
+    // imports: HIR merging resolves imports into `prog`, so an unknown
+    // callee is genuinely unknown (previously suppressed, which let
+    // typoed calls pass `check` and fail only in the C compiler).
+    let mut checker = SymbolChecker::new(&symbols, globals);
     for f in &prog.functions {
         checker.push_scope();
         for p in &f.params {

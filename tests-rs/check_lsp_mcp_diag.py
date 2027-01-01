@@ -344,6 +344,19 @@ def test_mcp_and_diag(tmp):
     ok("cli_diag_json_warning_ok", p.returncode == 0 and payload.get("ok") is True,
        f"exit={p.returncode} out={p.stdout[:200]}")
 
+    # Regression: undefined fn must be E0202 even with `use` imports
+    # (was suppressed; typoed calls passed check and failed in C).
+    undef = os.path.join(tmp, "undef.ail")
+    with open(undef, "w") as f:
+        f.write("use std::io;\nfn main() -> i64 { println(nonexistent_fn_xyz(1)); return 0; }\n")
+    p = subprocess.run([BIN, "check", "--diag-json", undef],
+                       capture_output=True, text=True, cwd=ROOT, timeout=60)
+    try:
+        payload = json.loads(p.stdout)
+    except Exception:
+        payload = {}
+    check_diag_v1("cli_undefined_fn_with_use", payload, expect_code="E0202")
+
     # Schema document shipped and parseable, version pinned.
     schema_path = os.path.join(ROOT, "docs", "diagnostics-v1.schema.json")
     try:
