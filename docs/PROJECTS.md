@@ -131,3 +131,27 @@ Validates `ail.toml`, packs the package files (`ail.toml`, `.ail` sources,
 `<name>-<version>/` prefix, and prints JSON with the tarball path, file
 list, and SHA-256 — exactly the values a registry index entry needs.
 Without `--dry-run` it errors: no upload server exists yet.
+
+## Dependency Tree & Audit (`ailc-rs pkg`)
+
+```sh
+ailc-rs pkg tree [--json] [project-dir]   # resolved graph, (*) = already shown
+ailc-rs pkg audit [--json] [project-dir]  # fails-closed lockfile audit
+```
+
+`pkg tree` prints the resolved transitive graph (text, or nested JSON
+with `name`/`version`/`constraint`/`source`/`children`). Exactly one
+version per package name is locked: if two requirers resolve the same
+name to different versions or sources (a diamond conflict), `lock`,
+`tree`, and `audit` fail with compact `E0502` naming both requirers and
+their constraints instead of silently keeping one side. An explicit
+`version` constraint is checked against the resolved package for every
+source kind (path, git, registry); an omitted version is not a
+constraint.
+
+`pkg audit` never writes `ail.lock`. It exits `1` with `E0503` findings
+when the lockfile is missing or unparseable, when the locked graph has
+drifted from what resolves now (including a tampered dependency file),
+or when a registry/git lock entry lacks its `sha256:`/`tree:` pin;
+`E0502` findings report conflicts inside the lockfile itself. A clean
+audit prints `{"ok":true,"findings":[]}` with `--json`.

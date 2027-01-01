@@ -149,7 +149,16 @@ pub fn solve(
         if candidates.is_empty() {
             let why: Vec<String> = constraints.iter()
                 .map(|(c, by)| format!("{} (required by {})", c.raw, by)).collect();
-            return Err(format!("no version of '{}' satisfies: {}", pkg, why.join(", ")));
+            let mut avail: Vec<String> = index.get(&pkg)
+                .map(|es| es.iter().map(|e| e.version.to_string()).collect())
+                .unwrap_or_default();
+            avail.sort();
+            avail.dedup();
+            let avail = if avail.is_empty() { "none in index".to_string() } else { avail.join(", ") };
+            return Err(format!(
+                "version conflict for '{}': no version satisfies {}; available: {}",
+                pkg, why.join(", "), avail
+            ));
         }
         let mut last_err = String::new();
         for cand in candidates {
@@ -301,6 +310,8 @@ mod tests {
         let roots = vec![("a".to_string(), "^1.0.0".to_string())];
         let err = solve(&idx, &roots).unwrap_err();
         assert!(err.contains('c'), "conflict should name package: {}", err);
+        assert!(err.contains("a@1.0.0"), "conflict should name requirer: {}", err);
+        assert!(err.contains("available: 1.0.0"), "conflict should list versions: {}", err);
     }
 
     #[test]
