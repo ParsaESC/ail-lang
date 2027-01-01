@@ -1054,13 +1054,17 @@ This document separates what is **implemented & verified by execution**, **emitt
   free functions had no codegen arms (uncompilable C) and now lower.
   Cases: `tests-rs/cases/fstring_hardening/` (14),
   `stdlib_additive/collections_depth`.
-  **`as_str` semantics, defined precisely (review A0)**: `.as_str()`
-  is not a diagnostic on any receiver. On `String` it is the usual
-  borrow (`ail_string_as_str`); on `str` — string literals and
-  f-string results — it is identity, returning the receiver
-  unchanged (case `as_str_on_str`: `f"{x}".as_str()` prints the
-  interpolated text, never `0`). The former silent-0 was codegen's
-  unknown-method fallback. **Resolved (slice/ail-unknown-builtin-method)**:
+  **`as_str` semantics, defined precisely (review A0, G0 closed)**:
+  `.as_str()` is valid only on `String` and `str`. On `String` it
+  is the usual borrow (`ail_string_as_str`); on `str` — string
+  literals and f-string results — it is identity, returning the
+  receiver unchanged (case `as_str_on_str`: `f"{x}".as_str()`
+  prints the interpolated text, never `0`). On every other
+  receiver it is a diagnostic, E0202 "unknown method as_str on
+  …" — never identity and never silent-0 — pinned by cases
+  `builtin_method_diag/as_str_on_int`, `as_str_on_bool`,
+  `as_str_on_vec_i64`, and `as_str_on_map_i64`. The former
+  silent-0 was codegen's unknown-method fallback. **Resolved (slice/ail-unknown-builtin-method)**:
   unknown methods on builtin receivers (`str`, `String`, `VecI64`,
   `VecF64`, `VecStr`, `MapI64`, `Tensor`, `Option`/`Result`, and
   scalars/handles with no builtin methods such as `i64`/`bool`) are
@@ -1069,7 +1073,7 @@ This document separates what is **implemented & verified by execution**, **emitt
   and `dyn` dispatch) are E0203 "….… expects N args, got M";
   codegen re-checks both at lowering, and its former silent-`0`
   fallbacks are errors, so arguments are never silently dropped.
-  Cases: `tests-rs/cases/builtin_method_diag/` (17). Adjacent
+  Cases: `tests-rs/cases/builtin_method_diag/` (21). Adjacent
   silent-0s fixed in the same slice: `VecI64`/`VecF64.contains`
   emitted an undeclared C function (runtime helpers added, native
   + WASI headers), `.free()` on `String`/`VecI64`/`VecF64`/

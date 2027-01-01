@@ -1,0 +1,1 @@
+fn main() { let mut m: MapI64 = map_i64_new(); println(m.as_str()); }
