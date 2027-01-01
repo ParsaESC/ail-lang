@@ -102,6 +102,7 @@ def test_lsp(tmp):
     ok("lsp_cap_workspace_symbol", bool(caps.get("workspaceSymbolProvider")), str(caps))
     ok("lsp_cap_signature_help", bool(caps.get("signatureHelpProvider")), str(caps))
     ok("lsp_cap_formatting", bool(caps.get("documentFormattingProvider")), str(caps))
+    ok("lsp_cap_range_formatting", bool(caps.get("documentRangeFormattingProvider")), str(caps))
     ok("lsp_cap_inlay_hint", bool(caps.get("inlayHintProvider")), str(caps))
     lsp.notify("initialized", {})
 
@@ -204,6 +205,177 @@ def test_lsp(tmp):
     ok("lsp_formatting",
        bool(edits) and "    println(1);" in edits[0].get("newText", ""),
        json.dumps(edits))
+
+    # Range formatting: only the requested lines change; the range is
+    # expanded to whole lines; whole-file range == full formatting;
+    # already-formatted / reversed ranges are [] (no-op, like full
+    # formatting); out-of-bounds positions clamp instead of erroring.
+    rid = [50]
+
+    def apply_edits(src, edits):
+        def offset(line, char16):
+            lines = src.split("\n")
+            base = sum(len(l) + 1 for l in lines[:line])
+            col, units = 0, 0
+            for ch in lines[line]:
+                if units >= char16:
+                    break
+                units += 2 if ord(ch) > 0xFFFF else 1
+                col += 1
+            return base + col
+        out = src
+        for e in sorted(edits, key=lambda e: (e["range"]["start"]["line"],
+                                              e["range"]["start"]["character"]),
+                        reverse=True):
+            s = offset(e["range"]["start"]["line"], e["range"]["start"]["character"])
+            t = offset(e["range"]["end"]["line"], e["range"]["end"]["character"])
+            out = out[:s] + e["newText"] + out[t:]
+        return out
+
+    range_src = ("fn main() {\n"      # 0
+                 "println(1);\n"       # 1
+                 "println(2);\n"       # 2
+                 "}\n")                # 3
+    uri_r = root_uri + "/range_fmt.ail"
+    lsp.notify("textDocument/didOpen",
+               {"textDocument": {"uri": uri_r, "languageId": "ail", "version": 1,
+                                 "text": range_src}})
+    lsp.next_diag(uri_r)
+
+    def range_fmt(uri, sl, sc, el, ec):
+        rid[0] += 1
+        r = lsp.request(rid[0], "textDocument/rangeFormatting", {
+            "textDocument": {"uri": uri},
+            "range": {"start": {"line": sl, "character": sc},
+                      "end": {"line": el, "character": ec}},
+            "options": {"tabSize": 4, "insertSpaces": True}})
+        return r
+
+    r = range_fmt(uri_r, 1, 0, 1, 11)
+    got = apply_edits(range_src, r.get("result") or [])
+    ok("lsp_range_fmt_only_selected_line",
+       got == "fn main() {\n    println(1);\nprintln(2);\n}\n",
+       f"{got!r} edits={json.dumps(r.get('result'))} err={r.get('error')}")
+    # Mid-line start/end expand to whole lines.
+    r = range_fmt(uri_r, 1, 3, 2, 4)
+    got = apply_edits(range_src, r.get("result") or [])
+    ok("lsp_range_fmt_midline_expands",
+       got == "fn main() {\n    println(1);\n    println(2);\n}\n", repr(got))
+    # End at column 0 excludes that line.
+    r = range_fmt(uri_r, 1, 0, 2, 0)
+    got = apply_edits(range_src, r.get("result") or [])
+    ok("lsp_range_fmt_end_col0_excludes",
+       got == "fn main() {\n    println(1);\nprintln(2);\n}\n", repr(got))
+    # Empty range formats the line it sits on.
+    r = range_fmt(uri_r, 2, 5, 2, 5)
+    got = apply_edits(range_src, r.get("result") or [])
+    ok("lsp_range_fmt_empty_range_line",
+       got == "fn main() {\nprintln(1);\n    println(2);\n}\n", repr(got))
+    # Whole-file range applied == full formatting applied.
+    rid[0] += 1
+    full = lsp.request(rid[0], "textDocument/formatting",
+                       {"textDocument": {"uri": uri_r},
+                        "options": {"tabSize": 4, "insertSpaces": True}})
+    r = range_fmt(uri_r, 0, 0, 3, 1)
+    ok("lsp_range_fmt_whole_file_equals_full",
+       apply_edits(range_src, r.get("result") or [])
+       == apply_edits(range_src, full.get("result") or [])
+       == "fn main() {\n    println(1);\n    println(2);\n}\n",
+       json.dumps(r.get("result")))
+    # Out-of-bounds end clamps to the document (still whole-file result).
+    r = range_fmt(uri_r, 0, 0, 999, 999)
+    ok("lsp_range_fmt_oob_clamps",
+       apply_edits(range_src, r.get("result") or [])
+       == "fn main() {\n    println(1);\n    println(2);\n}\n",
+       json.dumps(r.get("result")))
+    # Reversed range is a no-op [], not an error.
+    r = range_fmt(uri_r, 2, 0, 1, 0)
+    ok("lsp_range_fmt_reversed_noop",
+       r.get("result") == [] and "error" not in r, json.dumps(r))
+
+    # Already-formatted range -> [] (consistent with full formatting).
+    clean_src = "fn main() {\n    println(1);\n}\n"
+    uri_c = root_uri + "/range_clean.ail"
+    lsp.notify("textDocument/didOpen",
+               {"textDocument": {"uri": uri_c, "languageId": "ail", "version": 1,
+                                 "text": clean_src}})
+    lsp.next_diag(uri_c)
+    r = range_fmt(uri_c, 1, 0, 1, 15)
+    ok("lsp_range_fmt_already_formatted_empty", r.get("result") == [],
+       json.dumps(r.get("result")))
+
+    # Braces inside strings/comments do not affect depth and interiors
+    # are preserved verbatim; a range starting inside a block comment
+    # matches the full formatter's lines for that region.
+    tricky_src = ("fn main() {\n"                       # 0
+                  'let s = "}{{{ سلام😀";\n'             # 1
+                  "// }}} comment\n"                     # 2
+                  "/* block {\n"                         # 3
+                  "still comment } */\n"                 # 4
+                  "println(s);\n"                        # 5
+                  "}\n")                                 # 6
+    uri_t = root_uri + "/range_tricky.ail"
+    lsp.notify("textDocument/didOpen",
+               {"textDocument": {"uri": uri_t, "languageId": "ail", "version": 1,
+                                 "text": tricky_src}})
+    lsp.next_diag(uri_t)
+    r = range_fmt(uri_t, 1, 0, 5, 11)
+    got = apply_edits(tricky_src, r.get("result") or [])
+    ok("lsp_range_fmt_string_comment_braces",
+       got == ("fn main() {\n"
+               '    let s = "}{{{ سلام😀";\n'
+               "    // }}} comment\n"
+               "    /* block {\n"
+               "    still comment } */\n"
+               "    println(s);\n"
+               "}\n"), repr(got))
+    # Range wholly inside the string on line 1: interior untouched.
+    s_line = tricky_src.split("\n")[1]
+    r = range_fmt(uri_t, 1, u16(s_line[:s_line.index("سلام")]),
+                  1, u16(s_line[:s_line.index("سلام")]) + 2)
+    got = apply_edits(tricky_src, r.get("result") or [])
+    ok("lsp_range_fmt_inside_string_no_corrupt",
+       'let s = "}{{{ سلام😀";' in got and got.count("سلام") == 1, repr(got))
+
+    # Persian/emoji on the final line without trailing newline: the
+    # edit end character is the UTF-16 length, and the canonical
+    # trailing newline is added when the range reaches EOF.
+    uni_src2 = 'fn main() {\nlet s = "سلام😀";\nprintln(s);\n}'
+    uri_u = root_uri + "/range_uni.ail"
+    lsp.notify("textDocument/didOpen",
+               {"textDocument": {"uri": uri_u, "languageId": "ail", "version": 1,
+                                 "text": uni_src2}})
+    lsp.next_diag(uri_u)
+    r = range_fmt(uri_u, 1, 0, 3, 1)
+    got = apply_edits(uni_src2, r.get("result") or [])
+    ok("lsp_range_fmt_persian_emoji_eof",
+       got == 'fn main() {\n    let s = "سلام😀";\n    println(s);\n}\n',
+       repr(got))
+    emoji_eof = 'fn main() { let s = "😀"; }'
+    uri_e = root_uri + "/range_emoji_eof.ail"
+    lsp.notify("textDocument/didOpen",
+               {"textDocument": {"uri": uri_e, "languageId": "ail", "version": 1,
+                                 "text": emoji_eof}})
+    lsp.next_diag(uri_e)
+    r = range_fmt(uri_e, 0, 0, 0, u16(emoji_eof))
+    edits_e = r.get("result") or []
+    ok("lsp_range_fmt_emoji_eof_utf16_end",
+       bool(edits_e)
+       and edits_e[0]["range"]["end"]["character"] == u16(emoji_eof)
+       and apply_edits(emoji_eof, edits_e) == emoji_eof + "\n",
+       json.dumps(edits_e))
+
+    # Blank-line runs inside the range collapse to one, like full fmt.
+    blank_src = "fn main() {\n\n\n\nprintln(1);\n}\n"
+    uri_b = root_uri + "/range_blank.ail"
+    lsp.notify("textDocument/didOpen",
+               {"textDocument": {"uri": uri_b, "languageId": "ail", "version": 1,
+                                 "text": blank_src}})
+    lsp.next_diag(uri_b)
+    r = range_fmt(uri_b, 1, 0, 4, 11)
+    got = apply_edits(blank_src, r.get("result") or [])
+    ok("lsp_range_fmt_blank_collapse",
+       got == "fn main() {\n\n    println(1);\n}\n", repr(got))
 
     # Scope-aware references: shadowing, other functions, param vs local.
     refs_src = (
