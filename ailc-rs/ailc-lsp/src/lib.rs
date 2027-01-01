@@ -950,21 +950,794 @@ fn handle_completion(text: &str, line0: usize, utf16_col0: usize) -> String {
     format!("[{}]", items.join(","))
 }
 
-/// All identifier occurrences of the word at position (token-based, so
-/// strings/comments are excluded by the lexer).
-fn handle_references(uri: &str, text: &str, line0: usize, char0: usize) -> String {
+// ── Scope-aware occurrence resolution ───────────────────────────────────
+//
+// Token-based lexical scoping (the parser AST carries no spans for
+// expressions, so bindings are recovered from the token stream, like
+// `ailc_tools::rename_symbol`'s shadow intervals but generalized to
+// every binding kind). Each binding has a declaration token and a
+// visibility interval [start, end) in token-index space:
+//   - top-level fn/struct/enum/trait/const: whole file
+//   - parameters (fn + closure): after the parameter list, to the end
+//     of the body (block or expression)
+//   - `let`: after the terminating `;` (so the RHS still reads an
+//     outer binding of the same name), to the end of the enclosing
+//     brace block — a later `let` of the same name shadows from its
+//     own `;` onward, an inner block's `let` only inside that block
+//   - `for` variables: the loop body block
+//   - match-pattern bindings: from the pattern (guards included) to
+//     the end of the arm
+// An occurrence resolves to the visible binding with the latest
+// visibility start (innermost/latest shadow wins). Occurrences that
+// are not variable references at all — fields/methods after `.`,
+// path segments after `::`, struct-literal field names, attributes,
+// `use` paths, type positions with no matching top-level declaration
+// — form their own categories and never resolve to a local binding.
+// Unresolved names (builtins, imports) group only with other
+// unresolved occurrences, so a local shadowing `println` is not
+// conflated with builtin calls elsewhere.
+// Known limits: generic parameter names, method/field identity across
+// different types (grouped lexically within their category), and
+// exotic forms (struct-literal loop iterables, match-expression loop
+// iterables) may resolve approximately.
+
+#[derive(Clone)]
+struct Binding {
+    name: String,
+    decl: usize,
+    start: usize,
+    end: usize,
+    top: bool,
+    ty: Option<String>,
+}
+
+struct ScopeInfo {
+    bindings: Vec<Binding>,
+    decl_of: HashMap<usize, usize>,
+    non_ref: HashMap<usize, &'static str>,
+}
+
+fn tok_kind(toks: &[ailc_lexer::Token], i: usize) -> &str {
+    toks.get(i).map(|t| t.kind.as_str()).unwrap_or("")
+}
+
+/// Matching-bracket maps for (), {}, [] (open index -> close index).
+fn bracket_matches(toks: &[ailc_lexer::Token]) -> HashMap<usize, usize> {
+    let mut map = HashMap::new();
+    let mut stack: Vec<usize> = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        match t.kind.as_str() {
+            "LPAREN" | "LBRACE" | "LBRACKET" => stack.push(i),
+            "RPAREN" | "RBRACE" | "RBRACKET" => {
+                if let Some(open) = stack.pop() {
+                    map.insert(open, i);
+                }
+            }
+            _ => {}
+        }
+    }
+    map
+}
+
+/// Reconstruct a type annotation from its tokens (`Vec<i64>`, `&str`).
+fn type_text(toks: &[ailc_lexer::Token], range: std::ops::Range<usize>) -> Option<String> {
+    if range.is_empty() || range.end > toks.len() {
+        return None;
+    }
+    let mut out = String::new();
+    for i in range {
+        let v = &toks[i].value;
+        if !out.is_empty()
+            && (out.ends_with(',')
+                || (out.chars().last().map(|c| is_ident_char(c)).unwrap_or(false)
+                    && v.chars().next().map(|c| is_ident_char(c)).unwrap_or(false)))
+        {
+            out.push(' ');
+        }
+        out.push_str(v);
+    }
+    if out.is_empty() || out.len() > 40 {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn collect_scopes(toks: &[ailc_lexer::Token]) -> ScopeInfo {
+    let n = toks.len();
+    let matches = bracket_matches(toks);
+    // Brace depth and innermost enclosing `{` before each token.
+    let mut brace_depth = vec![0usize; n];
+    let mut paren_depth = vec![0usize; n];
+    let mut enclosing_open: Vec<Option<usize>> = vec![None; n];
+    {
+        let mut bstack: Vec<usize> = Vec::new();
+        let mut pdepth = 0usize;
+        for i in 0..n {
+            brace_depth[i] = bstack.len();
+            paren_depth[i] = pdepth;
+            enclosing_open[i] = bstack.last().copied();
+            match tok_kind(toks, i) {
+                "LBRACE" => bstack.push(i),
+                "RBRACE" => {
+                    bstack.pop();
+                }
+                "LPAREN" | "LBRACKET" => pdepth += 1,
+                "RPAREN" | "RBRACKET" => pdepth = pdepth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    let block_end = |i: usize| -> usize {
+        enclosing_open[i]
+            .and_then(|open| matches.get(&open).copied())
+            .unwrap_or(n)
+    };
+    // Container blocks: struct/enum/trait/impl bodies (open -> kind).
+    let mut container_open: HashMap<usize, &'static str> = HashMap::new();
+    for i in 0..n {
+        let kind = match tok_kind(toks, i) {
+            "STRUCT" => "struct",
+            "ENUM" => "enum",
+            "TRAIT" => "trait",
+            "IMPL" => "impl",
+            _ => continue,
+        };
+        // First `{` before a `;` or another declaration keyword.
+        for k in i + 1..n {
+            match tok_kind(toks, k) {
+                "LBRACE" => {
+                    container_open.insert(k, kind);
+                    break;
+                }
+                "SEMI" | "FN" | "STRUCT" | "ENUM" | "TRAIT" | "CONST" => break,
+                _ => {}
+            }
+        }
+    }
+    let container_of = |i: usize| -> Option<&'static str> {
+        enclosing_open[i].and_then(|open| container_open.get(&open).copied())
+    };
+
+    let mut info = ScopeInfo {
+        bindings: Vec::new(),
+        decl_of: HashMap::new(),
+        non_ref: HashMap::new(),
+    };
+    let add_binding = |info: &mut ScopeInfo,
+                           name: &str,
+                           decl: usize,
+                           start: usize,
+                           end: usize,
+                           top: bool,
+                           ty: Option<String>| {
+        let id = info.bindings.len();
+        info.bindings.push(Binding {
+            name: name.to_string(),
+            decl,
+            start,
+            end,
+            top,
+            ty,
+        });
+        info.decl_of.insert(decl, id);
+    };
+    // Mark generic parameter lists `<...>` right after a declaration
+    // name (or `impl`) as non-references.
+    let mark_generics = |info: &mut ScopeInfo, after: usize| {
+        if tok_kind(toks, after) != "LT" {
+            return;
+        }
+        let mut depth = 0usize;
+        for k in after..n {
+            match tok_kind(toks, k) {
+                "LT" | "SHL" => depth += 1,
+                "GT" => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                "SHR" => {
+                    depth = depth.saturating_sub(2);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                "IDENT" => {
+                    info.non_ref.insert(k, "generic");
+                }
+                "LBRACE" | "SEMI" | "LPAREN" => break,
+                _ => {}
+            }
+        }
+    };
+    // End of an expression starting at `from`: first top-level
+    // `,`/`;`/closing bracket (used for closure/match-arm bodies).
+    let expr_end = |from: usize| -> usize {
+        let mut depth = 0usize;
+        let mut k = from;
+        while k < n {
+            match tok_kind(toks, k) {
+                "LPAREN" | "LBRACE" | "LBRACKET" => depth += 1,
+                "RPAREN" | "RBRACE" | "RBRACKET" => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                "COMMA" | "SEMI" if depth == 0 => break,
+                _ => {}
+            }
+            k += 1;
+        }
+        k
+    };
+
+    for i in 0..n {
+        match tok_kind(toks, i) {
+            "USE" => {
+                let mut k = i + 1;
+                while k < n && tok_kind(toks, k) != "SEMI" {
+                    if tok_kind(toks, k) == "IDENT" {
+                        info.non_ref.insert(k, "use");
+                    }
+                    k += 1;
+                }
+            }
+            "FN" => {
+                // `fn(...)` type has no name; declarations do.
+                if tok_kind(toks, i + 1) != "IDENT" {
+                    continue;
+                }
+                let name_idx = i + 1;
+                mark_generics(&mut info, name_idx + 1);
+                let in_container = container_of(i).is_some()
+                    && enclosing_open[i]
+                        .map(|open| container_open.contains_key(&open))
+                        .unwrap_or(false);
+                if in_container {
+                    info.non_ref.insert(name_idx, "method");
+                } else {
+                    let top = brace_depth[i] == 0;
+                    let (start, end) = if top { (0, n) } else { (i, block_end(i)) };
+                    add_binding(&mut info, &toks[name_idx].value.clone(), name_idx, start, end, top, None);
+                }
+                // Parameter list: first `(` before the body/`;`.
+                let mut lp = None;
+                for k in name_idx + 1..n {
+                    match tok_kind(toks, k) {
+                        "LPAREN" => {
+                            lp = Some(k);
+                            break;
+                        }
+                        "LBRACE" | "SEMI" => break,
+                        _ => {}
+                    }
+                }
+                if let Some(lp) = lp {
+                    if let Some(&rp) = matches.get(&lp) {
+                        // Body end: `{...}` close, else `;`.
+                        let mut body_end = n;
+                        for k in rp + 1..n {
+                            match tok_kind(toks, k) {
+                                "LBRACE" => {
+                                    body_end = matches.get(&k).copied().unwrap_or(n);
+                                    break;
+                                }
+                                "SEMI" => {
+                                    body_end = k;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        // Split params on top-level commas.
+                        let mut seg_start = lp + 1;
+                        let mut segments: Vec<(usize, usize)> = Vec::new();
+                        let mut depth = 0usize;
+                        for k in lp + 1..rp {
+                            match tok_kind(toks, k) {
+                                "LPAREN" | "LBRACKET" | "LBRACE" | "LT" => depth += 1,
+                                "RPAREN" | "RBRACKET" | "RBRACE" | "GT" => {
+                                    depth = depth.saturating_sub(1)
+                                }
+                                "COMMA" if depth == 0 => {
+                                    segments.push((seg_start, k));
+                                    seg_start = k + 1;
+                                }
+                                _ => {}
+                            }
+                        }
+                        segments.push((seg_start, rp));
+                        for (s, e) in segments {
+                            let mut j = s;
+                            while j < e && matches!(tok_kind(toks, j), "MUT" | "AMP") {
+                                j += 1;
+                            }
+                            if j >= e || tok_kind(toks, j) != "IDENT" {
+                                continue;
+                            }
+                            if toks[j].value == "self" {
+                                info.non_ref.insert(j, "param");
+                                continue;
+                            }
+                            let ty = if tok_kind(toks, j + 1) == "COLON" {
+                                type_text(toks, j + 2..e)
+                            } else if j + 1 == e {
+                                None
+                            } else {
+                                continue;
+                            };
+                            let nm = toks[j].value.clone();
+                            add_binding(&mut info, &nm, j, rp + 1, body_end, false, ty);
+                        }
+                    }
+                }
+            }
+            "STRUCT" | "ENUM" | "TRAIT" | "CONST" => {
+                if tok_kind(toks, i + 1) != "IDENT" {
+                    continue;
+                }
+                let name_idx = i + 1;
+                mark_generics(&mut info, name_idx + 1);
+                if container_of(i).is_some() {
+                    info.non_ref.insert(name_idx, "method");
+                    continue;
+                }
+                let top = brace_depth[i] == 0;
+                let (start, end) = if top { (0, n) } else { (i, block_end(i)) };
+                let ty = if tok_kind(toks, i) == "CONST" && tok_kind(toks, name_idx + 1) == "COLON" {
+                    let mut e = name_idx + 2;
+                    while e < n && tok_kind(toks, e) != "EQ" && tok_kind(toks, e) != "SEMI" {
+                        e += 1;
+                    }
+                    type_text(toks, name_idx + 2..e)
+                } else {
+                    None
+                };
+                let nm = toks[name_idx].value.clone();
+                add_binding(&mut info, &nm, name_idx, start, end, top, ty);
+            }
+            "IMPL" => {
+                mark_generics(&mut info, i + 1);
+            }
+            "LET" => {
+                let mut j = i + 1;
+                if tok_kind(toks, j) == "MUT" {
+                    j += 1;
+                }
+                // Declaration names: single ident or `(a, b)` pattern.
+                let mut decls: Vec<usize> = Vec::new();
+                let mut after_name = j;
+                if tok_kind(toks, j) == "IDENT" {
+                    decls.push(j);
+                    after_name = j + 1;
+                } else if tok_kind(toks, j) == "LPAREN" {
+                    if let Some(&rp) = matches.get(&j) {
+                        for k in j + 1..rp {
+                            if tok_kind(toks, k) == "IDENT"
+                                && tok_kind(toks, k - 1) != "DOT"
+                            {
+                                decls.push(k);
+                            }
+                        }
+                        after_name = rp + 1;
+                    }
+                }
+                if decls.is_empty() {
+                    continue;
+                }
+                let ty = if decls.len() == 1 && tok_kind(toks, after_name) == "COLON" {
+                    let mut e = after_name + 1;
+                    let mut depth = 0usize;
+                    while e < n {
+                        match tok_kind(toks, e) {
+                            "LPAREN" | "LBRACKET" | "LT" => depth += 1,
+                            "RPAREN" | "RBRACKET" | "GT" => depth = depth.saturating_sub(1),
+                            "EQ" | "SEMI" if depth == 0 => break,
+                            _ => {}
+                        }
+                        e += 1;
+                    }
+                    type_text(toks, after_name + 1..e)
+                } else {
+                    None
+                };
+                // Visible only after the terminating `;` so the RHS
+                // reads any outer binding of the same name.
+                let mut start = n;
+                let mut depth = 0usize;
+                let mut k = after_name;
+                while k < n {
+                    match tok_kind(toks, k) {
+                        "LPAREN" | "LBRACE" | "LBRACKET" => depth += 1,
+                        "RPAREN" | "RBRACKET" => depth = depth.saturating_sub(1),
+                        "RBRACE" => {
+                            if depth == 0 {
+                                start = k;
+                                break;
+                            }
+                            depth -= 1;
+                        }
+                        "SEMI" if depth == 0 => {
+                            start = k + 1;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                let end = block_end(i);
+                for d in decls {
+                    let nm = toks[d].value.clone();
+                    add_binding(&mut info, &nm, d, start, end, false, ty.clone());
+                }
+            }
+            "FOR" => {
+                // `for x in ... { }` / `for (k, v) in ... { }`
+                let mut in_idx = None;
+                let mut depth = 0usize;
+                for k in i + 1..n {
+                    match tok_kind(toks, k) {
+                        "LPAREN" | "LBRACKET" => depth += 1,
+                        "RPAREN" | "RBRACKET" => depth = depth.saturating_sub(1),
+                        "IN" if depth == 0 => {
+                            in_idx = Some(k);
+                            break;
+                        }
+                        "LBRACE" | "SEMI" if depth == 0 => break,
+                        _ => {}
+                    }
+                }
+                if let Some(in_idx) = in_idx {
+                    let mut body: Option<usize> = None;
+                    let mut depth = 0usize;
+                    for k in in_idx + 1..n {
+                        match tok_kind(toks, k) {
+                            "LPAREN" | "LBRACKET" => depth += 1,
+                            "RPAREN" | "RBRACKET" => depth = depth.saturating_sub(1),
+                            "LBRACE" if depth == 0 => {
+                                body = Some(k);
+                                break;
+                            }
+                            "SEMI" if depth == 0 => break,
+                            _ => {}
+                        }
+                    }
+                    let (start, end) = match body {
+                        Some(open) => (open, matches.get(&open).copied().unwrap_or(n)),
+                        None => (in_idx + 1, block_end(i)),
+                    };
+                    for k in i + 1..in_idx {
+                        if tok_kind(toks, k) == "IDENT" {
+                            let nm = toks[k].value.clone();
+                            add_binding(&mut info, &nm, k, start, end, false, None);
+                        }
+                    }
+                }
+            }
+            "PIPE" => {
+                // Closure `|x: i64, y| body` in expression position.
+                let prev_ok = i == 0
+                    || matches!(
+                        tok_kind(toks, i - 1),
+                        "EQ" | "LPAREN" | "COMMA" | "RETURN" | "FATARROW" | "LBRACKET"
+                            | "COLON" | "ARROW"
+                    );
+                if !prev_ok {
+                    continue;
+                }
+                // Validate `| ident (: type)? (, ...)* |`.
+                let mut params: Vec<(usize, Option<String>)> = Vec::new();
+                let mut k = i + 1;
+                let mut valid = true;
+                let mut close = None;
+                while k < n && k <= i + 64 {
+                    if tok_kind(toks, k) == "PIPE" {
+                        close = Some(k);
+                        break;
+                    }
+                    if tok_kind(toks, k) != "IDENT" {
+                        valid = false;
+                        break;
+                    }
+                    let decl = k;
+                    k += 1;
+                    let mut ty = None;
+                    if tok_kind(toks, k) == "COLON" {
+                        let s = k + 1;
+                        let mut depth = 0usize;
+                        while k < n {
+                            match tok_kind(toks, k + 1) {
+                                "COMMA" | "PIPE" if depth == 0 => break,
+                                "LT" | "LPAREN" | "LBRACKET" => depth += 1,
+                                "GT" | "RPAREN" | "RBRACKET" => {
+                                    depth = depth.saturating_sub(1)
+                                }
+                                _ => {}
+                            }
+                            k += 1;
+                        }
+                        ty = type_text(toks, s..k + 1);
+                        k += 1;
+                    }
+                    params.push((decl, ty));
+                    if tok_kind(toks, k) == "COMMA" {
+                        k += 1;
+                    } else if tok_kind(toks, k) != "PIPE" {
+                        valid = false;
+                        break;
+                    }
+                }
+                if !valid {
+                    continue;
+                }
+                if let Some(close) = close {
+                    let mut body = close + 1;
+                    if tok_kind(toks, body) == "ARROW" {
+                        // Skip return type up to body brace/expression:
+                        // type tokens are idents and type punctuation.
+                        body += 1;
+                        while body < n
+                            && matches!(
+                                tok_kind(toks, body),
+                                "IDENT" | "LT" | "GT" | "COMMA" | "AMP" | "COLONCOLON"
+                                    | "LBRACKET" | "RBRACKET" | "LPAREN" | "RPAREN" | "ARROW"
+                            )
+                            && tok_kind(toks, body) != "LBRACE"
+                        {
+                            // Stop before a following block brace handled
+                            // below; a parenthesized type is consumed whole.
+                            if tok_kind(toks, body) == "LPAREN" {
+                                body = matches.get(&body).map(|c| c + 1).unwrap_or(body + 1);
+                            } else {
+                                body += 1;
+                            }
+                            if tok_kind(toks, body) == "LBRACE" {
+                                break;
+                            }
+                        }
+                    }
+                    let end = if tok_kind(toks, body) == "LBRACE" {
+                        matches.get(&body).copied().unwrap_or(n)
+                    } else {
+                        expr_end(body)
+                    };
+                    for (decl, ty) in params {
+                        let nm = toks[decl].value.clone();
+                        add_binding(&mut info, &nm, decl, close + 1, end, false, ty);
+                    }
+                }
+            }
+            "FATARROW" => {
+                // Match arm: pattern is between the previous top-level
+                // `{`/`,`/`=>` boundary and this `=>`.
+                let mut pat_start = i;
+                let mut depth = 0usize;
+                let mut k = i;
+                while k > 0 {
+                    k -= 1;
+                    match tok_kind(toks, k) {
+                        "RPAREN" | "RBRACKET" => depth += 1,
+                        "LPAREN" | "LBRACKET" => {
+                            if depth == 0 {
+                                break;
+                            }
+                            depth -= 1;
+                        }
+                        "LBRACE" | "COMMA" | "FATARROW" | "SEMI" if depth == 0 => {
+                            pat_start = k + 1;
+                            break;
+                        }
+                        "RBRACE" if depth == 0 => break,
+                        _ => {}
+                    }
+                    if k == 0 {
+                        pat_start = 0;
+                    }
+                }
+                let body = i + 1;
+                let end = if tok_kind(toks, body) == "LBRACE" {
+                    matches.get(&body).copied().unwrap_or(n)
+                } else {
+                    expr_end(body)
+                };
+                for k in pat_start..i {
+                    if tok_kind(toks, k) != "IDENT" {
+                        continue;
+                    }
+                    let name = &toks[k].value;
+                    let lower = name
+                        .chars()
+                        .next()
+                        .map(|c| c.is_ascii_lowercase() || c == '_')
+                        .unwrap_or(false);
+                    if !lower
+                        || matches!(tok_kind(toks, k.wrapping_sub(1)), "COLONCOLON" | "DOT")
+                        || matches!(tok_kind(toks, k + 1), "COLONCOLON" | "LPAREN" | "COLON")
+                    {
+                        continue;
+                    }
+                    // Guard expressions (`x if x > 0`) are references,
+                    // not second bindings: only the first occurrence
+                    // of a name in the pattern declares it.
+                    if info.decl_of.contains_key(&k)
+                        || (pat_start..k).any(|p| {
+                            info.decl_of.contains_key(&p) && toks[p].value == *name
+                        })
+                    {
+                        continue;
+                    }
+                    let nm = name.clone();
+                    add_binding(&mut info, &nm, k, pat_start, end, false, None);
+                }
+            }
+            "IDENT" => {
+                // Enum variant declarations inside an enum body.
+                if container_of(i) == Some("enum")
+                    && paren_depth[i] == 0
+                    && i > 0
+                    && matches!(tok_kind(toks, i - 1), "LBRACE" | "COMMA")
+                    && matches!(tok_kind(toks, i + 1), "COMMA" | "RBRACE" | "LPAREN" | "EQ")
+                {
+                    info.non_ref.entry(i).or_insert("variant");
+                }
+            }
+            _ => {}
+        }
+    }
+    info
+}
+
+#[derive(PartialEq, Clone, Copy, Debug)]
+enum Occ {
+    Binding(usize),
+    Category(&'static str),
+    Unresolved,
+}
+
+fn resolve_occurrence(info: &ScopeInfo, toks: &[ailc_lexer::Token], i: usize) -> Occ {
+    if let Some(&id) = info.decl_of.get(&i) {
+        return Occ::Binding(id);
+    }
+    if let Some(&cat) = info.non_ref.get(&i) {
+        return Occ::Category(cat);
+    }
+    let prev = if i > 0 { tok_kind(toks, i - 1) } else { "" };
+    let next = tok_kind(toks, i + 1);
+    if prev == "DOT" {
+        return Occ::Category("field");
+    }
+    if prev == "COLONCOLON" {
+        return Occ::Category("path");
+    }
+    if prev == "AT" {
+        return Occ::Category("attr");
+    }
+    // Struct-literal / pattern field name: `{ x: ... }`, `, x: ...`.
+    if next == "COLON" && matches!(prev, "LBRACE" | "COMMA") {
+        return Occ::Category("field");
+    }
+    let name = &toks[i].value;
+    let capitalized = name
+        .chars()
+        .next()
+        .map(|c| c.is_ascii_uppercase())
+        .unwrap_or(false);
+    // Type position / path head / struct literal name: only a
+    // top-level declaration can be meant, never a local.
+    let type_position = matches!(prev, "COLON" | "ARROW" | "AS") && capitalized
+        || next == "COLONCOLON"
+        || (capitalized && matches!(next, "LBRACE" | "LT"));
+    if type_position {
+        if let Some(id) = info
+            .bindings
+            .iter()
+            .position(|b| b.top && b.name == *name)
+        {
+            return Occ::Binding(id);
+        }
+        return Occ::Category("type");
+    }
+    // Innermost visible binding: latest visibility start wins; ties
+    // go to the smaller interval.
+    let mut best: Option<usize> = None;
+    for (id, b) in info.bindings.iter().enumerate() {
+        if b.name != *name || !(b.start <= i && i < b.end) {
+            continue;
+        }
+        best = Some(match best {
+            None => id,
+            Some(cur) => {
+                let c = &info.bindings[cur];
+                if b.start > c.start || (b.start == c.start && b.end < c.end) {
+                    id
+                } else {
+                    cur
+                }
+            }
+        });
+    }
+    match best {
+        Some(id) => Occ::Binding(id),
+        None => Occ::Unresolved,
+    }
+}
+
+/// Token indices of every occurrence of the same binding (or same
+/// non-reference category / unresolved name) as the token at
+/// `cursor`, in document order.
+fn scoped_occurrences(
+    info: &ScopeInfo,
+    toks: &[ailc_lexer::Token],
+    cursor: usize,
+    include_decl: bool,
+) -> Vec<usize> {
+    let word = &toks[cursor].value;
+    let target = resolve_occurrence(info, toks, cursor);
+    let mut out = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        if t.kind != "IDENT" || t.value != *word {
+            continue;
+        }
+        if resolve_occurrence(info, toks, i) != target {
+            continue;
+        }
+        if !include_decl {
+            if let Occ::Binding(id) = target {
+                if info.bindings[id].decl == i {
+                    continue;
+                }
+            }
+        }
+        out.push(i);
+    }
+    out
+}
+
+/// Find the IDENT token for `word` at an LSP position, if any.
+fn token_at_position(
+    toks: &[ailc_lexer::Token],
+    text: &str,
+    line0: usize,
+    utf16_col0: usize,
+    word: &str,
+) -> Option<usize> {
+    let line = text.lines().nth(line0).unwrap_or("");
+    let byte_col = utf16_to_byte_col(line, utf16_col0);
+    toks.iter().position(|t| {
+        t.kind == "IDENT"
+            && t.value == word
+            && t.span.line.saturating_sub(1) == line0
+            && byte_col >= t.span.col.saturating_sub(1)
+            && byte_col <= t.span.col.saturating_sub(1) + word.len()
+    })
+}
+
+/// textDocument/references: scope-aware. Only occurrences resolving
+/// to the same binding as the one under the cursor are returned
+/// (shadowing, other functions' params/locals, and locals shadowing a
+/// top-level name are not conflated); the declaration itself is
+/// included iff `context.includeDeclaration` is true.
+fn handle_references(uri: &str, text: &str, line0: usize, char0: usize, include_decl: bool) -> String {
     let word = match word_at_position(text, line0, char0) {
-        Some(w) => w,
-        None => return "[]".to_string(),
+        Some(w) if !KEYWORDS.contains(&w.as_str()) => w,
+        _ => return "[]".to_string(),
     };
     let toks = match ailc_lexer::tokenize(text) {
         Ok(t) => t,
         Err(_) => return "[]".to_string(),
     };
-    let locs: Vec<String> = toks
+    let cursor = match token_at_position(&toks, text, line0, char0, &word) {
+        Some(c) => c,
+        None => return "[]".to_string(),
+    };
+    let info = collect_scopes(&toks);
+    let locs: Vec<String> = scoped_occurrences(&info, &toks, cursor, include_decl)
         .iter()
-        .filter(|t| t.kind == "IDENT" && t.value == word)
-        .map(|t| {
+        .map(|&i| {
+            let t = &toks[i];
             format!(
                 "{{\"uri\":\"{}\",\"range\":{}}}",
                 esc_json(uri),
@@ -1017,12 +1790,11 @@ fn handle_rename(uri: &str, text: &str, line0: usize, char0: usize, new_name: &s
 
 // ── Document highlight / folding / prepareRename / selection range ────
 
-/// textDocument/documentHighlight: every occurrence of the identifier
-/// under the cursor in this document. Kind is Write (3) for a
-/// declaration site (after fn/let/mut/struct/enum/trait/const) or an
-/// assignment target (before =/+=/-=/*=/\/=/%=), Read (2) otherwise.
-/// Like references, this is lexical: same-named locals in other scopes
-/// are included (documented limitation, matches handle_references).
+/// textDocument/documentHighlight: occurrences of the same binding
+/// as the identifier under the cursor in this document (scope-aware,
+/// same resolution as references). Kind is Write (3) for a
+/// declaration site or an assignment target (before =/+=/-=/*=/\/=/%=),
+/// Read (2) otherwise.
 fn handle_document_highlight(text: &str, line0: usize, char0: usize) -> String {
     let word = match word_at_position(text, line0, char0) {
         Some(w) if !KEYWORDS.contains(&w.as_str()) => w,
@@ -1032,14 +1804,16 @@ fn handle_document_highlight(text: &str, line0: usize, char0: usize) -> String {
         Ok(t) => t,
         Err(_) => return "[]".to_string(),
     };
+    let cursor = match token_at_position(&toks, text, line0, char0, &word) {
+        Some(c) => c,
+        None => return "[]".to_string(),
+    };
+    let info = collect_scopes(&toks);
     let mut out: Vec<String> = Vec::new();
-    for (i, t) in toks.iter().enumerate() {
-        if t.kind != "IDENT" || t.value != word {
-            continue;
-        }
-        let prev = if i > 0 { toks[i - 1].kind.as_str() } else { "" };
-        let next = toks.get(i + 1).map(|n| n.kind.as_str()).unwrap_or("");
-        let is_write = matches!(prev, "FN" | "LET" | "MUT" | "STRUCT" | "ENUM" | "TRAIT" | "CONST")
+    for i in scoped_occurrences(&info, &toks, cursor, true) {
+        let t = &toks[i];
+        let next = tok_kind(&toks, i + 1);
+        let is_write = info.decl_of.contains_key(&i)
             || matches!(next, "EQ" | "PLUSEQ" | "MINUSEQ" | "STAREQ" | "SLASHEQ" | "PERCENTEQ");
         out.push(format!(
             "{{\"range\":{},\"kind\":{}}}",
@@ -1053,6 +1827,323 @@ fn handle_document_highlight(text: &str, line0: usize, char0: usize) -> String {
         ));
     }
     format!("[{}]", out.join(","))
+}
+
+// ── Inlay hints ─────────────────────────────────────────────────────────
+//
+// textDocument/inlayHint (LSP 3.17): two conservative hint kinds,
+// only where the answer is known without full type inference — a
+// wrong hint is worse than none.
+//   - Type hints (kind 1, `: T` after the binding name) for `let`
+//     bindings without an annotation whose initializer is a literal
+//     (i64/f64/bool/str), a numeric-literal arithmetic expression, a
+//     comparison/logical expression (bool), a call to a uniquely
+//     declared local function with a declared return type, a cast
+//     (`as T`), a struct literal of a declared struct, or a single
+//     identifier whose binding type is annotated or was itself
+//     inferred by these rules earlier in the file.
+//   - Parameter-name hints (kind 2, `name:` before the argument) at
+//     call sites of uniquely declared local functions, skipping
+//     `self`, arguments that are already an identifier of the same
+//     name, shadowed callees, method calls, and builtins/imports
+//     (no local signature to name parameters from).
+// Hints are restricted to the requested range; positions are UTF-16.
+
+fn handle_inlay_hint(
+    text: &str,
+    range_start: (usize, usize),
+    range_end: (usize, usize),
+) -> String {
+    let toks = match ailc_lexer::tokenize(text) {
+        Ok(t) => t,
+        Err(_) => return "[]".to_string(),
+    };
+    let prog = match ailc_parser::parse(&toks) {
+        Ok(p) => p,
+        Err(_) => return "[]".to_string(),
+    };
+    // Unique local function signatures by name; ambiguous names
+    // (e.g. same-named methods on different types) get no hints.
+    let mut sigs: HashMap<String, Option<(Vec<String>, String)>> = HashMap::new();
+    let add_sig = |f: &ailc_parser::FnDecl, sigs: &mut HashMap<String, Option<(Vec<String>, String)>>| {
+        let params: Vec<String> = f
+            .param_types
+            .iter()
+            .map(|(n, _)| n.clone())
+            .filter(|n| n != "self")
+            .collect();
+        let sig = (params, f.return_type.clone());
+        match sigs.get(&f.name) {
+            None => {
+                sigs.insert(f.name.clone(), Some(sig));
+            }
+            Some(Some(existing)) if *existing != sig => {
+                sigs.insert(f.name.clone(), None);
+            }
+            _ => {}
+        }
+    };
+    for f in prog.functions.iter().chain(prog.extern_fns.iter()) {
+        add_sig(f, &mut sigs);
+    }
+    for imp in &prog.impls {
+        for m in &imp.methods {
+            add_sig(m, &mut sigs);
+        }
+    }
+    for t in &prog.traits {
+        for m in &t.methods {
+            add_sig(m, &mut sigs);
+        }
+    }
+    let struct_names: std::collections::HashSet<&str> =
+        prog.structs.iter().map(|s| s.name.as_str()).collect();
+    let info = collect_scopes(&toks);
+    let matches = bracket_matches(&toks);
+    let n = toks.len();
+
+    // (line0, utf16_col, label, kind, padding_right)
+    let mut hints: Vec<(usize, usize, String, u32, bool)> = Vec::new();
+    let pos_of = |tok_idx: usize, byte_extra: usize| -> (usize, usize) {
+        let t = &toks[tok_idx];
+        let line0 = t.span.line.saturating_sub(1);
+        let line = text.lines().nth(line0).unwrap_or("");
+        (
+            line0,
+            byte_to_utf16_col(line, t.span.col.saturating_sub(1) + byte_extra),
+        )
+    };
+
+    // Type hints for unannotated `let` bindings, in document order so
+    // `let b = a;` can reuse a type inferred for `a` above.
+    let mut inferred_ty: HashMap<usize, String> = HashMap::new();
+    for i in 0..n {
+        if tok_kind(&toks, i) != "LET" {
+            continue;
+        }
+        let mut j = i + 1;
+        if tok_kind(&toks, j) == "MUT" {
+            j += 1;
+        }
+        if tok_kind(&toks, j) != "IDENT" || tok_kind(&toks, j + 1) != "EQ" {
+            continue; // annotated, destructuring, or malformed: no hint
+        }
+        // Initializer token range [rhs, semi).
+        let rhs = j + 2;
+        let mut semi = rhs;
+        let mut depth = 0usize;
+        while semi < n {
+            match tok_kind(&toks, semi) {
+                "LPAREN" | "LBRACE" | "LBRACKET" => depth += 1,
+                "RPAREN" | "RBRACKET" => depth = depth.saturating_sub(1),
+                "RBRACE" => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                "SEMI" if depth == 0 => break,
+                _ => {}
+            }
+            semi += 1;
+        }
+        if rhs >= semi {
+            continue;
+        }
+        let ty: Option<String> = infer_let_type(
+            &toks, rhs, semi, &info, &sigs, &struct_names, &matches, &inferred_ty,
+        );
+        if let Some(ty) = ty {
+            if let Some(&bid) = info.decl_of.get(&j) {
+                inferred_ty.insert(bid, ty.clone());
+            }
+            let (line0, col) = pos_of(j, toks[j].value.len());
+            hints.push((line0, col, format!(": {}", ty), 1, false));
+        }
+    }
+
+    // Parameter-name hints at call sites.
+    for i in 0..n {
+        if tok_kind(&toks, i) != "IDENT" || tok_kind(&toks, i + 1) != "LPAREN" {
+            continue;
+        }
+        let prev = if i > 0 { tok_kind(&toks, i - 1) } else { "" };
+        if matches!(prev, "FN" | "DOT" | "COLONCOLON" | "AT") {
+            continue;
+        }
+        let sig = match sigs.get(&toks[i].value) {
+            Some(Some(sig)) => sig.clone(),
+            _ => continue,
+        };
+        // Callee must resolve to the top-level declaration, not a
+        // local/parameter shadowing it.
+        match resolve_occurrence(&info, &toks, i) {
+            Occ::Binding(id) if info.bindings[id].top => {}
+            _ => continue,
+        }
+        let rp = match matches.get(&(i + 1)) {
+            Some(&rp) => rp,
+            None => continue,
+        };
+        // Argument ranges split on top-level commas.
+        let mut args: Vec<(usize, usize)> = Vec::new();
+        let mut seg = i + 2;
+        let mut depth = 0usize;
+        for k in i + 2..rp {
+            match tok_kind(&toks, k) {
+                "LPAREN" | "LBRACE" | "LBRACKET" => depth += 1,
+                "RPAREN" | "RBRACE" | "RBRACKET" => depth = depth.saturating_sub(1),
+                "COMMA" if depth == 0 => {
+                    args.push((seg, k));
+                    seg = k + 1;
+                }
+                _ => {}
+            }
+        }
+        args.push((seg, rp));
+        for (arg_idx, (s, e)) in args.iter().enumerate() {
+            let param = match sig.0.get(arg_idx) {
+                Some(p) if !p.is_empty() && p != "_" => p,
+                _ => continue,
+            };
+            if s >= e {
+                continue;
+            }
+            // Argument already named like the parameter: no hint.
+            if e - s == 1 && tok_kind(&toks, *s) == "IDENT" && toks[*s].value == *param {
+                continue;
+            }
+            let (line0, col) = pos_of(*s, 0);
+            hints.push((line0, col, format!("{}:", param), 2, true));
+        }
+    }
+
+    hints.retain(|(line0, col, _, _, _)| {
+        (*line0, *col) >= range_start && (*line0, *col) < range_end
+    });
+    hints.sort_by(|a, b| (a.0, a.1, a.3).cmp(&(b.0, b.1, b.3)));
+    let items: Vec<String> = hints
+        .iter()
+        .map(|(line0, col, label, kind, pad_right)| {
+            format!(
+                "{{\"position\":{{\"line\":{},\"character\":{}}},\"label\":\"{}\",\"kind\":{},\"paddingLeft\":false,\"paddingRight\":{}}}",
+                line0,
+                col,
+                esc_json(label),
+                kind,
+                pad_right
+            )
+        })
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+/// Conservative initializer type inference for inlay hints; see
+/// `handle_inlay_hint` for the exact rules. Returns None whenever
+/// the type is not certain from the initializer alone.
+#[allow(clippy::too_many_arguments)]
+fn infer_let_type(
+    toks: &[ailc_lexer::Token],
+    rhs: usize,
+    semi: usize,
+    info: &ScopeInfo,
+    sigs: &HashMap<String, Option<(Vec<String>, String)>>,
+    struct_names: &std::collections::HashSet<&str>,
+    matches: &HashMap<usize, usize>,
+    inferred_ty: &HashMap<usize, String>,
+) -> Option<String> {
+    let len = semi - rhs;
+    // Cast: `<expr> as T` at top level.
+    {
+        let mut depth = 0usize;
+        for k in rhs..semi {
+            match tok_kind(toks, k) {
+                "LPAREN" | "LBRACE" | "LBRACKET" => depth += 1,
+                "RPAREN" | "RBRACE" | "RBRACKET" => depth = depth.saturating_sub(1),
+                "AS" if depth == 0 => {
+                    return type_text(toks, k + 1..semi);
+                }
+                _ => {}
+            }
+        }
+    }
+    // Single literal / identifier.
+    if len == 1 {
+        return match tok_kind(toks, rhs) {
+            "INT" => Some("i64".to_string()),
+            "FLOAT" => Some("f64".to_string()),
+            "STRING" => Some("str".to_string()),
+            "TRUE" | "FALSE" => Some("bool".to_string()),
+            "IDENT" => match resolve_occurrence(info, toks, rhs) {
+                Occ::Binding(id) => info.bindings[id]
+                    .ty
+                    .clone()
+                    .or_else(|| inferred_ty.get(&id).cloned()),
+                _ => None,
+            },
+            _ => None,
+        };
+    }
+    // Unary minus on a numeric literal.
+    if len == 2 && tok_kind(toks, rhs) == "MINUS" {
+        return match tok_kind(toks, rhs + 1) {
+            "INT" => Some("i64".to_string()),
+            "FLOAT" => Some("f64".to_string()),
+            _ => None,
+        };
+    }
+    // Call to a uniquely declared local function: declared return type.
+    if tok_kind(toks, rhs) == "IDENT"
+        && tok_kind(toks, rhs + 1) == "LPAREN"
+        && matches.get(&(rhs + 1)) == Some(&(semi - 1))
+    {
+        if let Occ::Binding(id) = resolve_occurrence(info, toks, rhs) {
+            if info.bindings[id].top {
+                if let Some(Some((_, ret))) = sigs.get(&toks[rhs].value) {
+                    if !ret.is_empty() && ret != "void" && ret.len() <= 40 {
+                        return Some(ret.clone());
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    // Struct literal of a declared struct.
+    if tok_kind(toks, rhs) == "IDENT"
+        && tok_kind(toks, rhs + 1) == "LBRACE"
+        && matches.get(&(rhs + 1)) == Some(&(semi - 1))
+        && struct_names.contains(toks[rhs].value.as_str())
+    {
+        return Some(toks[rhs].value.clone());
+    }
+    // Top-level comparison/logical operator: bool. Numeric-literal
+    // arithmetic: f64 if any float literal, else i64.
+    let mut depth = 0usize;
+    let mut all_numeric = true;
+    let mut any_float = false;
+    let mut any_number = false;
+    for k in rhs..semi {
+        match tok_kind(toks, k) {
+            "LPAREN" | "LBRACKET" => depth += 1,
+            "RPAREN" | "RBRACKET" => depth = depth.saturating_sub(1),
+            "EQEQ" | "NEQ" | "LT" | "GT" | "LE" | "GE" | "ANDAND" | "OROR"
+                if depth == 0 =>
+            {
+                return Some("bool".to_string());
+            }
+            "INT" => any_number = true,
+            "FLOAT" => {
+                any_number = true;
+                any_float = true;
+            }
+            "PLUS" | "MINUS" | "STAR" | "SLASH" | "PERCENT" => {}
+            _ => all_numeric = false,
+        }
+    }
+    if all_numeric && any_number {
+        return Some(if any_float { "f64" } else { "i64" }.to_string());
+    }
+    None
 }
 
 /// textDocument/foldingRange: brace blocks (from the lexer, so braces
@@ -1653,7 +2744,7 @@ fn handle_formatting(text: &str) -> String {
 
 // ── Main LSP Server Loop ────────────────────────────────────────────────
 
-const INITIALIZE_RESULT_JSON: &str = r#"{"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":true}},"definitionProvider":true,"hoverProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"documentSymbolProvider":true,"completionProvider":{"triggerCharacters":[".","@"]},"referencesProvider":true,"renameProvider":{"prepareProvider":true},"documentHighlightProvider":true,"foldingRangeProvider":true,"selectionRangeProvider":true,"workspaceSymbolProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","]},"documentFormattingProvider":true,"semanticTokensProvider":{"legend":{"tokenTypes":["keyword","function","variable","type","string","number","comment","parameter","property","enumMember"],"tokenModifiers":[]},"full":true}},"serverInfo":{"name":"ailc-rs","version":"2.0.1"}}"#;
+const INITIALIZE_RESULT_JSON: &str = r#"{"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":true}},"definitionProvider":true,"hoverProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"documentSymbolProvider":true,"completionProvider":{"triggerCharacters":[".","@"]},"referencesProvider":true,"renameProvider":{"prepareProvider":true},"documentHighlightProvider":true,"foldingRangeProvider":true,"selectionRangeProvider":true,"inlayHintProvider":true,"workspaceSymbolProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","]},"documentFormattingProvider":true,"semanticTokensProvider":{"legend":{"tokenTypes":["keyword","function","variable","type","string","number","comment","parameter","property","enumMember"],"tokenModifiers":[]},"full":true}},"serverInfo":{"name":"ailc-rs","version":"2.0.1"}}"#;
 
 pub fn run_lsp_stdio() {
     let stdin = io::stdin();
@@ -1903,10 +2994,17 @@ pub fn run_lsp_stdio() {
             }
             "textDocument/references" => {
                 if let Some(id_s) = id_opt {
+                    let include_decl = params
+                        .and_then(|p| p.get("context"))
+                        .and_then(|v| v.as_obj())
+                        .and_then(|c| c.get("includeDeclaration"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
                     let result = extract_uri_pos(params)
                         .and_then(|(uri, line0, char0)| {
-                            docs.get(&uri)
-                                .map(|text| handle_references(&uri, text, line0, char0))
+                            docs.get(&uri).map(|text| {
+                                handle_references(&uri, text, line0, char0, include_decl)
+                            })
                         })
                         .unwrap_or_else(|| "[]".to_string());
                     let resp = jsonrpc_ok(&id_s, &result);
@@ -2030,6 +3128,40 @@ pub fn run_lsp_stdio() {
                         .and_then(|u| {
                             docs.get(&u)
                                 .map(|text| handle_selection_range(text, &positions))
+                        })
+                        .unwrap_or_else(|| "[]".to_string());
+                    let resp = jsonrpc_ok(&id_s, &result);
+                    let _ = write_lsp_message(&mut out, &resp);
+                }
+            }
+            "textDocument/inlayHint" => {
+                if let Some(id_s) = id_opt {
+                    let uri = params
+                        .and_then(|p| p.get("textDocument"))
+                        .and_then(|v| v.as_obj())
+                        .and_then(|td| td.get("uri"))
+                        .and_then(|v| v.as_str())
+                        .map(|u| u.to_string());
+                    let pos = |key: &str| -> (usize, usize) {
+                        params
+                            .and_then(|p| p.get("range"))
+                            .and_then(|v| v.as_obj())
+                            .and_then(|r| r.get(key))
+                            .and_then(|v| v.as_obj())
+                            .map(|o| {
+                                (
+                                    o.get("line").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                                    o.get("character").and_then(|v| v.as_u64()).unwrap_or(0)
+                                        as usize,
+                                )
+                            })
+                            .unwrap_or((0, 0))
+                    };
+                    let (range_start, range_end) = (pos("start"), pos("end"));
+                    let result = uri
+                        .and_then(|u| {
+                            docs.get(&u)
+                                .map(|text| handle_inlay_hint(text, range_start, range_end))
                         })
                         .unwrap_or_else(|| "[]".to_string());
                     let resp = jsonrpc_ok(&id_s, &result);

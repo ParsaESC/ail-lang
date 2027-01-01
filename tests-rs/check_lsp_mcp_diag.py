@@ -349,6 +349,76 @@ def test_lsp(tmp):
     ok("lsp_inlay_utf16_position",
        bool(n_hint) and n_hint[0]["position"]["character"] == exp_u16,
        f"expected {exp_u16}, got {json.dumps(uhints)}")
+
+    # More scope edges: sequential shadow, param vs local, closure and
+    # for/match bindings, fields and shadowed builtins not conflated.
+    refs3_src = (
+        "fn f(p: i64) -> i64 {\n"                               # 0
+        "    let a = p;\n"                                      # 1
+        "    let p = 2;\n"                                      # 2
+        "    let b = p;\n"                                      # 3
+        "    let q = 1;\n"                                      # 4
+        "    println(q);\n"                                     # 5
+        "    let q = 2;\n"                                      # 6
+        "    println(q);\n"                                     # 7
+        "    let g = |q: i64| q + 1;\n"                         # 8
+        "    for q in 0..3 { println(q); }\n"                   # 9
+        "    let len = 5;\n"                                    # 10
+        "    println(len + b.len());\n"                         # 11
+        "    return a + b + q;\n"                               # 12
+        "}\n"                                                   # 13
+    )
+    uri11 = root_uri + "/refs3.ail"
+    lsp.notify("textDocument/didOpen",
+               {"textDocument": {"uri": uri11, "languageId": "ail", "version": 1, "text": refs3_src}})
+    lsp.next_diag(uri11)
+    ok("lsp_refs_param_vs_shadowing_local",
+       ref_lines(uri11, refs3_src, 1, "p") == [0, 1]
+       and ref_lines(uri11, refs3_src, 3, "p") == [2, 3])
+    ok("lsp_refs_sequential_shadow",
+       ref_lines(uri11, refs3_src, 5, "q") == [4, 5]
+       and ref_lines(uri11, refs3_src, 7, "q") == [6, 7, 12])
+    ok("lsp_refs_closure_param",
+       ref_lines(uri11, refs3_src, 8, "q", occurrence=1) == [8, 8])
+    ok("lsp_refs_for_var",
+       ref_lines(uri11, refs3_src, 9, "q", occurrence=1) == [9, 9])
+    ok("lsp_refs_field_not_local",
+       ref_lines(uri11, refs3_src, 11, "len") == [10, 11])
+    # documentHighlight is scope-aware too (same binding only).
+    rid[0] += 1
+    r = lsp.request(rid[0], "textDocument/documentHighlight", {
+        "textDocument": {"uri": uri11},
+        "position": {"line": 5, "character": refs3_src.split("\n")[5].index("q")}})
+    hl = sorted(h["range"]["start"]["line"] for h in (r.get("result") or []))
+    ok("lsp_highlight_scope_aware", hl == [4, 5], str(hl))
+
+    # Inlay edges: inferred-from-ident, cast, comparison; no param
+    # hints for a shadowed callee or a method call.
+    inlay2_src = (
+        "fn add(a: i64, b: i64) -> i64 { return a + b; }\n"     # 0
+        "fn main() -> i64 {\n"                                  # 1
+        "    let total = add(1, 2);\n"                          # 2
+        "    let copy = total;\n"                               # 3
+        "    let wide = total as f64;\n"                        # 4
+        "    let big = total > 10;\n"                           # 5
+        "    let add = 9;\n"                                    # 6
+        "    println(add(1, 2));\n"                             # 7
+        "    println(total.add(1));\n"                          # 8
+        "    return copy;\n"                                    # 9
+        "}\n"                                                   # 10
+    )
+    uri12 = root_uri + "/inlay2.ail"
+    lsp.notify("textDocument/didOpen",
+               {"textDocument": {"uri": uri12, "languageId": "ail", "version": 1, "text": inlay2_src}})
+    lsp.next_diag(uri12)
+    hints2 = inlay(uri12, 0, 11)
+    by2 = [(h["position"]["line"], h["label"], h.get("kind")) for h in hints2]
+    ok("lsp_inlay_inferred_from_ident_cast_compare",
+       (3, ": i64", 1) in by2 and (4, ": f64", 1) in by2
+       and (5, ": bool", 1) in by2, json.dumps(hints2))
+    ok("lsp_inlay_no_param_hints_shadowed_or_method",
+       not any(line in (7, 8) and kind == 2 for line, _, kind in by2),
+       json.dumps(hints2))
     lsp.close()
 
 

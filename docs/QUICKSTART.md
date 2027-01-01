@@ -165,10 +165,16 @@ HTTP on `127.0.0.1` only.
 - VS Code: a packaged extension lives in `extensions/vscode-ail/`
   (`ail-lang-2.0.1.vsix`); other editors can point any LSP client at
   `ailc-rs lsp` for diagnostics (errors and warnings), hover,
-  completion, go-to-definition, references, rename, document and
-  workspace symbols, signature help, formatting, semantic tokens,
-  and code actions. Positions are UTF-16, correct after Persian/
-  Arabic text and emoji.
+  completion, go-to-definition, scope-aware references and document
+  highlight (shadowing respected; `includeDeclaration` honored),
+  rename with prepare support, document and workspace symbols,
+  signature help, formatting, semantic tokens, folding and selection
+  ranges, inlay hints (conservative inferred `let` types and
+  parameter names at call sites of local functions), and code
+  actions. Positions are UTF-16, correct after Persian/Arabic text
+  and emoji. References are single-document; generic parameter
+  names and same-named fields/methods on different types are grouped
+  lexically rather than by type identity.
 - Grounding an LLM in the language costs one spec injection:
   [AIL_SPEC_MINI.md](../AIL_SPEC_MINI.md) (< 650 proxy tokens), also
   served by the `ail_spec_mini` MCP tool.
